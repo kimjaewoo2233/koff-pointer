@@ -2,50 +2,25 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
+import {
+  KoffPointerClient,
+  SnapshotOptimizer,
+  StudioAppClickRequestSchema,
+  StudioBatchRequestSchema,
+  StudioClickRequestSchema,
+  StudioDemoRequestSchema,
+  StudioHideRequestSchema,
+  StudioLockAcquireRequestSchema,
+  StudioLockReleaseRequestSchema,
+  StudioMoveRequestSchema,
+  StudioSkinRequestSchema,
+  StudioSnapshotRequestSchema,
+} from '@koff-pointer/core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DIST_DIR = path.join(__dirname, 'dist');
-const DIST_PREFIX = DIST_DIR.endsWith(path.sep) ? DIST_DIR : `${DIST_DIR}${path.sep}`;
-const PORT = Number(process.env.KOFF_POINTER_STUDIO_PORT ?? 4173);
-const HOST = process.env.KOFF_POINTER_STUDIO_HOST ?? '127.0.0.1';
-
-const ALLOWED_ORIGINS = new Set([
-  `http://127.0.0.1:${PORT}`,
-  `http://localhost:${PORT}`,
-  'http://127.0.0.1:4174',
-  'http://localhost:4174',
-]);
-
-// DNS-rebinding guard: only accept requests addressed to loopback host names.
-const ALLOWED_HOSTS = new Set(
-  ['127.0.0.1', 'localhost', HOST]
-    .filter((h) => h && h !== '0.0.0.0' && h !== '::')
-    .flatMap((h) => (PORT === 80 ? [h, `${h}:${PORT}`] : [`${h}:${PORT}`]))
-    .map((h) => h.toLowerCase()),
-);
-
+const DEFAULT_DIST_DIR = path.join(__dirname, 'dist');
+const ALLOWED_BIND_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_BODY_BYTES = 64 * 1024;
-
-function httpError(statusCode, message) {
-  return Object.assign(new Error(message), { statusCode });
-}
-
-function isAllowedHost(req) {
-  const host = req.headers.host;
-  return typeof host === 'string' && ALLOWED_HOSTS.has(host.toLowerCase());
-}
-
-function isJsonContentType(req) {
-  const mediaType = String(req.headers['content-type'] ?? '')
-    .split(';')[0]
-    .trim()
-    .toLowerCase();
-  return mediaType === 'application/json';
-}
-
-const client = new KoffPointerClient({ autoStart: false });
-const optimizer = new SnapshotOptimizer();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -56,10 +31,53 @@ const MIME = {
   '.json': 'application/json; charset=utf-8',
 };
 
-function corsHeadersFor(req) {
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+function buildAllowedOrigins(activePort) {
+  return new Set([
+    `http://127.0.0.1:${activePort}`,
+    `http://localhost:${activePort}`,
+    `http://[::1]:${activePort}`,
+    'http://127.0.0.1:4174',
+    'http://localhost:4174',
+    'http://[::1]:4174',
+  ]);
+}
+
+// DNS-rebinding guard: only accept requests addressed to loopback host names.
+function buildAllowedHosts(activePort, host) {
+  const names = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', host]);
+  const out = new Set();
+  for (const raw of names) {
+    const h = raw === '::1' ? '[::1]' : raw;
+    if (!h) continue;
+    if (activePort === 80) {
+      out.add(h.toLowerCase());
+    }
+    out.add(`${h}:${activePort}`.toLowerCase());
+  }
+  return out;
+}
+
+function isAllowedHost(req, activePort, host) {
+  const hdr = req.headers.host;
+  return typeof hdr === 'string' && buildAllowedHosts(activePort, host).has(hdr.toLowerCase());
+}
+
+function isJsonContentType(req) {
+  const mediaType = String(req.headers['content-type'] ?? '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  return mediaType === 'application/json';
+}
+
+function corsHeadersFor(req, activePort) {
   const origin = req.headers.origin;
   if (!origin) return {};
-  if (ALLOWED_ORIGINS.has(origin)) {
+  if (buildAllowedOrigins(activePort).has(origin)) {
     return {
       'Access-Control-Allow-Origin': origin,
       Vary: 'Origin',
@@ -68,6 +86,23 @@ function corsHeadersFor(req) {
     };
   }
   return null;
+}
+
+function parseBody(schema, body) {
+  try {
+    return schema.parse(body);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.name === 'ZodError' && Array.isArray(err.issues)) {
+      const summary = err.issues
+        .map((issue) => {
+          const p = Array.isArray(issue.path) && issue.path.length > 0 ? `${issue.path.join('.')}: ` : '';
+          return `${p}${issue.message}`;
+        })
+        .join('; ');
+      throw httpError(400, `Invalid request payload: ${summary}`);
+    }
+    throw httpError(400, err instanceof Error ? err.message : 'Invalid request payload');
+  }
 }
 
 function sendJson(res, status, payload, extraHeaders = {}) {
@@ -117,283 +152,315 @@ function readJsonBody(req) {
   });
 }
 
-const server = http.createServer(async (req, res) => {
-  const urlObj = new URL(req.url ?? '/', `http://${HOST}:${PORT}`);
-  const pathname = urlObj.pathname;
-  const corsHeaders = corsHeadersFor(req);
-
-  if (!isAllowedHost(req)) {
-    return sendJson(res, 403, { ok: false, error: 'Host not allowed' });
+export function createStudioServer(options = {}) {
+  const host = String(options.host ?? process.env.KOFF_POINTER_STUDIO_HOST ?? '127.0.0.1').trim();
+  const normalizedHost = host === '[::1]' ? '::1' : host;
+  if (!ALLOWED_BIND_HOSTS.has(normalizedHost)) {
+    throw new Error(
+      'KOFF_POINTER_STUDIO_HOST must be a loopback address (127.0.0.1, localhost, or ::1).',
+    );
   }
 
-  if (req.method === 'OPTIONS') {
-    if (corsHeaders === null) {
-      return sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
-    }
-    res.writeHead(204, corsHeaders);
-    res.end();
-    return;
-  }
+  const configuredPort = Number(options.port ?? process.env.KOFF_POINTER_STUDIO_PORT ?? 4173);
+  const distDir = path.resolve(options.distDir ?? DEFAULT_DIST_DIR);
+  const distPrefix = distDir.endsWith(path.sep) ? distDir : `${distDir}${path.sep}`;
+  const client = options.client ?? new KoffPointerClient({ autoStart: false });
+  const optimizer = options.optimizer ?? new SnapshotOptimizer();
 
-  if (pathname.startsWith('/api/')) {
-    if (corsHeaders === null) {
-      return sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
-    }
+  const server = http.createServer(async (req, res) => {
+    const addr = server.address();
+    const activePort = addr && typeof addr === 'object' ? addr.port : configuredPort;
+    const hostForUrl = normalizedHost.includes(':') ? `[${normalizedHost}]` : normalizedHost;
+    const urlObj = new URL(req.url ?? '/', `http://${hostForUrl}:${activePort}`);
+    const pathname = urlObj.pathname;
+    const corsHeaders = corsHeadersFor(req, activePort);
 
-    if (req.method === 'POST' && !isJsonContentType(req)) {
-      return sendJson(
-        res,
-        415,
-        { ok: false, error: 'Content-Type must be application/json' },
-        corsHeaders,
-      );
+    if (!isAllowedHost(req, activePort, normalizedHost)) {
+      return sendJson(res, 403, { ok: false, error: 'Host not allowed' });
     }
 
-    try {
-      if (pathname === '/api/status' && req.method === 'GET') {
-        const data = await client.status();
-        return sendJson(res, 200, { ok: true, connected: true, ...data }, corsHeaders);
+    if (req.method === 'OPTIONS') {
+      if (corsHeaders === null) {
+        return sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
       }
-      if (pathname === '/api/cursors' && req.method === 'GET') {
-        const data = await client.listCursors();
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/cursor/skin' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.setSkin(body.sessionId ?? 'default', body.skin);
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/cursor/move' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.move({
-          sessionId: body.sessionId ?? 'default',
-          x: Number(body.x),
-          y: Number(body.y),
-          label: body.label,
-          preset: body.preset,
-          targetWidth: body.targetWidth,
-        });
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/cursor/click' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.click({
-          sessionId: body.sessionId ?? 'default',
-          x: body.x !== undefined ? Number(body.x) : undefined,
-          y: body.y !== undefined ? Number(body.y) : undefined,
-          ref: body.ref,
-          label: body.label,
-          preset: body.preset,
-          mode: body.mode ?? 'virtual',
-        });
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/cursor/hide' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.hideCursor(body.sessionId);
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/cursor/demo' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.demoTour({
-          sessionId: body.sessionId ?? 'default',
-          multi: Boolean(body.multi),
-        });
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/apps' && req.method === 'GET') {
-        const data = await client.listApps();
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/apps/snapshot' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const sessionId = String(body.sessionId ?? 'default');
-        const appName = String(body.appName ?? '');
-        const mode = String(body.mode ?? 'compact');
-        const query = String(body.query ?? '');
-        const topK = Number(body.topK ?? 8);
+      res.writeHead(204, corsHeaders);
+      res.end();
+      return;
+    }
 
-        const data = await client.snapshot(appName, {
-          sessionId,
-          interactiveOnly: body.interactiveOnly !== false,
-          maxDepth: Number(body.maxDepth ?? 8),
-          maxVisited: body.maxVisited !== undefined ? Number(body.maxVisited) : undefined,
-          ocrFallback: Boolean(body.ocrFallback),
-          windowId: typeof body.windowId === 'string' ? body.windowId : undefined,
-        });
+    if (pathname.startsWith('/api/')) {
+      if (corsHeaders === null) {
+        return sendJson(res, 403, { ok: false, error: 'Cross-origin request blocked' });
+      }
 
-        const { optimization: rawOpt, telemetry: summary } = optimizer.optimize({
-          sessionId,
-          appName: data.appName,
-          elements: data.elements,
-          mode,
-          query,
-          topK,
-        });
-
-        const optimization =
-          rawOpt.effectiveMode === 'topk'
-            ? {
-                mode: rawOpt.mode,
-                query: rawOpt.query,
-                dsl: rawOpt.dsl,
-                rawTokens: rawOpt.rawTokens,
-                optimizedTokens: rawOpt.optimizedTokens,
-                savedTokens: rawOpt.savedTokens,
-                savingsPct: rawOpt.savingsPct,
-                keptCount: rawOpt.keptCount,
-                prunedCount: rawOpt.prunedCount,
-                foldedCount: rawOpt.foldedCount ?? 0,
-                ocrFallbackUsed: Boolean(data.ocrFallbackUsed),
-                ocrCount: data.ocrCount ?? 0,
-                ...(data.ocrError ? { ocrError: data.ocrError } : {}),
-                ...(data.windowId ? { windowId: data.windowId } : {}),
-                matches: (rawOpt.matches ?? []).map((m) => m.element),
-              }
-            : {
-                mode: rawOpt.mode,
-                dsl: rawOpt.dsl,
-                rawTokens: rawOpt.rawTokens,
-                optimizedTokens: rawOpt.optimizedTokens,
-                savedTokens: rawOpt.savedTokens,
-                savingsPct: rawOpt.savingsPct,
-                keptCount: rawOpt.keptCount,
-                prunedCount: rawOpt.prunedCount,
-                foldedCount: rawOpt.foldedCount ?? 0,
-                ocrFallbackUsed: Boolean(data.ocrFallbackUsed),
-                ocrCount: data.ocrCount ?? 0,
-                ...(data.ocrError ? { ocrError: data.ocrError } : {}),
-                ...(data.windowId ? { windowId: data.windowId } : {}),
-                ...(rawOpt.effectiveMode === 'diff'
-                  ? {
-                      added: rawOpt.added,
-                      changed: rawOpt.changed,
-                      removed: rawOpt.removed,
-                    }
-                  : {}),
-              };
-
+      if (req.method === 'POST' && !isJsonContentType(req)) {
         return sendJson(
           res,
-          200,
-          {
-            ok: true,
-            ...data,
-            optimization,
-            telemetry: summary,
-          },
+          415,
+          { ok: false, error: 'Content-Type must be application/json' },
           corsHeaders,
         );
       }
-      if (pathname === '/api/apps/click' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.click({
-          sessionId: body.sessionId ?? 'default',
-          ref: body.ref,
-          label: body.label ?? body.ref,
-          mode: 'virtual',
-        });
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/locks' && req.method === 'GET') {
-        const data = await client.listLocks();
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/locks/acquire' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.lockApp(
-          String(body.appName ?? ''),
-          String(body.sessionId ?? 'default'),
-          Number(body.ttlSec ?? 15),
-        );
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/locks/release' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const data = await client.unlockApp(
-          body.appName ? String(body.appName) : undefined,
-          String(body.sessionId ?? 'default'),
-        );
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/batch' && req.method === 'POST') {
-        const body = await readJsonBody(req);
-        const actions = Array.isArray(body.actions) ? body.actions : [];
-        const data = await client.batch({
-          sessionId: body.sessionId ?? 'default',
-          appName: body.appName ? String(body.appName) : undefined,
-          actions,
-          stopOnError: body.stopOnError !== false,
-        });
-        const summary = optimizer.recordBatch(actions.length);
-        return sendJson(res, 200, { ok: true, ...data, telemetry: summary }, corsHeaders);
-      }
-      if (pathname === '/api/telemetry' && req.method === 'GET') {
-        return sendJson(res, 200, { ok: true, telemetry: optimizer.getTelemetry() }, corsHeaders);
-      }
-      if (pathname === '/api/agents/pause' && req.method === 'POST') {
-        const data = await client.pauseAgents();
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      if (pathname === '/api/agents/resume' && req.method === 'POST') {
-        const data = await client.resumeAgents();
-        return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
-      }
-      return sendJson(res, 404, { ok: false, error: 'Not found' }, corsHeaders);
-    } catch (err) {
-      const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 503;
-      if (statusCode === 413) {
-        res.on('finish', () => req.destroy());
-      }
-      return sendJson(
-        res,
-        statusCode,
-        {
-          ok: false,
-          ...(statusCode === 503 ? { connected: false } : {}),
-          error: err instanceof Error ? err.message : String(err),
-        },
-        statusCode === 413 ? { ...corsHeaders, Connection: 'close' } : corsHeaders,
-      );
-    }
-  }
 
-  // Static files from dist/ (strict prefix + regular file check)
-  const rel = pathname === '/' ? '/index.html' : pathname;
-  const fullPath = path.resolve(DIST_DIR, `.${rel}`);
-  const isInsideDist = fullPath.startsWith(DIST_PREFIX);
-  let isRegularFile = false;
-  if (isInsideDist && fs.existsSync(fullPath)) {
-    try {
-      isRegularFile = fs.statSync(fullPath).isFile();
-    } catch {
-      isRegularFile = false;
-    }
-  }
+      try {
+        if (pathname === '/api/status' && req.method === 'GET') {
+          const data = await client.status();
+          return sendJson(res, 200, { ok: true, connected: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/cursors' && req.method === 'GET') {
+          const data = await client.listCursors();
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/cursor/skin' && req.method === 'POST') {
+          const body = parseBody(StudioSkinRequestSchema, await readJsonBody(req));
+          const data = await client.setSkin(body.sessionId ?? 'default', body.skin);
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/cursor/move' && req.method === 'POST') {
+          const body = parseBody(StudioMoveRequestSchema, await readJsonBody(req));
+          const data = await client.move({
+            sessionId: body.sessionId ?? 'default',
+            x: body.x,
+            y: body.y,
+            label: body.label,
+            preset: body.preset,
+            targetWidth: body.targetWidth,
+          });
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/cursor/click' && req.method === 'POST') {
+          const body = parseBody(StudioClickRequestSchema, await readJsonBody(req));
+          const data = await client.click({
+            sessionId: body.sessionId ?? 'default',
+            appName: body.appName,
+            x: body.x,
+            y: body.y,
+            ref: body.ref,
+            label: body.label,
+            preset: body.preset,
+            mode: body.mode ?? 'virtual',
+          });
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/cursor/hide' && req.method === 'POST') {
+          const body = parseBody(StudioHideRequestSchema, await readJsonBody(req));
+          const data = await client.hideCursor(body.sessionId);
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/cursor/demo' && req.method === 'POST') {
+          const body = parseBody(StudioDemoRequestSchema, await readJsonBody(req));
+          const data = await client.demoTour({
+            sessionId: body.sessionId ?? 'default',
+            multi: Boolean(body.multi),
+          });
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/apps' && req.method === 'GET') {
+          const data = await client.listApps();
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/apps/snapshot' && req.method === 'POST') {
+          const body = parseBody(StudioSnapshotRequestSchema, await readJsonBody(req));
+          const sessionId = body.sessionId ?? 'default';
+          const mode = body.mode ?? 'compact';
+          const query = body.query ?? '';
+          const topK = body.topK ?? 8;
 
-  if (!isInsideDist || !isRegularFile) {
-    const fallback = path.join(DIST_DIR, 'index.html');
-    if (fs.existsSync(fallback)) {
-      res.writeHead(200, {
-        'Content-Type': 'text/html; charset=utf-8',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      fs.createReadStream(fallback).pipe(res);
+          const data = await client.snapshot(body.appName, {
+            sessionId,
+            interactiveOnly: body.interactiveOnly !== false,
+            maxDepth: body.maxDepth ?? 8,
+            maxVisited: body.maxVisited,
+            ocrFallback: Boolean(body.ocrFallback),
+            windowId: body.windowId,
+          });
+
+          const { optimization: rawOpt, telemetry: summary } = optimizer.optimize({
+            sessionId,
+            appName: data.appName,
+            elements: data.elements,
+            mode,
+            query,
+            topK,
+          });
+
+          const optimization =
+            rawOpt.effectiveMode === 'topk'
+              ? {
+                  mode: rawOpt.mode,
+                  query: rawOpt.query,
+                  dsl: rawOpt.dsl,
+                  rawTokens: rawOpt.rawTokens,
+                  optimizedTokens: rawOpt.optimizedTokens,
+                  savedTokens: rawOpt.savedTokens,
+                  savingsPct: rawOpt.savingsPct,
+                  keptCount: rawOpt.keptCount,
+                  prunedCount: rawOpt.prunedCount,
+                  foldedCount: rawOpt.foldedCount ?? 0,
+                  ocrFallbackUsed: Boolean(data.ocrFallbackUsed),
+                  ocrCount: data.ocrCount ?? 0,
+                  ...(data.ocrError ? { ocrError: data.ocrError } : {}),
+                  ...(data.windowId ? { windowId: data.windowId } : {}),
+                  matches: (rawOpt.matches ?? []).map((m) => m.element),
+                }
+              : {
+                  mode: rawOpt.mode,
+                  dsl: rawOpt.dsl,
+                  rawTokens: rawOpt.rawTokens,
+                  optimizedTokens: rawOpt.optimizedTokens,
+                  savedTokens: rawOpt.savedTokens,
+                  savingsPct: rawOpt.savingsPct,
+                  keptCount: rawOpt.keptCount,
+                  prunedCount: rawOpt.prunedCount,
+                  foldedCount: rawOpt.foldedCount ?? 0,
+                  ocrFallbackUsed: Boolean(data.ocrFallbackUsed),
+                  ocrCount: data.ocrCount ?? 0,
+                  ...(data.ocrError ? { ocrError: data.ocrError } : {}),
+                  ...(data.windowId ? { windowId: data.windowId } : {}),
+                  ...(rawOpt.effectiveMode === 'diff'
+                    ? {
+                        added: rawOpt.added,
+                        changed: rawOpt.changed,
+                        removed: rawOpt.removed,
+                      }
+                    : {}),
+                };
+
+          return sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              ...data,
+              optimization,
+              telemetry: summary,
+            },
+            corsHeaders,
+          );
+        }
+        if (pathname === '/api/apps/click' && req.method === 'POST') {
+          const body = parseBody(StudioAppClickRequestSchema, await readJsonBody(req));
+          const data = await client.click({
+            sessionId: body.sessionId ?? 'default',
+            appName: body.appName,
+            ref: body.ref,
+            label: body.label ?? body.ref,
+            mode: 'virtual',
+          });
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/locks' && req.method === 'GET') {
+          const data = await client.listLocks();
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/locks/acquire' && req.method === 'POST') {
+          const body = parseBody(StudioLockAcquireRequestSchema, await readJsonBody(req));
+          const data = await client.lockApp(
+            body.appName,
+            body.sessionId ?? 'default',
+            body.ttlSec ?? 15,
+            { windowId: body.windowId, waitMs: body.waitMs ?? 0 },
+          );
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/locks/release' && req.method === 'POST') {
+          const body = parseBody(StudioLockReleaseRequestSchema, await readJsonBody(req));
+          const data = await client.unlockApp(
+            body.appName,
+            body.sessionId ?? 'default',
+            body.windowId,
+          );
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/batch' && req.method === 'POST') {
+          const body = parseBody(StudioBatchRequestSchema, await readJsonBody(req));
+          const data = await client.batch({
+            sessionId: body.sessionId ?? 'default',
+            appName: body.appName,
+            windowId: body.windowId,
+            waitMs: body.waitMs,
+            actions: body.actions,
+            stopOnError: body.stopOnError !== false,
+          });
+          const summary = optimizer.recordBatch(body.actions.length);
+          return sendJson(res, 200, { ok: true, ...data, telemetry: summary }, corsHeaders);
+        }
+        if (pathname === '/api/telemetry' && req.method === 'GET') {
+          return sendJson(res, 200, { ok: true, telemetry: optimizer.getTelemetry() }, corsHeaders);
+        }
+        if (pathname === '/api/agents/pause' && req.method === 'POST') {
+          const data = await client.pauseAgents();
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        if (pathname === '/api/agents/resume' && req.method === 'POST') {
+          const data = await client.resumeAgents();
+          return sendJson(res, 200, { ok: true, ...data }, corsHeaders);
+        }
+        return sendJson(res, 404, { ok: false, error: 'Not found' }, corsHeaders);
+      } catch (err) {
+        const statusCode = typeof err?.statusCode === 'number' ? err.statusCode : 503;
+        if (statusCode === 413) {
+          res.on('finish', () => req.destroy());
+        }
+        return sendJson(
+          res,
+          statusCode,
+          {
+            ok: false,
+            ...(statusCode === 503 ? { connected: false } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          },
+          statusCode === 413 ? { ...corsHeaders, Connection: 'close' } : corsHeaders,
+        );
+      }
+    }
+
+    // Static files from dist/ (strict prefix + regular file check)
+    const rel = pathname === '/' ? '/index.html' : pathname;
+    const fullPath = path.resolve(distDir, `.${rel}`);
+    const isInsideDist = fullPath.startsWith(distPrefix);
+    let isRegularFile = false;
+    if (isInsideDist && fs.existsSync(fullPath)) {
+      try {
+        isRegularFile = fs.statSync(fullPath).isFile();
+      } catch {
+        isRegularFile = false;
+      }
+    }
+
+    if (!isInsideDist || !isRegularFile) {
+      const fallback = path.join(distDir, 'index.html');
+      if (fs.existsSync(fallback)) {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        fs.createReadStream(fallback).pipe(res);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not found. Run pnpm --filter @koff-pointer/studio build first.');
       return;
     }
-    res.writeHead(404);
-    res.end('Not found. Run pnpm --filter @koff-pointer/studio build first.');
-    return;
-  }
 
-  const ext = path.extname(fullPath);
-  res.writeHead(200, {
-    'Content-Type': MIME[ext] ?? 'application/octet-stream',
-    'X-Content-Type-Options': 'nosniff',
+    const ext = path.extname(fullPath);
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] ?? 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    fs.createReadStream(fullPath).pipe(res);
   });
-  fs.createReadStream(fullPath).pipe(res);
-});
 
-server.listen(PORT, HOST, () => {
-  process.stdout.write(`[koff-pointer-studio] Listening on http://${HOST}:${PORT}\n`);
-});
+  return { server, host: normalizedHost, port: configuredPort };
+}
+
+const isEntrypoint =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  const { server, host, port } = createStudioServer();
+  const displayHost = host.includes(':') ? `[${host}]` : host;
+  server.listen(port, host, () => {
+    process.stdout.write(`[koff-pointer-studio] Listening on http://${displayHost}:${port}\n`);
+  });
+}

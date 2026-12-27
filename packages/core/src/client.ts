@@ -130,6 +130,11 @@ export class KoffPointerClient {
     return this.call<DaemonStatus>({ cmd: 'status' }, 2500);
   }
 
+  /** Request graceful daemon shutdown without ever auto-starting a stopped daemon. */
+  shutdown(): Promise<{ stopping: boolean; socketPath: string }> {
+    return this.callOnce<{ stopping: boolean; socketPath: string }>({ cmd: 'shutdown' }, 2500);
+  }
+
   listCursors(): Promise<{ cursors: CursorState[] }> {
     return this.call<{ cursors: CursorState[] }>({ cmd: 'list_cursors' }, 2500);
   }

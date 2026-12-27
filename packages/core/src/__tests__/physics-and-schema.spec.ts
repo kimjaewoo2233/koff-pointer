@@ -10,6 +10,10 @@ import {
   minimumJerk,
   resolveSkinPreset,
   SKIN_PRESETS,
+  StudioBatchRequestSchema,
+  StudioClickRequestSchema,
+  StudioMoveRequestSchema,
+  StudioSkinRequestSchema,
 } from '../index.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -58,6 +62,33 @@ describe('koff-pointer physics, skin presets & v0.4 schemas', () => {
     expect(() => BatchActionSchema.parse({ action: 'drag', fromX: 10, fromY: 10 })).toThrow();
     expect(() => BatchActionSchema.parse({ action: 'wait_for', query: '검색', maxDepth: 30 })).toThrow();
     expect(() => BatchActionSchema.parse({ action: 'invalid' })).toThrow();
+  });
+
+  it('validates Studio HTTP request schemas for skin, move, click, and batch', () => {
+    expect(
+      StudioSkinRequestSchema.parse({ sessionId: 's1', skin: SKIN_PRESETS.emerald.skin }).sessionId,
+    ).toBe('s1');
+    expect(() =>
+      StudioSkinRequestSchema.parse({ skin: { ...SKIN_PRESETS.emerald.skin, primaryColor: 'red', size: 99 } }),
+    ).toThrow();
+
+    expect(StudioMoveRequestSchema.parse({ x: 100, y: 200 })).toMatchObject({ x: 100, y: 200 });
+    expect(() => StudioMoveRequestSchema.parse({ x: 'abc', y: 200 })).toThrow();
+
+    expect(StudioClickRequestSchema.parse({ ref: '@e1' }).ref).toBe('@e1');
+    expect(StudioClickRequestSchema.parse({ x: 10, y: 20 }).x).toBe(10);
+    expect(() => StudioClickRequestSchema.parse({})).toThrow();
+
+    expect(
+      StudioBatchRequestSchema.parse({ actions: [{ action: 'wait', ms: 50 }] }).actions.length,
+    ).toBe(1);
+    expect(() => StudioBatchRequestSchema.parse({ actions: [] })).toThrow();
+    expect(() =>
+      StudioBatchRequestSchema.parse({ actions: [{ action: 'scroll', dx: 0, dy: 0 }] }),
+    ).toThrow();
+    expect(() =>
+      StudioBatchRequestSchema.parse({ actions: [{ action: 'wait_for', maxDepth: 30 }] }),
+    ).toThrow();
   });
 
   it('keeps all package versions aligned to 0.4.0', () => {

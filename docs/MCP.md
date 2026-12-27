@@ -19,7 +19,11 @@ Auto-detect and configure supported clients (dry-run by default):
 ```bash
 pnpm setup
 node packages/cli/dist/cli.js setup --apply
+# On shared Macs, inject a private socket path into MCP env automatically:
+node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-pointer.sock"
 ```
+
+> **macOS TCC note**: Under MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), Accessibility / Screen Recording permissions apply to the host app or `koff-pointer-daemon` binary. If permissions appear disabled after rebuilding, run `node packages/cli/dist/cli.js doctor`, toggle the permission off/on in System Settings, and restart both the host app and daemon (`node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js daemon start`).
 
 Or add the server manually to your MCP client configuration (Claude Desktop, Cursor, Antigravity, etc.):
 

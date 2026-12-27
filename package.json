@@ -9,7 +9,7 @@
   "scripts": {
     "build:native": "bash native/mac-core/build.sh",
     "build": "pnpm --filter @koff-pointer/core build && pnpm --filter @koff-pointer/cli build && pnpm --filter @koff-pointer/mcp build && pnpm --filter @koff-pointer/studio build",
-    "test": "pnpm --filter @koff-pointer/core test && pnpm --filter @koff-pointer/cli test",
+    "test": "pnpm --filter @koff-pointer/core test && pnpm --filter @koff-pointer/cli test && pnpm --filter @koff-pointer/studio test",
     "typecheck": "pnpm --filter @koff-pointer/core typecheck && pnpm --filter @koff-pointer/cli typecheck && pnpm --filter @koff-pointer/mcp typecheck && pnpm --filter @koff-pointer/studio typecheck",
     "daemon": "./native/mac-core/bin/koff-pointer-daemon",
     "mcp": "node packages/mcp/dist/server.js",

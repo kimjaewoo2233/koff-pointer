@@ -41,7 +41,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Added `DispatchSourceSignal` async-signal-safe `SIGINT`/`SIGTERM` shutdown flushing `SafetyGuard` audit logs before exit, plus global `signal(SIGPIPE, SIG_IGN)` in `main.swift`.
 
 ### Security
-- Hardened `UnixSocketServer.swift` with `lstat` symlink/non-socket/other-UID refusal, live-daemon `EADDRINUSE` protection, serialized `umask(0o077)` + `chmod 0600` + `(st_dev, st_ino)` ownership tracking, `DispatchSource.makeReadSource` lifecycle, `SO_NOSIGPIPE`, `1 MiB` per-line NDJSON framing cap, `30s`/`5s` read/write timeouts, `NSLock`-backed `32`-client cap with non-blocking busy rejection, and `writeAll` partial-write/timeout handling (`11` XCTests total).
+- Hardened `UnixSocketServer.swift` with `lstat` symlink/non-socket/other-UID refusal, live-daemon `EADDRINUSE` protection, serialized `umask(0o077)` + `chmod 0600` + `(st_dev, st_ino)` ownership tracking, `DispatchSource.makeReadSource` lifecycle, `SO_NOSIGPIPE`, `1 MiB` per-line NDJSON framing cap, `30s`/`5s` read/write timeouts, `NSLock`-backed `32`-client cap with non-blocking busy rejection, and `writeAll` partial-write/timeout handling (`12` XCTests total).
+- Hardened `apps/studio/server.mjs` with fail-fast loopback-only `KOFF_POINTER_STUDIO_HOST` validation (`127.0.0.1`, `localhost`, `::1`), IPv6 loopback Host/Origin support, and runtime Zod validation across all `POST /api/*` routes (with `node:test` HTTP regression suite in `apps/studio/server.test.mjs`).
+- Added graceful `shutdown` RPC (`RpcRouter.swift`, `main.swift`, `client.shutdown()`), `koff-pointer daemon start|stop|status` CLI commands, `setup --socket <path>` MCP `env.KOFF_POINTER_SOCKET` injection (with `<= 103` byte guard), and macOS TCC/MCP troubleshooting docs in `README.md`, `README.ko.md`, and `docs/MCP.md`.
 - Removed personal email addresses from `SECURITY.md` and `CODE_OF_CONDUCT.md` ahead of public open-source release.
 
 ## [0.3.0] - 2026-12-27

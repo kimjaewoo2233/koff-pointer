@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_SOCKET_PATH } from '@koff-pointer/core';
 
 export interface SetupTarget {
   id: 'claude-desktop' | 'cursor' | 'claude-code' | 'antigravity' | 'codex';
@@ -39,8 +40,25 @@ export interface RunSetupOptions {
   apply?: boolean;
   uninstall?: boolean;
   targets?: string[];
+  socketPath?: string;
   homeDir?: string;
   projectRoot?: string;
+}
+
+const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+
+function normalizeSocketPathForMcp(rawPath: string | undefined, homeDir: string): string | undefined {
+  if (!rawPath) return undefined;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return undefined;
+  const expanded = trimmed.startsWith('~/') ? path.join(homeDir, trimmed.slice(2)) : trimmed;
+  const byteLen = Buffer.byteLength(expanded, 'utf8');
+  if (byteLen > MAX_UNIX_SOCKET_PATH_BYTES) {
+    throw new Error(
+      `Socket path exceeds macOS AF_UNIX limit (${byteLen} > ${MAX_UNIX_SOCKET_PATH_BYTES} UTF-8 bytes): ${expanded}`,
+    );
+  }
+  return expanded;
 }
 
 function resolveProjectRoot(override?: string): string {
@@ -53,6 +71,7 @@ export function mergeMcpConfigJson(
   existingRaw: string | null,
   serverScriptPath: string,
   uninstall: boolean,
+  socketPath?: string,
 ): { changed: boolean; nextJson: string } {
   let root: Record<string, unknown> = {};
   if (existingRaw !== null && existingRaw.trim().length > 0) {
@@ -78,7 +97,13 @@ export function mergeMcpConfigJson(
     return { changed: true, nextJson: `${JSON.stringify(nextRoot, null, 2)}\n` };
   }
 
-  const desired = { command: 'node', args: [serverScriptPath] };
+  const desired = socketPath
+    ? {
+        command: 'node',
+        args: [serverScriptPath],
+        env: { KOFF_POINTER_SOCKET: socketPath },
+      }
+    : { command: 'node', args: [serverScriptPath] };
   const current = servers['koff-pointer'];
   const same =
     current !== undefined && JSON.stringify(current) === JSON.stringify(desired);
@@ -174,7 +199,15 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
       ? new Set(options.targets.map((t) => t.trim().toLowerCase()).filter(Boolean))
       : null;
 
-  const detectedTargets = detectSetupTargets({ homeDir: options.homeDir });
+  const homeDir = options.homeDir ?? os.homedir();
+  const rawSocket =
+    options.socketPath ??
+    (process.env.KOFF_POINTER_SOCKET && process.env.KOFF_POINTER_SOCKET !== DEFAULT_SOCKET_PATH
+      ? process.env.KOFF_POINTER_SOCKET
+      : undefined);
+  const effectiveSocketPath = normalizeSocketPathForMcp(rawSocket, homeDir);
+
+  const detectedTargets = detectSetupTargets({ homeDir });
   const reports: SetupActionReport[] = [];
 
   for (const target of detectedTargets) {
@@ -196,7 +229,12 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
       const existingRaw = fs.existsSync(target.configPath)
         ? fs.readFileSync(target.configPath, 'utf8')
         : null;
-      const merged = mergeMcpConfigJson(existingRaw, mcpServer, mode === 'uninstall');
+      const merged = mergeMcpConfigJson(
+        existingRaw,
+        mcpServer,
+        mode === 'uninstall',
+        effectiveSocketPath,
+      );
 
       if (!merged.changed) {
         reports.push({

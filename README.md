@@ -162,7 +162,13 @@ mkdir -p -m 700 ~/.koff-pointer
 export KOFF_POINTER_SOCKET="$HOME/.koff-pointer/koff-pointer.sock"   # CLI, pnpm daemon, pnpm studio
 ```
 
-For MCP clients, pass the same absolute path via `env` (MCP clients do not expand `~`, and `setup --apply` does not write `env`, so add it manually):
+For MCP clients, pass `--socket` to `setup --apply` (or export `KOFF_POINTER_SOCKET` before running it) so `env.KOFF_POINTER_SOCKET` is written automatically:
+
+```bash
+node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-pointer.sock"
+```
+
+Or add the absolute path manually via `env` (MCP clients do not expand `~`):
 
 ```json
 {
@@ -178,6 +184,13 @@ For MCP clients, pass the same absolute path via `env` (MCP clients do not expan
 
 Avoid running Pointer Studio on shared Macs: its loopback HTTP port is reachable from other local accounts (see [SECURITY.md](./SECURITY.md)).
 
+### macOS Permissions & MCP Troubleshooting
+
+When running via MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), macOS TCC checks permissions against the host app or the spawned `koff-pointer-daemon` binary rather than your terminal:
+
+1. Run `node packages/cli/dist/cli.js doctor` to inspect `accessibilityGranted`, `inputMonitoringGranted`, and `screenRecordingGranted`.
+2. If you rebuilt the daemon with `pnpm build:native`, macOS ad-hoc signatures may reset cached TCC trust: toggle the entry **off and back on** in **System Settings → Privacy & Security**, then restart both the host app and the daemon (`node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js daemon start`).
+
 ---
 
 ## CLI Reference
@@ -185,8 +198,9 @@ Avoid running Pointer Studio on shared Macs: its loopback HTTP port is reachable
 | Command | Description |
 | --- | --- |
 | `status` | Daemon health (`daemonVersion`), display count, RSS memory, active cursors, locks, and pause state |
+| `daemon start\|stop\|status` | Start, gracefully stop (via local `shutdown` RPC), or check daemon liveness without auto-spawning |
 | `doctor [--json]` | Offline-safe health check for binary, socket security, daemon version, TCC permissions, and AI clients |
-| `setup [--apply\|--uninstall] [--targets <csv>] [--json]` | Auto-detect and configure MCP (`claude-desktop`, `cursor`) and `SKILL.md` (`claude-code`, `antigravity`, `codex`); defaults to dry-run |
+| `setup [--apply\|--uninstall] [--targets <csv>] [--socket <path>] [--json]` | Auto-detect and configure MCP (`claude-desktop`, `cursor`, optionally writing `env.KOFF_POINTER_SOCKET`) and `SKILL.md` (`claude-code`, `antigravity`, `codex`); defaults to dry-run |
 | `cursor list` / `hide [--session <id>]` | Inspect or hide session virtual cursors |
 | `cursor demo [--multi] [--session <id>]` | Run single or dual concurrent 120Hz cursor tour |
 | `cursor skin [flags]` | Update shape, preset (`8` presets), colors, size, trail, label, or motion profile |

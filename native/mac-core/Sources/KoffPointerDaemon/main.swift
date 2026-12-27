@@ -6,19 +6,38 @@ import KoffPointerCore
 private final class ShutdownController {
     private let signalQueue = DispatchQueue(label: "com.koff-pointer.signals")
     private var shuttingDown = false
+    private weak var server: UnixSocketServer?
+    private weak var safetyGuard: SafetyGuard?
 
-    func install(server: UnixSocketServer, safetyGuard: SafetyGuard) -> [DispatchSourceSignal] {
+    func attach(server: UnixSocketServer, safetyGuard: SafetyGuard) {
+        signalQueue.sync {
+            self.server = server
+            self.safetyGuard = safetyGuard
+        }
+    }
+
+    private func performShutdownLocked() {
+        guard !shuttingDown else { return }
+        shuttingDown = true
+        server?.stop()
+        safetyGuard?.flushAudit()
+        fflush(stdout)
+        fflush(stderr)
+        exit(0)
+    }
+
+    func requestShutdown() {
+        signalQueue.async { [weak self] in
+            self?.performShutdownLocked()
+        }
+    }
+
+    func install() -> [DispatchSourceSignal] {
         var sources: [DispatchSourceSignal] = []
         for sig in [SIGINT, SIGTERM] {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
             source.setEventHandler { [weak self] in
-                guard let self = self, !self.shuttingDown else { return }
-                self.shuttingDown = true
-                server.stop()
-                safetyGuard.flushAudit()
-                fflush(stdout)
-                fflush(stderr)
-                exit(0)
+                self?.performShutdownLocked()
             }
             source.resume()
             sources.append(source)
@@ -50,6 +69,9 @@ let axBridge = AXBridge(
     ocrBridge: ocrBridge
 )
 
+private let shutdownController = ShutdownController()
+let signalSources = shutdownController.install()
+
 let context = DaemonContext(
     socketPath: socketPath,
     compositor: compositor,
@@ -58,7 +80,10 @@ let context = DaemonContext(
     safetyGuard: safetyGuard,
     refStore: refStore,
     ocrBridge: ocrBridge,
-    rssProvider: currentProcessRssMb
+    rssProvider: currentProcessRssMb,
+    onShutdown: {
+        shutdownController.requestShutdown()
+    }
 )
 let router = RpcRouter.makeDefault(context: context)
 
@@ -66,8 +91,7 @@ let server = UnixSocketServer(socketPath: socketPath) { req, isCancelled in
     router.dispatch(req, isCancelled: isCancelled)
 }
 
-private let shutdownController = ShutdownController()
-let signalSources = shutdownController.install(server: server, safetyGuard: safetyGuard)
+shutdownController.attach(server: server, safetyGuard: safetyGuard)
 
 do {
     try server.start()

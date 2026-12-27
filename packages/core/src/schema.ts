@@ -458,3 +458,90 @@ export interface WaitForResult {
   matchedCount: number;
   reason: string;
 }
+
+// Studio HTTP request validation schemas (browser-safe, shared with apps/studio/server.mjs)
+export const StudioSkinRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  skin: CursorSkinSchema,
+});
+
+export const StudioMoveRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  x: z.number().finite(),
+  y: z.number().finite(),
+  label: z.string().max(40).optional(),
+  preset: MotionPresetSchema.optional(),
+  targetWidth: z.number().finite().min(1).max(2000).optional(),
+});
+
+export const StudioClickRequestSchema = z
+  .object({
+    sessionId: z.string().max(64).optional(),
+    appName: z.string().optional(),
+    x: z.number().finite().optional(),
+    y: z.number().finite().optional(),
+    ref: z.string().optional(),
+    label: z.string().max(40).optional(),
+    preset: MotionPresetSchema.optional(),
+    mode: z.enum(['virtual', 'physical']).optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (!hasValidRef(val.ref) && !hasValidCoordPair(val.x, val.y)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Studio click requires either a valid ref or finite (x, y) coordinates.',
+      });
+    }
+  });
+
+export const StudioHideRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+});
+
+export const StudioDemoRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  multi: z.boolean().optional(),
+});
+
+export const StudioSnapshotRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  appName: z.string().trim().min(1),
+  mode: z.enum(['auto', 'compact', 'diff', 'topk', 'raw']).optional(),
+  query: z.string().optional(),
+  topK: z.number().int().min(1).max(50).optional(),
+  interactiveOnly: z.boolean().optional(),
+  maxDepth: z.number().int().min(1).max(24).optional(),
+  maxVisited: z.number().int().min(50).max(8000).optional(),
+  ocrFallback: z.boolean().optional(),
+  windowId: z.string().optional(),
+});
+
+export const StudioAppClickRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  appName: z.string().optional(),
+  ref: z.string().trim().min(1),
+  label: z.string().max(40).optional(),
+});
+
+export const StudioLockAcquireRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  appName: z.string().trim().min(1),
+  windowId: z.string().optional(),
+  ttlSec: z.number().finite().min(1).max(300).optional(),
+  waitMs: z.number().finite().min(0).max(10000).optional(),
+});
+
+export const StudioLockReleaseRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  appName: z.string().optional(),
+  windowId: z.string().optional(),
+});
+
+export const StudioBatchRequestSchema = z.object({
+  sessionId: z.string().max(64).optional(),
+  appName: z.string().optional(),
+  windowId: z.string().optional(),
+  waitMs: z.number().finite().min(0).max(10000).optional(),
+  stopOnError: z.boolean().optional(),
+  actions: z.array(BatchActionSchema).min(1),
+});

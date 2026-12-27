@@ -162,7 +162,13 @@ mkdir -p -m 700 ~/.koff-pointer
 export KOFF_POINTER_SOCKET="$HOME/.koff-pointer/koff-pointer.sock"   # CLI, pnpm daemon, pnpm studio
 ```
 
-MCP 클라이언트에는 같은 절대 경로를 `env`로 전달합니다 (MCP 클라이언트는 `~`를 확장하지 않으며, `setup --apply`는 `env`를 기록하지 않으므로 직접 추가해야 합니다):
+MCP 클라이언트에는 `setup --apply --socket` 옵션을 쓰거나(또는 `KOFF_POINTER_SOCKET`을 export한 뒤 실행) `env.KOFF_POINTER_SOCKET`이 자동으로 기록되도록 할 수 있습니다:
+
+```bash
+node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-pointer.sock"
+```
+
+수동으로 등록할 때는 절대 경로를 `env`에 넣으세요 (MCP 클라이언트는 `~`를 확장하지 않습니다):
 
 ```json
 {
@@ -178,6 +184,13 @@ MCP 클라이언트에는 같은 절대 경로를 `env`로 전달합니다 (MCP 
 
 공용 Mac에서는 Pointer Studio 실행을 피하세요. Studio의 루프백 HTTP 포트는 같은 Mac의 다른 계정에서도 접근할 수 있습니다 ([SECURITY.md](./SECURITY.md) 참고).
 
+### macOS 권한 및 MCP 트러블슈팅
+
+`Claude Desktop`, `Cursor`, `Antigravity` 같은 MCP 클라이언트에서 실행할 때는 터미널이 아니라 호스트 앱 또는 실행된 `koff-pointer-daemon` 바이너리 기준으로 macOS TCC 권한이 적용됩니다:
+
+1. `node packages/cli/dist/cli.js doctor`로 `accessibilityGranted`, `inputMonitoringGranted`, `screenRecordingGranted` 상태를 먼저 확인하세요.
+2. `pnpm build:native`로 바이너리를 다시 빌드한 뒤 권한이 `false`로 돌아간다면 **시스템 설정 → 개인정보 보호 및 보안**에서 해당 항목을 **껐다가 다시 켠 뒤** 호스트 앱과 데몬(`node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js daemon start`)을 재시작하세요.
+
 ---
 
 ## CLI 요약
@@ -185,8 +198,9 @@ MCP 클라이언트에는 같은 절대 경로를 `env`로 전달합니다 (MCP 
 | 명령어 | 설명 |
 | --- | --- |
 | `status` | 데몬 상태(`daemonVersion`), 디스플레이 수, RSS 메모리, 활성 커서, 락, 일시정지 여부 확인 |
+| `daemon start\|stop\|status` | 데몬 시작, 정상 종료(로컬 `shutdown` RPC), 또는 자동 기동 없는 상태 확인 |
 | `doctor [--json]` | 바이너리, 소켓 보안, 데몬 버전, TCC 권한, AI 클라이언트 설정 오프라인 안전 진단 |
-| `setup [--apply\|--uninstall] [--targets <csv>] [--json]` | MCP(`claude-desktop`, `cursor`) 및 `SKILL.md`(`claude-code`, `antigravity`, `codex`) 자동 탐지·등록 (기본 dry-run) |
+| `setup [--apply\|--uninstall] [--targets <csv>] [--socket <path>] [--json]` | MCP(`claude-desktop`, `cursor`, `--socket` 지정 시 `env.KOFF_POINTER_SOCKET` 자동 기록) 및 `SKILL.md`(`claude-code`, `antigravity`, `codex`) 자동 탐지·등록 (기본 dry-run) |
 | `cursor list` / `hide [--session <id>]` | 세션별 가상 커서 조회 및 숨김 |
 | `cursor demo [--multi] [--session <id>]` | 단일 또는 2개 동시 120Hz 커서 투어 실행 |
 | `cursor skin [옵션]` | 모양, 프리셋(`8`종), 색상, 크기, 잔상, 라벨, 물리 모션 설정 |

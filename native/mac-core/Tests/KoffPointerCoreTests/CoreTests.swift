@@ -492,4 +492,45 @@ final class KoffPointerCoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(elapsed, 0.2)
         XCTAssertLessThan(elapsed, 2.0)
     }
+
+    func testRpcRouterShutdownInvokesInjectedCallbackAndRecordsAudit() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("kp-shut-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let logFile = tmpDir.appendingPathComponent("audit.jsonl").path
+
+        let exp = expectation(description: "onShutdown callback invoked")
+        let coord = SessionCoordinator()
+        let guardObj = SafetyGuard(env: [:], auditLogPathOverride: logFile)
+        let refStore = RefStore()
+        let ocr = VisionOcrBridge()
+        let comp = OverlayCompositor(coordinator: coord)
+        let ax = AXBridge(coordinator: coord, safetyGuard: guardObj, refStore: refStore, ocrBridge: ocr)
+
+        let ctx = DaemonContext(
+            socketPath: "/tmp/kp-test-shut.sock",
+            compositor: comp,
+            axBridge: ax,
+            coordinator: coord,
+            safetyGuard: guardObj,
+            refStore: refStore,
+            ocrBridge: ocr,
+            rssProvider: { 12.3 },
+            onShutdown: { exp.fulfill() }
+        )
+        let router = RpcRouter.makeDefault(context: ctx)
+
+        let reqJson = "{\"id\":\"s1\",\"cmd\":\"shutdown\"}".data(using: .utf8)!
+        let req = try JSONDecoder().decode(RpcRequest.self, from: reqJson)
+        let resp = router.dispatch(req)
+
+        XCTAssertTrue(resp.ok)
+        XCTAssertEqual(resp.data?["stopping"]?.value as? Bool, true)
+        wait(for: [exp], timeout: 1.0)
+
+        guardObj.flushAudit()
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        XCTAssertTrue(content.contains("\"action\":\"shutdown\""))
+        XCTAssertTrue(content.contains("\"status\":\"requested\""))
+    }
 }

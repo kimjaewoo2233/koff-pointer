@@ -1,14 +1,15 @@
 import {
   BatchActionSchema,
+  canConnectSocket,
   compressSnapshot,
   CursorShapeSchema,
   CursorSkinSchema,
   diffSnapshots,
+  KoffPointerClient,
   MotionPresetSchema,
   queryTopKElements,
   resolveSkinPreset,
   SnapshotOptimizer,
-  type KoffPointerClient,
   type SnapshotMode,
 } from '@koff-pointer/core';
 import { runDoctor } from './doctor.js';
@@ -59,6 +60,60 @@ export const handleStatus: CliCommandHandler = async (_args, { client }) => {
   return true;
 };
 
+export const handleDaemon: CliCommandHandler = async (args, { client }) => {
+  const sub = args.sub ?? 'status';
+  const socketPath = client.getSocketPath();
+
+  if (sub === 'status') {
+    const passive = new KoffPointerClient({ socketPath, autoStart: false });
+    try {
+      const status = await passive.status();
+      printJson({ running: true, ...status });
+    } catch {
+      printJson({ running: false, socketPath });
+    }
+    return true;
+  }
+
+  if (sub === 'start') {
+    const res = await client.ensureDaemon();
+    printJson({ running: true, ...res });
+    return true;
+  }
+
+  if (sub === 'stop') {
+    const started = Date.now();
+    const alive = await canConnectSocket(socketPath);
+    if (!alive) {
+      printJson({ stopped: false, alreadyStopped: true, socketPath });
+      return true;
+    }
+
+    const passive = new KoffPointerClient({ socketPath, autoStart: false });
+    await passive.shutdown();
+
+    const deadline = started + 2000;
+    let stillRunning = true;
+    while (Date.now() < deadline) {
+      stillRunning = await canConnectSocket(socketPath, 150);
+      if (!stillRunning) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    printJson({
+      stopped: !stillRunning,
+      socketPath,
+      elapsedMs: Date.now() - started,
+    });
+    if (stillRunning) {
+      process.exitCode = 1;
+    }
+    return true;
+  }
+
+  return false;
+};
+
 export const handleDoctor: CliCommandHandler = async (args) => {
   const report = await runDoctor();
   if (args.has('--json')) {
@@ -93,7 +148,7 @@ export const handleSetup: CliCommandHandler = async (args) => {
         .filter(Boolean)
     : undefined;
 
-  const result = runSetup({ apply, uninstall, targets });
+  const result = runSetup({ apply, uninstall, targets, socketPath: args.flag('--socket') });
   if (args.has('--json')) {
     printJson(result);
     return true;
@@ -452,6 +507,7 @@ export const handleBenchmark: CliCommandHandler = async (args, { client }) => {
 
 export const CLI_COMMANDS: Record<string, CliCommandHandler> = {
   status: handleStatus,
+  daemon: handleDaemon,
   doctor: handleDoctor,
   setup: handleSetup,
   cursor: handleCursor,

@@ -33,6 +33,7 @@ Operate native macOS applications through **120Hz click-through virtual cursors*
 
 ```bash
 <cli> doctor [--json]
+<cli> daemon start|stop|status
 <cli> app snapshot "Google Chrome" --session shop --format auto
 <cli> app snapshot Blender --session 3d --ocr --format compact
 <cli> cursor skin --session shop --preset-skin emerald --label "Chrome"

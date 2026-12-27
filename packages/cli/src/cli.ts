@@ -7,8 +7,9 @@ function printHelp(): void {
 
 Commands:
   status
+  daemon <start|stop|status>
   doctor [--json]
-  setup [--apply] [--uninstall] [--dry-run] [--targets <csv>] [--json]
+  setup [--apply] [--uninstall] [--dry-run] [--targets <csv>] [--socket <path>] [--json]
   cursor list
   cursor demo [--multi] [--session <id>]
   cursor skin [--session <id>] [--preset-skin <name>] [--shape <arrow|glass|ring|dot|custom-svg>] [--primary <#hex>] [--secondary <#hex>] [--size <16-48>] [--trail <0-24>] [--label <text>] [--motion <human|precise|swift|instant>]

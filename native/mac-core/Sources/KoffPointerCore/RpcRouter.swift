@@ -14,6 +14,7 @@ public struct DaemonContext {
     public let refStore: RefStore
     public let ocrBridge: VisionOcrBridge
     public let rssProvider: () -> Double
+    public let onShutdown: (() -> Void)?
 
     public init(
         socketPath: String,
@@ -23,7 +24,8 @@ public struct DaemonContext {
         safetyGuard: SafetyGuard,
         refStore: RefStore,
         ocrBridge: VisionOcrBridge,
-        rssProvider: @escaping () -> Double
+        rssProvider: @escaping () -> Double,
+        onShutdown: (() -> Void)? = nil
     ) {
         self.socketPath = socketPath
         self.compositor = compositor
@@ -33,6 +35,7 @@ public struct DaemonContext {
         self.refStore = refStore
         self.ocrBridge = ocrBridge
         self.rssProvider = rssProvider
+        self.onShutdown = onShutdown
     }
 }
 
@@ -849,6 +852,24 @@ public final class RpcRouter {
 
         router.register("batch") { req, sid, ctx, isCancelled in
             batchRegistry.executeBatch(req: req, sessionId: sid, context: ctx, isCancelled: isCancelled)
+        }
+
+        router.register("shutdown") { req, sid, ctx, _ in
+            ctx.safetyGuard.recordAudit(
+                action: "shutdown",
+                sessionId: sid,
+                target: ctx.socketPath,
+                status: "requested"
+            )
+            if let onShutdown = ctx.onShutdown {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) {
+                    onShutdown()
+                }
+            }
+            return .success(id: req.id, [
+                "stopping": true,
+                "socketPath": ctx.socketPath
+            ])
         }
 
         return router
