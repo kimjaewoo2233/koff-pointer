@@ -1,0 +1,231 @@
+<p align="center">
+  <img src="./apps/studio/public/koff-pointer-icon.png" alt="koff-pointer 아이콘" width="88" />
+</p>
+
+<h1 align="center">koff-pointer</h1>
+
+<p align="center">
+  <strong>120Hz 사람 손 물리 가상 커서</strong>, <strong>멀티 세션 커스텀 스킨</strong>, <strong>온디바이스 Vision OCR 폴백</strong>, <strong>최대 99.8% 토큰 절감 Accessibility 제어</strong>를 제공하는 오픈소스 macOS 데스크톱 에이전트 런타임입니다.
+</p>
+
+<p align="center">
+  <a href="./README.md">English</a> | <strong>한국어</strong>
+</p>
+
+---
+
+## 왜 `koff-pointer`인가요?
+
+기존의 헤드리스 데스크톱 에이전트는 화면에 커서가 보이지 않아 동작을 신뢰하기 어렵고, 사용자의 물리 마우스를 빼앗으며, 방대한 Accessibility JSON 트리를 매 턴 LLM에 보내 토큰을 낭비합니다. **`koff-pointer`는 이 세 가지를 동시에 해결합니다.**
+
+- **보이는 120Hz 가상 커서 & 스포트라이트 하이라이트**: Fitts's Law, 5차 Minimum-Jerk 가감속, 비대칭 Cubic Bézier 곡선, 오버슈트, 감쇠 미세 떨림 및 `0.42s` 타깃 하이라이트 프레임을 디스플레이별 클릭 관통 오버레이(`.screenSaver` 레벨, `ignoresMouseEvents = true`)에 렌더링합니다.
+- **물리 마우스 비침투 제어**: `AXUIElementPerformAction(kAXPressAction)`과 `kAXFocusedAttribute`로 자기 자신 + 최대 3단계 부모 노드를 탐색해 직접 조작하며, 지원하지 않는 요소에만 물리 마우스 좌표 저장/복원 `CGEvent` 폴백을 사용합니다.
+- **멀티 세션 스킨 & 윈도우 단위 락**: `8`종 프리셋(`resolveSkinPreset`) 기반 세션별 커서를 다중 모니터 위에 동시에 띄우고, TTL 기반 `app` / `app#windowId` 상호 배제 락과 `NSCondition` 대기 큐(`waitMs`), Human-Takeover 자동 양보 가드로 충돌을 방지합니다.
+- **온디바이스 Vision OCR 하이브리드**: AX 트리가 빈약한 Canvas/Metal 앱(예: Blender)에서도 `ScreenCaptureKit` + Apple `Vision` OCR을 메모리 내에서만 수행해 `@v1..@vN`(`ocr_text`) 참조를 제공합니다(디스크 저장 없음).
+- **4단계 토큰 절감 알고리즘 (v2)**: 비파괴 `lnk` 리스트 폴딩이 포함된 압축 DSL, `mode: "auto"` FNV-1a 증분 Diff, 한/영 의도 기반 Top-K 검색, 단일 왕복 11종 원자적 배치 실행으로 컨텍스트 비용을 대폭 줄입니다.
+- **SafetyGuard & 외부 의존성 0개 네이티브 코어**: 기본 패스워드 매니저 차단, `AXSecureTextField` 값 마스킹, `IsSecureEventInputEnabled()` 보호, 선택형 `0600` 마스킹 JSONL 감사 로그를 제공하며, 순수 macOS 프레임워크(`AppKit`, `CoreGraphics`, `QuartzCore`, `ApplicationServices`, `Foundation`, `Vision`, `ScreenCaptureKit`, `Carbon`)로 빌드됩니다. MCP 서버(`@koff-pointer/mcp`)는 MCP SDK 의존성 없이 `@koff-pointer/core` / `zod`만 사용합니다.
+
+---
+
+## 실측 토큰 절감 벤치마크
+
+macOS 실환경 측정 결과 (`Calculator` / `계산기`, 상호작용 요소 25개, 질의 `"7"`):
+
+| 방식 | 토큰 수 | 절감량 | 절감률 | 출력 예시 |
+| --- | ---: | ---: | ---: | --- |
+| 원본 AX JSON | `1,892` | `0` | `0%` | 전체 JSON 배열 |
+| 1단계: 압축 DSL | `252` | `1,640` | **`86.7%`** | `@e5 btn "7" [-752,1382]` (`1`개 제거) |
+| 2단계: Diff (1개 변경) | `16` | `1,877` | **`99.2%`** | `~ @e1 btn "삭제" ="01" [-752,1328]` |
+| 2단계: Diff (변경 없음) | `3` | `1,889` | **`99.8%`** | `=unchanged` |
+| 3단계: Top-K (`"7"`) | `56` | `1,836` | **`97.0%`** | `@e5 btn "7"` 1위 (`score: 26.5`) |
+| 4단계: 원자적 배치 | `3`스텝 / `1`턴 | `2`턴 | **`3×` 턴 단축** | `move -> wait -> move` (`712ms`) |
+
+> 참고: `Diff (1개 변경)`은 첫 요소의 값을 변경한 변이 원본(`1,893` tok → `16` tok, 절감 `1,877`) 기준입니다. 4단계 `batch`는 `benchmark`가 아닌 별도 `batch` 명령어 실측치입니다.
+
+실행 중인 어떤 macOS 앱에서도 1~3단계를 직접 재현할 수 있습니다:
+
+```bash
+node packages/cli/dist/cli.js benchmark Calculator --query "7"
+```
+
+---
+
+## 아키텍처
+
+```text
+[AI 에이전트: Claude / Cursor / Antigravity]       [Pointer Studio 웹 UI]
+         │  CLI (`doctor`, `0600` 캐시) 또는 MCP         │  HTTP (/api/*)
+         ▼                                               ▼
+    packages/cli · packages/mcp               apps/studio/server.mjs
+         └────────────────────────┬──────────────────────┘
+                                  ▼
+                    @koff-pointer/core (TypeScript)
+      스킨(8) · 물리 엔진 · 옵티마이저 v2(auto/fold) · IPC 클라이언트
+                                  │
+                   AF_UNIX NDJSON (/tmp/koff-pointer.sock, 0600)
+                                  ▼
+              native/mac-core/bin/koff-pointer-daemon (Swift)
+       ├─ UnixSocketServer    (lstat · SO_NOSIGPIPE · 1MiB 상한 · 타임아웃)
+       ├─ OverlayCompositor   (디스플레이별 CGDisplayBounds · TargetHighlight)
+       ├─ MotionPhysics       (Fitts · Minimum-Jerk · Cubic Bézier)
+       ├─ CursorRenderer      (arrow · glass · ring · dot · custom-svg)
+       ├─ SessionCoordinator  (app#windowId 락 · HumanTakeoverMonitor)
+       ├─ SafetyGuard         (차단 목록 · AXSecureTextField · 0600 감사 로그)
+       ├─ RefStore            (세션/앱별 @eN AX + @vN OCR ref 격리)
+       ├─ VisionOcrBridge     (온디바이스 ScreenCaptureKit + Vision OCR)
+       └─ AXBridge            (BFS + 뷰포트 우선순위 · 11종 액션)
+```
+
+---
+
+## 요구 사항
+
+- **OS**: macOS 14+ (Sonoma 이상, Apple Silicon `arm64` / Intel `x86_64`), Swift 5.9+ (Xcode Command Line Tools SwiftPM)
+- **런타임**: Node.js 20+, `pnpm` 10+
+- **macOS 권한** (시스템 설정 → 개인정보 보호 및 보안):
+  - **손쉬운 사용(Accessibility)** *(필수)*: `AXUIElement` 스냅샷, 직접 클릭/포커스, 텍스트 입력
+  - **입력 모니터링(Input Monitoring)** *(권장)*: 물리 마우스 이동 감지(Human-Takeover 양보)
+  - **화면 기록(Screen Recording)** *(선택)*: Canvas/Metal 앱 대상 Vision OCR 폴백(`--ocr` / `ocrFallback: true`) 사용 시에만 필요하며 메모리 내에서만 동작
+
+---
+
+## 빠른 시작
+
+```bash
+# 1. 워크스페이스 의존성 설치
+pnpm install
+
+# 2. 외부 의존성 없는 Swift 120Hz 데몬 컴파일
+pnpm build:native
+
+# 3. Swift 네이티브 유닛 테스트 실행 (UnixSocketServer, SafetyGuard, 락, OCR 좌표 변환)
+swift test --package-path native/mac-core
+
+# 4. 코어, CLI, MCP 서버, Studio UI 빌드
+pnpm build
+
+# 5. TypeScript 유닛 테스트 실행 (@koff-pointer/core & @koff-pointer/cli)
+pnpm test
+```
+
+별도로 데몬을 켜지 않아도 **첫 CLI·MCP 호출 시 백그라운드 데몬이 자동 기동**됩니다 (`KOFF_POINTER_NO_AUTOSTART=1`로 끌 수 있음):
+
+```bash
+# 데몬, 소켓 보안, macOS 권한, AI 클라이언트 연동 상태 점검
+node packages/cli/dist/cli.js doctor
+
+# 설치된 AI 도구 자동 탐지 미리보기 (Claude Desktop, Cursor, Claude Code, Antigravity, Codex)
+pnpm setup
+
+# MCP 설정 및 SKILL.md 자동 등록 적용
+node packages/cli/dist/cli.js setup --apply
+
+# 선택: Pointer Studio UI 실행 -> http://127.0.0.1:4173
+pnpm studio
+
+# CLI 동작 확인 (데몬 미실행 시 자동 기동)
+node packages/cli/dist/cli.js status
+node packages/cli/dist/cli.js cursor demo --multi
+node packages/cli/dist/cli.js app snapshot Calculator --format auto
+node packages/cli/dist/cli.js benchmark Calculator --query "7"
+
+# 또는 데몬 / stdio MCP 서버 수동 실행
+pnpm daemon
+pnpm mcp
+```
+
+---
+
+## MCP 서버 연동 (`@koff-pointer/mcp`)
+
+Claude Desktop, Cursor 등 MCP 호환 클라이언트에 아래 설정을 추가합니다:
+
+```json
+{
+  "mcpServers": {
+    "koff-pointer": {
+      "command": "node",
+      "args": ["/absolute/path/to/koff-pointer/packages/mcp/dist/server.js"]
+    }
+  }
+}
+```
+
+압축 DSL 문법, Diff 규칙, 리스트 폴딩 및 6개 MCP 도구(`pointer_status`, `pointer_skin`, `pointer_snapshot`, `pointer_batch`, `pointer_lock`, `pointer_demo`) 상세 명세는 [docs/MCP.md](./docs/MCP.md)를 참고하세요.
+
+### 여러 계정이 함께 쓰는 Mac
+
+`koff-pointer`는 기본적으로 단일 사용자 Mac을 전제로 합니다. 기본 소켓 `/tmp/koff-pointer.sock`은 모든 계정이 공유하는 `/tmp`에 생성되므로, 공용 Mac에서는 `KOFF_POINTER_SOCKET`으로 모든 구성 요소가 개인 디렉토리의 소켓을 쓰도록 지정하세요 (전체 경로 104바이트 미만 / UTF-8 최대 103바이트):
+
+```bash
+mkdir -p -m 700 ~/.koff-pointer
+export KOFF_POINTER_SOCKET="$HOME/.koff-pointer/koff-pointer.sock"   # CLI, pnpm daemon, pnpm studio
+```
+
+MCP 클라이언트에는 같은 절대 경로를 `env`로 전달합니다 (MCP 클라이언트는 `~`를 확장하지 않으며, `setup --apply`는 `env`를 기록하지 않으므로 직접 추가해야 합니다):
+
+```json
+{
+  "mcpServers": {
+    "koff-pointer": {
+      "command": "node",
+      "args": ["/absolute/path/to/koff-pointer/packages/mcp/dist/server.js"],
+      "env": { "KOFF_POINTER_SOCKET": "/Users/<you>/.koff-pointer/koff-pointer.sock" }
+    }
+  }
+}
+```
+
+공용 Mac에서는 Pointer Studio 실행을 피하세요. Studio의 루프백 HTTP 포트는 같은 Mac의 다른 계정에서도 접근할 수 있습니다 ([SECURITY.md](./SECURITY.md) 참고).
+
+---
+
+## CLI 요약
+
+| 명령어 | 설명 |
+| --- | --- |
+| `status` | 데몬 상태(`daemonVersion`), 디스플레이 수, RSS 메모리, 활성 커서, 락, 일시정지 여부 확인 |
+| `doctor [--json]` | 바이너리, 소켓 보안, 데몬 버전, TCC 권한, AI 클라이언트 설정 오프라인 안전 진단 |
+| `setup [--apply\|--uninstall] [--targets <csv>] [--json]` | MCP(`claude-desktop`, `cursor`) 및 `SKILL.md`(`claude-code`, `antigravity`, `codex`) 자동 탐지·등록 (기본 dry-run) |
+| `cursor list` / `hide [--session <id>]` | 세션별 가상 커서 조회 및 숨김 |
+| `cursor demo [--multi] [--session <id>]` | 단일 또는 2개 동시 120Hz 커서 투어 실행 |
+| `cursor skin [옵션]` | 모양, 프리셋(`8`종), 색상, 크기, 잔상, 라벨, 물리 모션 설정 |
+| `cursor move <x> <y>` / `click [<x> <y>] [--ref <@eN\|@vN>] [--physical]` | 가상 커서 이동 및 비침투(`virtual`) / `--physical` 클릭 |
+| `session lock <app> [--window-id <wid>] [--wait-ms <ms>]` / `unlock [<app>] [--window-id <wid>]` / `locks` | 앱 전역 또는 윈도우 단위 TTL 상호 배제 락 및 대기 큐 관리 |
+| `session pause` / `resume` | 모든 에이전트 입력 및 대기 동작(`click`, `double_click`, `right_click`, `scroll`, `drag`, `typeText`, `pressKey`, `wait_for`) 전역 일시정지 / 재개 |
+| `app list` / `launch <name>` | 실행 중 앱 목록 조회 및 실행 |
+| `app snapshot <name> [--format json\|auto\|compact\|diff\|topk\|raw] [--ocr] [--window-id <wid>] [--depth <N>] [--max-visited <N>] [--all] [--query <q>] [--k <N>]` | 최적화 모드별 AX 트리(및 선택형 Vision OCR) 스냅샷. CLI `--format auto`/`diff`는 소켓·옵션별 `0600` 임시 캐시로 상태형 증분 동작 (`compact` 호출 시에도 캐시 초기화, `KOFF_POINTER_DISABLE_CACHE=1`로 비활성화) |
+| `app click <name> <@eN\|@vN> [--session <id>]` | 앱 스냅샷(`@vN` 시 OCR 자동 활성) 후 대상을 가상 커서로 클릭 |
+| `batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] --steps '<json>'` | `[move\|click\|hover\|double_click\|right_click\|scroll\|drag\|type\|key\|wait\|wait_for]` 단일 왕복 원자적 실행 |
+| `benchmark <app> [--query <q>]` | 최적화 단계별 실측 토큰 절감률 리포트 |
+
+---
+
+## 패키지 구성
+
+| 경로 | 패키지 | 역할 |
+| --- | --- | --- |
+| `native/mac-core` | `koff-pointer-daemon` | 외부 의존성 없는 Swift 120Hz 오버레이, 물리 엔진, 락, `SafetyGuard`, Vision OCR, 하드닝된 IPC, `AXUIElement` 브릿지 |
+| `packages/core` | `@koff-pointer/core` | Zod 스키마, 8종 프리셋(`resolveSkinPreset`), TS 물리 미러, 옵티마이저 v2(`auto`/리스트 폴딩), IPC 클라이언트 (`./browser` 분리 export) |
+| `packages/cli` | `@koff-pointer/cli` | `koff-pointer` CLI 바이너리 (`doctor`, `setup`, `0600` 스냅샷 캐시) |
+| `packages/mcp` | `@koff-pointer/mcp` | MCP SDK 의존성 없는 stdio MCP 서버 (`JSON-RPC 2.0`, `2024-11-05`; `@koff-pointer/core` 사용) |
+| `apps/studio` | `@koff-pointer/studio` | 라이트 리퀴드 글래스 커서 커스터마이저, 인터랙티브 스테이지, AX 토큰 드로어 |
+
+---
+
+## 기본 동봉 에이전트 스킬 (`SKILL.md`)
+
+[skills/koff-pointer/SKILL.md](./skills/koff-pointer/SKILL.md)를 에이전트에 등록해 두면 매번 프롬프트로 설명하지 않아도 AI가 자동으로 `auto`·`--ocr`·`topk`·`diff`·`batch`·윈도우 락·`SafetyGuard` 규칙을 지켜 호출합니다. `node packages/cli/dist/cli.js setup --apply`로 한 번에 설치할 수 있습니다.
+
+## 문서
+
+- [SPEC.md](./SPEC.md) — 아키텍처 불변 규칙, 물리 수식, 로드맵 (`v0.1` ~ `v0.5+`)
+- [docs/MCP.md](./docs/MCP.md) — 압축 DSL 문법, MCP 도구 명세, 멀티 세션 락 레시피
+- [CHANGELOG.md](./CHANGELOG.md) — 릴리즈 변경 이력 (`0.1.0` ~ `0.4.0`)
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — 개발 환경, 코드 경계 규칙, PR 가이드
+- [SECURITY.md](./SECURITY.md) — 로컬 소켓 격리, `SafetyGuard`, 권한 범위, 보안 취약점 제보 절차
+- [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — 커뮤니티 행동 강령
+
+## 라이선스
+
+[MIT](./LICENSE)

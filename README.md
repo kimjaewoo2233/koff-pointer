@@ -1,0 +1,231 @@
+<p align="center">
+  <img src="./apps/studio/public/koff-pointer-icon.png" alt="koff-pointer icon" width="88" />
+</p>
+
+<h1 align="center">koff-pointer</h1>
+
+<p align="center">
+  Open-source macOS desktop agent runtime with <strong>120Hz human-like virtual cursors</strong>, <strong>customizable multi-session skins</strong>, <strong>on-device Vision OCR fallback</strong>, and <strong>up to 99.8% token-reduced Accessibility control</strong>.
+</p>
+
+<p align="center">
+  <strong>English</strong> | <a href="./README.ko.md">한국어</a>
+</p>
+
+---
+
+## Why `koff-pointer`?
+
+Headless desktop agents click invisibly, steal your physical cursor, and dump raw Accessibility trees into LLM context windows. **`koff-pointer` solves all three**:
+
+- **Visible 120Hz Virtual Cursors & Spotlight Highlights**: Renders per-display click-through overlays (`.screenSaver` level, `ignoresMouseEvents = true`) driven by Fitts's Law, 5th-order Minimum-Jerk easing, asymmetric Cubic Bézier sweeps, overshoot, damped micro-tremor, and `0.42s` target spotlight frames.
+- **Physical Mouse Untouched**: Executes semantic actions via macOS `AXUIElementPerformAction(kAXPressAction)` and `kAXFocusedAttribute` directly (element + up to 3 parent hops), falling back to save/restore `CGEvent` only when required.
+- **Multi-Session Skins & Window-Scoped Locks**: Run distinct virtual cursors (8 curated presets via `resolveSkinPreset`) across multiple displays simultaneously with TTL-based `app` or `app#windowId` locks, an `NSCondition` wait queue (`waitMs`), and automatic Human-Takeover yield.
+- **On-Device Vision OCR Hybrid**: For Canvas/Metal apps (e.g., Blender) with sparse AX trees, opt-in `ScreenCaptureKit` + Apple `Vision` OCR emits `@v1..@vN` (`ocr_text`) refs strictly in memory with zero disk writes.
+- **4-Layer Token Optimization (v2)**: Prune invalid/duplicate nodes into a compact DSL with non-destructive `lnk` folding, transmit FNV-1a incremental diffs automatically (`mode: "auto"`), retrieve Korean/English intent Top-K targets, and execute 11-action atomic batches in a single round-trip.
+- **SafetyGuard & Zero-Dependency Native Core**: Protects password managers by default, redacts `AXSecureTextField` values, enforces `IsSecureEventInputEnabled()`, writes optional `0600` redacted JSONL audit logs, and links solely against Apple system frameworks (`AppKit`, `CoreGraphics`, `QuartzCore`, `ApplicationServices`, `Foundation`, `Vision`, `ScreenCaptureKit`, `Carbon`). Ships with an MCP server (`@koff-pointer/mcp`) with zero MCP SDK dependency (runtime uses only `@koff-pointer/core` / `zod`).
+
+---
+
+## Live Token-Reduction Benchmark
+
+Measured on macOS (`Calculator` / `계산기`, 25 interactive elements, query `"7"`):
+
+| Strategy | Tokens | Saved | Reduction | Output Preview |
+| --- | ---: | ---: | ---: | --- |
+| Raw AX JSON | `1,892` | `0` | `0%` | Full verbose JSON array |
+| Layer 1: Compact DSL | `252` | `1,640` | **`86.7%`** | `@e5 btn "7" [-752,1382]` (`1` pruned) |
+| Layer 2: Diff (1 edit) | `16` | `1,877` | **`99.2%`** | `~ @e1 btn "삭제" ="01" [-752,1328]` |
+| Layer 2: Diff (unchanged) | `3` | `1,889` | **`99.8%`** | `=unchanged` |
+| Layer 3: Top-K (`"7"`) | `56` | `1,836` | **`97.0%`** | `@e5 btn "7"` ranked `#1` (`score: 26.5`) |
+| Layer 4: Atomic Batch | `3` steps / `1` turn | `2` turns | **`3×` fewer turns** | `move -> wait -> move` (`712ms`) |
+
+> Notes: `Diff (1 edit)` mutates the first element (`1,893` raw tok → `16` tok, saving `1,877`). Layer 4 `batch` is measured separately with `node packages/cli/dist/cli.js batch`, not `benchmark`.
+
+Reproduce layers 1–3 anytime against any running macOS app:
+
+```bash
+node packages/cli/dist/cli.js benchmark Calculator --query "7"
+```
+
+---
+
+## Architecture
+
+```text
+[AI Agents: Claude / Cursor / Antigravity]      [Pointer Studio Web UI]
+       │  CLI (`doctor`, `0600` cache) or MCP          │  HTTP (/api/*)
+       ▼                                               ▼
+  packages/cli · packages/mcp               apps/studio/server.mjs
+       └────────────────────────┬──────────────────────┘
+                                ▼
+                  @koff-pointer/core (TypeScript)
+      Skins (8) · Kinematics · Optimizer v2 (auto/fold) · IPC Client
+                                │
+             AF_UNIX NDJSON (/tmp/koff-pointer.sock, 0600)
+                                ▼
+            native/mac-core/bin/koff-pointer-daemon (Swift)
+     ├─ UnixSocketServer    (lstat · SO_NOSIGPIPE · 1MiB cap · timeouts)
+     ├─ OverlayCompositor   (per-display CGDisplayBounds · TargetHighlight)
+     ├─ MotionPhysics       (Fitts · Minimum-Jerk · Cubic Bézier)
+     ├─ CursorRenderer      (arrow · glass · ring · dot · custom-svg)
+     ├─ SessionCoordinator  (app#windowId locks · HumanTakeoverMonitor)
+     ├─ SafetyGuard         (deny list · AXSecureTextField · 0600 audit)
+     ├─ RefStore            (per-session/app @eN AX + @vN OCR refs)
+     ├─ VisionOcrBridge     (on-device ScreenCaptureKit + Vision OCR)
+     └─ AXBridge            (BFS + viewport priority · 11 actions)
+```
+
+---
+
+## Requirements
+
+- **OS**: macOS 14+ (Sonoma or newer, Apple Silicon `arm64` or Intel `x86_64`) with Swift 5.9+ (SwiftPM via Xcode Command Line Tools)
+- **Runtime**: Node.js 20+ and `pnpm` 10+
+- **Permissions** (System Settings → Privacy & Security):
+  - **Accessibility** *(required)*: `AXUIElement` snapshot, press, focus, and text input
+  - **Input Monitoring** *(recommended)*: Passive physical-mouse Human-Takeover detection
+  - **Screen Recording** *(optional)*: Required only for opt-in Vision OCR fallback (`--ocr` / `ocrFallback: true`) on Canvas/Metal apps; runs strictly in memory
+
+---
+
+## Quickstart
+
+```bash
+# 1. Install workspace dependencies
+pnpm install
+
+# 2. Compile the zero-dependency Swift 120Hz daemon
+pnpm build:native
+
+# 3. Run Swift native unit tests (UnixSocketServer, SafetyGuard, locks, OCR flip)
+swift test --package-path native/mac-core
+
+# 4. Build core, CLI, MCP server, and Pointer Studio UI
+pnpm build
+
+# 5. Run TypeScript unit tests (@koff-pointer/core & @koff-pointer/cli)
+pnpm test
+```
+
+Start the Studio UI, CLI, or connect AI agents — **the native daemon starts automatically** on the first CLI or MCP call (opt out with `KOFF_POINTER_NO_AUTOSTART=1`):
+
+```bash
+# Verify daemon, socket security, permissions, and client setup
+node packages/cli/dist/cli.js doctor
+
+# Auto-detect Claude Desktop, Cursor, Claude Code, Antigravity & Codex (dry-run preview)
+pnpm setup
+
+# Apply MCP config & install SKILL.md into detected agents
+node packages/cli/dist/cli.js setup --apply
+
+# Optional: Launch Pointer Studio UI -> http://127.0.0.1:4173
+pnpm studio
+
+# Try CLI commands (auto-starts daemon if not running)
+node packages/cli/dist/cli.js status
+node packages/cli/dist/cli.js cursor demo --multi
+node packages/cli/dist/cli.js app snapshot Calculator --format auto
+node packages/cli/dist/cli.js benchmark Calculator --query "7"
+
+# Or start the daemon / stdio MCP server manually
+pnpm daemon
+pnpm mcp
+```
+
+---
+
+## MCP Server Integration (`@koff-pointer/mcp`)
+
+Add `koff-pointer` to Claude Desktop, Cursor, or any MCP-compatible client:
+
+```json
+{
+  "mcpServers": {
+    "koff-pointer": {
+      "command": "node",
+      "args": ["/absolute/path/to/koff-pointer/packages/mcp/dist/server.js"]
+    }
+  }
+}
+```
+
+See [docs/MCP.md](./docs/MCP.md) for the Compact DSL grammar, diff protocol, list folding, and all 6 MCP tools (`pointer_status`, `pointer_skin`, `pointer_snapshot`, `pointer_batch`, `pointer_lock`, `pointer_demo`).
+
+### Shared (multi-user) Macs
+
+`koff-pointer` assumes a single-user Mac by default. The default socket `/tmp/koff-pointer.sock` lives in the world-shared `/tmp`, so on shared machines point every component at a private directory with `KOFF_POINTER_SOCKET` (keep the full path under 104 bytes / max 103 UTF-8 bytes):
+
+```bash
+mkdir -p -m 700 ~/.koff-pointer
+export KOFF_POINTER_SOCKET="$HOME/.koff-pointer/koff-pointer.sock"   # CLI, pnpm daemon, pnpm studio
+```
+
+For MCP clients, pass the same absolute path via `env` (MCP clients do not expand `~`, and `setup --apply` does not write `env`, so add it manually):
+
+```json
+{
+  "mcpServers": {
+    "koff-pointer": {
+      "command": "node",
+      "args": ["/absolute/path/to/koff-pointer/packages/mcp/dist/server.js"],
+      "env": { "KOFF_POINTER_SOCKET": "/Users/<you>/.koff-pointer/koff-pointer.sock" }
+    }
+  }
+}
+```
+
+Avoid running Pointer Studio on shared Macs: its loopback HTTP port is reachable from other local accounts (see [SECURITY.md](./SECURITY.md)).
+
+---
+
+## CLI Reference
+
+| Command | Description |
+| --- | --- |
+| `status` | Daemon health (`daemonVersion`), display count, RSS memory, active cursors, locks, and pause state |
+| `doctor [--json]` | Offline-safe health check for binary, socket security, daemon version, TCC permissions, and AI clients |
+| `setup [--apply\|--uninstall] [--targets <csv>] [--json]` | Auto-detect and configure MCP (`claude-desktop`, `cursor`) and `SKILL.md` (`claude-code`, `antigravity`, `codex`); defaults to dry-run |
+| `cursor list` / `hide [--session <id>]` | Inspect or hide session virtual cursors |
+| `cursor demo [--multi] [--session <id>]` | Run single or dual concurrent 120Hz cursor tour |
+| `cursor skin [flags]` | Update shape, preset (`8` presets), colors, size, trail, label, or motion profile |
+| `cursor move <x> <y>` / `click [<x> <y>] [--ref <@eN\|@vN>] [--physical]` | Animate cursor movement and trigger virtual or `--physical` click |
+| `session lock <app> [--window-id <wid>] [--wait-ms <ms>]` / `unlock [<app>] [--window-id <wid>]` / `locks` | Manage app-wide or window-scoped TTL mutual-exclusion locks with optional wait queue |
+| `session pause` / `resume` | Globally pause or resume all agent input and wait actions (`click`, `double_click`, `right_click`, `scroll`, `drag`, `typeText`, `pressKey`, `wait_for`) |
+| `app list` / `launch <name>` | List running or launch macOS applications |
+| `app snapshot <name> [--format json\|auto\|compact\|diff\|topk\|raw] [--ocr] [--window-id <wid>] [--depth <N>] [--max-visited <N>] [--all] [--query <q>] [--k <N>]` | Inspect AX tree (plus optional Vision OCR). CLI `--format auto` and `--format diff` are stateful via a `0600` temp cache scoped by socket/options (`--format compact` also primes it; disable with `KOFF_POINTER_DISABLE_CACHE=1`) |
+| `app click <name> <@eN\|@vN> [--session <id>]` | Snapshot an app (enabling OCR automatically for `@vN` refs) and click the target in virtual mode |
+| `batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] --steps '<json>'` | Execute `[move\|hover\|click\|double_click\|right_click\|scroll\|drag\|type\|key\|wait\|wait_for]` atomically in one turn |
+| `benchmark <app> [--query <q>]` | Measure real token reduction across optimization layers |
+
+---
+
+## Packages
+
+| Path | Package | Responsibility |
+| --- | --- | --- |
+| `native/mac-core` | `koff-pointer-daemon` | Zero-dependency Swift 120Hz overlay, kinematics, locks, `SafetyGuard`, Vision OCR, hardened IPC, and `AXUIElement` bridge |
+| `packages/core` | `@koff-pointer/core` | Zod schemas, 8 presets (`resolveSkinPreset`), TS kinematics mirror, Optimizer v2 (`auto` / list folding), and IPC client (`./browser` export for Vite/web) |
+| `packages/cli` | `@koff-pointer/cli` | `koff-pointer` CLI (`doctor`, `setup`, `0600` snapshot cache) |
+| `packages/mcp` | `@koff-pointer/mcp` | Zero-MCP-SDK-dependency stdio MCP server (`JSON-RPC 2.0`, `2024-11-05`; uses `@koff-pointer/core`) |
+| `apps/studio` | `@koff-pointer/studio` | Sunlit architectural Liquid Glass skin customizer, physics stage, and AX token drawer |
+
+---
+
+## Bundled Agent Skill (`SKILL.md`)
+
+`koff-pointer` ships a standard [SKILL.md](./skills/koff-pointer/SKILL.md) instructing coding agents to use `auto`, `--ocr`, `topk`, `diff`, `batch`, window-scoped locks, and `SafetyGuard` rules automatically. Install it (along with MCP configs) via `node packages/cli/dist/cli.js setup --apply`, or copy `skills/koff-pointer/SKILL.md` into your agent's skills directory.
+
+## Documentation
+
+- [SPEC.md](./SPEC.md) — Architecture invariants, kinematics math, and roadmap (`v0.1` to `v0.5+`)
+- [docs/MCP.md](./docs/MCP.md) — Compact DSL specification, MCP tools, and multi-session locking recipes
+- [CHANGELOG.md](./CHANGELOG.md) — Release history (`0.1.0` to `0.4.0`)
+- [CONTRIBUTING.md](./CONTRIBUTING.md) — Development workflow and contributor guidelines
+- [SECURITY.md](./SECURITY.md) — Local socket isolation, `SafetyGuard`, permission scope, and vulnerability reporting
+- [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards
+
+## License
+
+[MIT](./LICENSE)

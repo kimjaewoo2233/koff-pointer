@@ -1,0 +1,19 @@
+# Node / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+.pnpm-store/
+
+# Swift native daemon
+native/mac-core/bin/
+native/mac-core/.build/
+
+# Runtime / OS
+*.sock
+*.log
+.DS_Store
+.vscode/
+.idea/
+
+# Local / Private
+private/

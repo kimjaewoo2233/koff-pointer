@@ -1,0 +1,495 @@
+import CoreGraphics
+import Darwin
+import Foundation
+import QuartzCore
+import XCTest
+@testable import KoffPointerCore
+
+final class KoffPointerCoreTests: XCTestCase {
+    func testVisionCoordinateFlipBottomLeftToTopLeftCG() {
+        let winFrame = CGRect(x: -1920, y: -45, width: 1920, height: 1080)
+        // Top-left quadrant in Vision normalized coordinates (y=0.75..1.0)
+        let box = CGRect(x: 0.1, y: 0.75, width: 0.2, height: 0.25)
+        let cg = VisionCoordinateMapper.toGlobalCGBounds(normalizedBox: box, windowFrame: winFrame)
+        XCTAssertEqual(cg.x, -1920 + 192, accuracy: 0.01)
+        XCTAssertEqual(cg.y, -45.0, accuracy: 0.01)
+        XCTAssertEqual(cg.width, 384.0, accuracy: 0.01)
+        XCTAssertEqual(cg.height, 270.0, accuracy: 0.01)
+    }
+
+    func testRefStoreCoexistenceAndCrossAppIsolation() {
+        let store = RefStore()
+        let b1 = BoundsDTO(x: 10, y: 20, width: 100, height: 40)
+        let b2 = BoundsDTO(x: 300, y: 400, width: 80, height: 30)
+        store.replaceScope(sessionId: "s1", appName: "Blender", entries: [:], setLatest: true)
+        store.mergeOcrEntries(sessionId: "s1", appName: "Blender", ocrEntries: ["@v1": b1], setLatest: true)
+        store.mergeOcrEntries(sessionId: "s1", appName: "Chrome", ocrEntries: ["@v1": b2], setLatest: true)
+
+        if case .ocr(let gotBlender) = store.target(for: "@v1", sessionId: "s1", appName: "Blender") {
+            XCTAssertEqual(gotBlender.x, 10)
+        } else {
+            XCTFail("Expected Blender OCR target")
+        }
+        if case .ocr(let gotChrome) = store.target(for: "@v1", sessionId: "s1", appName: "Chrome") {
+            XCTAssertEqual(gotChrome.x, 300)
+        } else {
+            XCTFail("Expected Chrome OCR target")
+        }
+    }
+
+    func testWindowLockSchedulerAppVsWindowConflictAndEarlyWake() {
+        let scheduler = WindowLockScheduler()
+        let a = scheduler.acquire(appName: "Chrome", windowId: "101", sessionId: "s1", ttlSec: 5)
+        XCTAssertTrue(a.acquired)
+        XCTAssertEqual(a.appKey, "chrome#101")
+
+        // Different window on same app allowed
+        let b = scheduler.acquire(appName: "Chrome", windowId: "202", sessionId: "s2", ttlSec: 5)
+        XCTAssertTrue(b.acquired)
+
+        // App-wide lock conflicts with active window lock
+        let c = scheduler.acquire(appName: "Chrome", sessionId: "s3", ttlSec: 5)
+        XCTAssertFalse(c.acquired)
+
+        // Waiting session wakes immediately when owners release
+        let exp = expectation(description: "waiter wakes on release")
+        DispatchQueue.global().async {
+            let res = scheduler.acquire(appName: "Chrome", windowId: "101", sessionId: "s4", ttlSec: 5, waitMs: 2000)
+            XCTAssertTrue(res.acquired)
+            exp.fulfill()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) {
+            _ = scheduler.release(appName: "Chrome", windowId: "101", sessionId: "s1")
+        }
+        wait(for: [exp], timeout: 1.5)
+    }
+
+    func testHumanTakeoverSyntheticInputRefCount() {
+        let mon = HumanTakeoverMonitor()
+        XCTAssertFalse(mon.isSyntheticInputActive())
+        mon.beginSyntheticInput()
+        mon.beginSyntheticInput()
+        XCTAssertTrue(mon.isSyntheticInputActive())
+        mon.endSyntheticInput()
+        XCTAssertTrue(mon.isSyntheticInputActive())
+        mon.endSyntheticInput()
+        XCTAssertFalse(mon.isSyntheticInputActive())
+    }
+
+    func testSafetyGuardDefaultDenyDotBoundaryAndRedactedAudit() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("kp-audit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let logFile = tmpDir.appendingPathComponent("audit.jsonl").path
+
+        let guardObj = SafetyGuard(env: ["KOFF_POINTER_DENY_APPS": "com.example.secret"], auditLogPathOverride: logFile)
+        XCTAssertNotNil(guardObj.isAppDenied(AppIdentity(bundleId: "com.1password.1password", localizedName: "1Password")))
+        XCTAssertNotNil(guardObj.isAppDenied(AppIdentity(bundleId: "com.example.secret.helper", localizedName: "Helper")))
+        // Must NOT false-positive without dot boundary
+        XCTAssertNil(guardObj.isAppDenied(AppIdentity(bundleId: "com.example.secretive", localizedName: "Secretive")))
+
+        guardObj.recordAudit(action: "type_text", sessionId: "t1", target: "@e1", status: "ok", typedCharCount: 12)
+        guardObj.flushAuditForTesting()
+
+        let content = try String(contentsOfFile: logFile, encoding: .utf8)
+        XCTAssertTrue(content.contains("[REDACTED:12 chars]"))
+        let attrs = try FileManager.default.attributesOfItem(atPath: logFile)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(perms & 0o777, 0o600)
+    }
+
+    func testKeyboardKeyMapCompletenessAndNoMissingNavOrFn() {
+        for c in "abcdefghijklmnopqrstuvwxyz0123456789" {
+            XCTAssertNotNil(KeyboardKeyMap.keyCodes[String(c)], "Missing key \(c)")
+        }
+        for k in ["up", "down", "left", "right", "home", "end", "pageup", "pagedown", "backspace", "forwarddelete", "delete", "return", "escape", "tab", "space", "minus", "equal", "comma", "period", "slash"] {
+            XCTAssertNotNil(KeyboardKeyMap.keyCodes[k], "Missing key \(k)")
+        }
+        for f in 1...12 {
+            XCTAssertNotNil(KeyboardKeyMap.keyCodes["f\(f)"], "Missing f\(f)")
+        }
+        XCTAssertEqual(KeyboardKeyMap.keyCodes["backspace"], 51)
+        XCTAssertEqual(KeyboardKeyMap.keyCodes["forwarddelete"], 117)
+    }
+
+    // MARK: - UnixSocketServer Hardening Tests
+
+    private func makeShortSocketDir() throws -> (dir: String, sockPath: String) {
+        let dir = "/tmp/kp-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        return (dir, "\(dir)/s.sock")
+    }
+
+    private func connectTestClient(socketPath: String, timeoutSec: Double = 2.0) -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return -1 }
+
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var tv = timeval(tv_sec: Int(floor(timeoutSec)), tv_usec: Int32(round((timeoutSec - floor(timeoutSec)) * 1_000_000)))
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = socketPath.utf8CString
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count <= maxLen else {
+            close(fd)
+            return -1
+        }
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: maxLen) { dest in
+                bytes.withUnsafeBufferPointer { src in
+                    dest.initialize(from: src.baseAddress!, count: src.count)
+                }
+            }
+        }
+
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if res != 0 {
+            close(fd)
+            return -1
+        }
+        return fd
+    }
+
+    @discardableResult
+    private func writeClient(_ fd: Int32, data: Data) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+
+    private func readAllClient(_ fd: Int32) -> Data {
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { break }
+            out.append(buf, count: n)
+        }
+        return out
+    }
+
+    private func readLineClient(_ fd: Int32, buffer: inout Data) -> Data? {
+        while true {
+            if let nl = buffer.firstIndex(of: 0x0A) {
+                let line = buffer.subdata(in: buffer.startIndex..<nl)
+                buffer.removeSubrange(buffer.startIndex...nl)
+                return line
+            }
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            let n = read(fd, &chunk, chunk.count)
+            if n < 0 && errno == EINTR { continue }
+            if n <= 0 { return nil }
+            buffer.append(chunk, count: n)
+        }
+    }
+
+    private func decodeJsonObject(_ data: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    func testUnixSocketServerFramingOversizedPipeliningAndRecovery() throws {
+        let (dir, sockPath) = try makeShortSocketDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let server = UnixSocketServer(socketPath: sockPath, maxLineBytes: 1024) { req in
+            RpcResponse.success(id: req.id, ["echo": req.label ?? ""])
+        }
+        try server.start()
+        defer { server.stop() }
+
+        // (a) Oversized line WITH newline (1025B + \n)
+        do {
+            let fd = connectTestClient(socketPath: sockPath)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { close(fd) }
+            var oversized = Data(repeating: 0x61, count: 1025)
+            oversized.append(0x0A)
+            _ = writeClient(fd, data: oversized)
+            let raw = readAllClient(fd)
+            let text = String(data: raw, encoding: .utf8) ?? ""
+            XCTAssertTrue(text.contains("exceeds maximum size"), "Unexpected response: \(text)")
+            XCTAssertTrue(text.contains("\"ok\":false"))
+        }
+
+        // (b) Oversized payload WITHOUT newline (2048B)
+        do {
+            let fd = connectTestClient(socketPath: sockPath)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { close(fd) }
+            let oversizedNoNl = Data(repeating: 0x62, count: 2048)
+            _ = writeClient(fd, data: oversizedNoNl)
+            let raw = readAllClient(fd)
+            let text = String(data: raw, encoding: .utf8) ?? ""
+            XCTAssertTrue(text.contains("exceeds maximum size"), "Unexpected response: \(text)")
+        }
+
+        // (c) Pipelined valid lines totaling > 1024B (each <= 1024B) BOTH succeed
+        do {
+            let fd = connectTestClient(socketPath: sockPath)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { close(fd) }
+            let pad = String(repeating: "x", count: 540)
+            let line1 = "{\"id\":\"p1\",\"cmd\":\"ping\",\"label\":\"\(pad)\"}\n"
+            let line2 = "{\"id\":\"p2\",\"cmd\":\"ping\",\"label\":\"\(pad)\"}\n"
+            let combined = Data((line1 + line2).utf8)
+            XCTAssertGreaterThan(combined.count, 1024)
+            XCTAssertTrue(writeClient(fd, data: combined))
+            var rx = Data()
+            let r1 = readLineClient(fd, buffer: &rx).flatMap { decodeJsonObject($0) }
+            let r2 = readLineClient(fd, buffer: &rx).flatMap { decodeJsonObject($0) }
+            XCTAssertEqual(r1?["ok"] as? Bool, true)
+            XCTAssertEqual(r1?["id"] as? String, "p1")
+            XCTAssertEqual(r2?["ok"] as? Bool, true)
+            XCTAssertEqual(r2?["id"] as? String, "p2")
+        }
+
+        // (d) Bare empty line skipped cleanly + (e) fresh client recovery
+        do {
+            let fd = connectTestClient(socketPath: sockPath)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            defer { close(fd) }
+            XCTAssertTrue(writeClient(fd, data: Data("\n{\"id\":\"ok1\",\"cmd\":\"ping\"}\n".utf8)))
+            var rx = Data()
+            let r = readLineClient(fd, buffer: &rx).flatMap { decodeJsonObject($0) }
+            XCTAssertEqual(r?["ok"] as? Bool, true)
+            XCTAssertEqual(r?["id"] as? String, "ok1")
+        }
+    }
+
+    func testUnixSocketServerSurvivesClientDisconnectDuringLargeWrite() throws {
+        let (dir, sockPath) = try makeShortSocketDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let handlerEntered = DispatchSemaphore(value: 0)
+        let clientClosed = DispatchSemaphore(value: 0)
+        let largePayload = String(repeating: "A", count: 524_288)
+
+        let server = UnixSocketServer(socketPath: sockPath) { req in
+            if req.cmd == "big" {
+                handlerEntered.signal()
+                _ = clientClosed.wait(timeout: .now() + 2.0)
+                return RpcResponse.success(id: req.id, ["blob": largePayload])
+            }
+            return RpcResponse.success(id: req.id, ["alive": true])
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let fd = connectTestClient(socketPath: sockPath)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        XCTAssertTrue(writeClient(fd, data: Data("{\"id\":\"big1\",\"cmd\":\"big\"}\n".utf8)))
+        XCTAssertEqual(handlerEntered.wait(timeout: .now() + 2.0), .success)
+        close(fd)
+        clientClosed.signal()
+
+        // Allow server writeAll to hit EPIPE and unwind cleanly without SIGPIPE crash.
+        usleep(150_000)
+
+        let checkFd = connectTestClient(socketPath: sockPath)
+        XCTAssertGreaterThanOrEqual(checkFd, 0)
+        defer { close(checkFd) }
+        XCTAssertTrue(writeClient(checkFd, data: Data("{\"id\":\"after\",\"cmd\":\"ping\"}\n".utf8)))
+        var rx = Data()
+        let resp = readLineClient(checkFd, buffer: &rx).flatMap { decodeJsonObject($0) }
+        XCTAssertEqual(resp?["ok"] as? Bool, true)
+        XCTAssertEqual(resp?["id"] as? String, "after")
+    }
+
+    func testUnixSocketServerWriteAllDeliversLargeResponseIntact() throws {
+        let (dir, sockPath) = try makeShortSocketDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let expected = String(repeating: "Z", count: 524_288)
+        let server = UnixSocketServer(socketPath: sockPath) { req in
+            RpcResponse.success(id: req.id, ["blob": expected])
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let fd = connectTestClient(socketPath: sockPath, timeoutSec: 5.0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertTrue(writeClient(fd, data: Data("{\"id\":\"large\",\"cmd\":\"get\"}\n".utf8)))
+        var rx = Data()
+        let line = readLineClient(fd, buffer: &rx)
+        XCTAssertNotNil(line)
+        let json = line.flatMap { decodeJsonObject($0) }
+        XCTAssertEqual(json?["ok"] as? Bool, true)
+        let dataObj = json?["data"] as? [String: Any]
+        let blob = dataObj?["blob"] as? String
+        XCTAssertEqual(blob?.count, 524_288)
+        XCTAssertEqual(blob, expected)
+    }
+
+    func testUnixSocketServerStartSafetyRefusesSymlinkRegularFileLiveSocketAndRecoversStale() throws {
+        let (dir, sockPath) = try makeShortSocketDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        // 1. Refuse existing regular file without deleting it
+        let regularPath = "\(dir)/regular.sock"
+        XCTAssertTrue(FileManager.default.createFile(atPath: regularPath, contents: Data("keep".utf8)))
+        let regServer = UnixSocketServer(socketPath: regularPath) { req in RpcResponse.success(id: req.id, [:]) }
+        XCTAssertThrowsError(try regServer.start())
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: regularPath)), Data("keep".utf8))
+
+        // 2. Refuse symlink without deleting target or symlink
+        let targetPath = "\(dir)/target.txt"
+        let linkPath = "\(dir)/link.sock"
+        XCTAssertTrue(FileManager.default.createFile(atPath: targetPath, contents: Data("safe".utf8)))
+        try FileManager.default.createSymbolicLink(atPath: linkPath, withDestinationPath: targetPath)
+        let symServer = UnixSocketServer(socketPath: linkPath) { req in RpcResponse.success(id: req.id, [:]) }
+        XCTAssertThrowsError(try symServer.start())
+        let attrs = try FileManager.default.attributesOfItem(atPath: linkPath)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: targetPath)), Data("safe".utf8))
+
+        // 3. Live server prevents second server from clobbering socket
+        let live1 = UnixSocketServer(socketPath: sockPath) { req in RpcResponse.success(id: req.id, ["from": "live1"]) }
+        try live1.start()
+        let live2 = UnixSocketServer(socketPath: sockPath) { req in RpcResponse.success(id: req.id, ["from": "live2"]) }
+        XCTAssertThrowsError(try live2.start())
+
+        // Confirm live1 still answers
+        let fd1 = connectTestClient(socketPath: sockPath)
+        XCTAssertGreaterThanOrEqual(fd1, 0)
+        XCTAssertTrue(writeClient(fd1, data: Data("{\"id\":\"1\",\"cmd\":\"ping\"}\n".utf8)))
+        var rx1 = Data()
+        let resp1 = readLineClient(fd1, buffer: &rx1).flatMap { decodeJsonObject($0) }
+        close(fd1)
+        XCTAssertEqual((resp1?["data"] as? [String: Any])?["from"] as? String, "live1")
+
+        // 4. Double stop() must not unlink a newly started server's socket
+        live1.stop()
+        let replacement = UnixSocketServer(socketPath: sockPath) { req in RpcResponse.success(id: req.id, ["from": "new"]) }
+        try replacement.start()
+        live1.stop() // Must be a no-op!
+        var newSt = stat()
+        XCTAssertEqual(lstat(sockPath, &newSt), 0)
+        XCTAssertEqual(newSt.st_mode & 0o777, 0o600)
+        replacement.stop()
+
+        // 5. Dead stale socket owned by current uid is recovered cleanly with 0600 permissions
+        let deadFd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(deadFd, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = sockPath.utf8CString
+        let sunPathCap = MemoryLayout.size(ofValue: addr.sun_path)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: sunPathCap) { dest in
+                pathBytes.withUnsafeBufferPointer { src in
+                    dest.initialize(from: src.baseAddress!, count: src.count)
+                }
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(deadFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        close(deadFd)
+
+        let recovered = UnixSocketServer(socketPath: sockPath) { req in RpcResponse.success(id: req.id, ["recovered": true]) }
+        try recovered.start()
+        defer { recovered.stop() }
+        var recSt = stat()
+        XCTAssertEqual(lstat(sockPath, &recSt), 0)
+        XCTAssertEqual(recSt.st_mode & 0o777, 0o600)
+
+        let fdRec = connectTestClient(socketPath: sockPath)
+        XCTAssertGreaterThanOrEqual(fdRec, 0)
+        defer { close(fdRec) }
+        XCTAssertTrue(writeClient(fdRec, data: Data("{\"id\":\"r1\",\"cmd\":\"ping\"}\n".utf8)))
+        var rxRec = Data()
+        let respRec = readLineClient(fdRec, buffer: &rxRec).flatMap { decodeJsonObject($0) }
+        XCTAssertEqual(respRec?["ok"] as? Bool, true)
+    }
+
+    func testUnixSocketServerStalledReaderTimesOutCleanly() throws {
+        let (dir, sockPath) = try makeShortSocketDir()
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let handlerEntered = DispatchSemaphore(value: 0)
+        let largePayload = String(repeating: "Q", count: 524_288)
+
+        let server = UnixSocketServer(
+            socketPath: sockPath,
+            writeTimeoutSec: 0.3,
+            maxConcurrentClients: 1
+        ) { req in
+            if req.cmd == "big" {
+                handlerEntered.signal()
+                return RpcResponse.success(id: req.id, ["blob": largePayload])
+            }
+            return RpcResponse.success(id: req.id, ["alive": true])
+        }
+        try server.start()
+        defer { server.stop() }
+
+        // Stalled client holds the single slot and never reads from its FD.
+        let stalledFd = connectTestClient(socketPath: sockPath, timeoutSec: 2.0)
+        XCTAssertGreaterThanOrEqual(stalledFd, 0)
+        defer { close(stalledFd) }
+        XCTAssertTrue(writeClient(stalledFd, data: Data("{\"id\":\"stall\",\"cmd\":\"big\"}\n".utf8)))
+        XCTAssertEqual(handlerEntered.wait(timeout: .now() + 2.0), .success)
+
+        let start = CACurrentMediaTime()
+        usleep(100_000)
+
+        var sawBusy = false
+        var recovered = false
+        while CACurrentMediaTime() - start < 2.0 {
+            let pollFd = connectTestClient(socketPath: sockPath, timeoutSec: 0.5)
+            if pollFd < 0 {
+                usleep(25_000)
+                continue
+            }
+            let wrote = writeClient(pollFd, data: Data("{\"id\":\"p\",\"cmd\":\"ping\"}\n".utf8))
+            var rx = Data()
+            let line = readLineClient(pollFd, buffer: &rx)
+            close(pollFd)
+
+            if let json = line.flatMap({ decodeJsonObject($0) }) {
+                if json["ok"] as? Bool == true {
+                    recovered = true
+                    break
+                }
+                if (json["error"] as? String)?.contains("busy") == true {
+                    sawBusy = true
+                }
+            } else if !wrote {
+                // Busy socket may close before write completes; retry.
+                sawBusy = true
+            }
+            usleep(25_000)
+        }
+
+        let elapsed = CACurrentMediaTime() - start
+        XCTAssertTrue(recovered, "Single-slot server did not recover after stalled-reader timeout (sawBusy=\(sawBusy))")
+        XCTAssertGreaterThanOrEqual(elapsed, 0.2)
+        XCTAssertLessThan(elapsed, 2.0)
+    }
+}

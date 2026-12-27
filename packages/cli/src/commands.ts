@@ -1,0 +1,462 @@
+import {
+  BatchActionSchema,
+  compressSnapshot,
+  CursorShapeSchema,
+  CursorSkinSchema,
+  diffSnapshots,
+  MotionPresetSchema,
+  queryTopKElements,
+  resolveSkinPreset,
+  SnapshotOptimizer,
+  type KoffPointerClient,
+  type SnapshotMode,
+} from '@koff-pointer/core';
+import { runDoctor } from './doctor.js';
+import { runSetup } from './setup.js';
+import { loadCachedSnapshot, saveCachedSnapshot } from './snapshot-cache.js';
+
+const SUPPORTED_SNAPSHOT_FORMATS = new Set(['json', 'compact', 'diff', 'topk', 'raw', 'auto']);
+
+export class CliArgs {
+  constructor(readonly raw: string[]) {}
+
+  get group(): string | undefined {
+    return this.raw[0];
+  }
+
+  get sub(): string | undefined {
+    return this.raw[1];
+  }
+
+  arg(index: number): string | undefined {
+    return this.raw[index];
+  }
+
+  flag(name: string): string | undefined {
+    const idx = this.raw.indexOf(name);
+    if (idx === -1) return undefined;
+    return this.raw[idx + 1];
+  }
+
+  has(name: string): boolean {
+    return this.raw.includes(name);
+  }
+}
+
+export interface CliContext {
+  client: KoffPointerClient;
+  optimizer: SnapshotOptimizer;
+}
+
+export type CliCommandHandler = (args: CliArgs, ctx: CliContext) => Promise<boolean>;
+
+function printJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+export const handleStatus: CliCommandHandler = async (_args, { client }) => {
+  printJson(await client.status());
+  return true;
+};
+
+export const handleDoctor: CliCommandHandler = async (args) => {
+  const report = await runDoctor();
+  if (args.has('--json')) {
+    printJson(report);
+  } else {
+    process.stdout.write(`koff-pointer doctor (expected v${report.expectedVersion})\n`);
+    for (const c of report.checks) {
+      const badge = c.status === 'ok' ? 'OK  ' : c.status === 'warn' ? 'WARN' : 'FAIL';
+      process.stdout.write(`  [${badge}] ${c.label}: ${c.detail}\n`);
+      if (c.fixHint) {
+        process.stdout.write(`         fix: ${c.fixHint}\n`);
+      }
+    }
+    process.stdout.write(
+      `\nOverall: ${report.ok ? (report.hasWarnings ? 'OK (with warnings)' : 'HEALTHY') : 'FAILED'}\n`,
+    );
+  }
+  if (!report.ok) {
+    process.exitCode = 1;
+  }
+  return true;
+};
+
+export const handleSetup: CliCommandHandler = async (args) => {
+  const apply = args.has('--apply') && !args.has('--dry-run');
+  const uninstall = args.has('--uninstall');
+  const targetsFlag = args.flag('--targets');
+  const targets = targetsFlag
+    ? targetsFlag
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+
+  const result = runSetup({ apply, uninstall, targets });
+  if (args.has('--json')) {
+    printJson(result);
+    return true;
+  }
+
+  process.stdout.write(`koff-pointer setup (${result.mode})\n`);
+  process.stdout.write(
+    `  daemon: ${result.readiness.daemonReady ? 'ready' : 'missing'} (${result.readiness.daemonBinary})\n`,
+  );
+  process.stdout.write(
+    `  mcp:    ${result.readiness.mcpReady ? 'ready' : 'missing'} (${result.readiness.mcpServer})\n`,
+  );
+  process.stdout.write(
+    `  skill:  ${result.readiness.skillReady ? 'ready' : 'missing'} (${result.readiness.skillFile})\n\n`,
+  );
+  for (const t of result.targets) {
+    process.stdout.write(
+      `  [${t.action.toUpperCase()}] ${t.label} -> ${t.configPath} (${t.message})\n`,
+    );
+  }
+  if (result.mode === 'dry-run') {
+    process.stdout.write('\nDry-run only. Re-run with --apply to write changes.\n');
+  }
+  return true;
+};
+
+export const handleCursor: CliCommandHandler = async (args, { client }) => {
+  const sessionId = args.flag('--session') ?? 'default';
+  const sub = args.sub;
+  const arg1 = args.arg(2);
+  const arg2 = args.arg(3);
+
+  if (sub === 'list') {
+    printJson(await client.listCursors());
+    return true;
+  }
+  if (sub === 'hide') {
+    printJson(await client.hideCursor(args.flag('--session')));
+    return true;
+  }
+  if (sub === 'demo') {
+    printJson(await client.demoTour({ sessionId, multi: args.has('--multi') }));
+    return true;
+  }
+  if (sub === 'skin') {
+    const presetFlag = args.flag('--preset-skin');
+    const base = resolveSkinPreset(presetFlag).skin;
+    const shapeFlag = args.flag('--shape');
+    const motionFlag = args.flag('--motion');
+    const sizeFlag = args.flag('--size');
+    const trailFlag = args.flag('--trail');
+    const merged = CursorSkinSchema.parse({
+      ...base,
+      shape: shapeFlag ? CursorShapeSchema.parse(shapeFlag) : base.shape,
+      primaryColor: args.flag('--primary') ?? base.primaryColor,
+      secondaryColor: args.flag('--secondary') ?? base.secondaryColor,
+      size: sizeFlag ? Number(sizeFlag) : base.size,
+      trailLength: trailFlag ? Number(trailFlag) : base.trailLength,
+      label: args.flag('--label') ?? base.label,
+      preset: motionFlag ? MotionPresetSchema.parse(motionFlag) : base.preset,
+    });
+    printJson(await client.setSkin(sessionId, merged));
+    return true;
+  }
+  if (sub === 'move') {
+    const x = Number(arg1);
+    const y = Number(arg2);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      throw new Error('Usage: koff-pointer cursor move <x> <y>');
+    }
+    const motion = args.flag('--motion');
+    printJson(
+      await client.move({
+        sessionId,
+        x,
+        y,
+        label: args.flag('--label'),
+        preset: motion ? MotionPresetSchema.parse(motion) : undefined,
+      }),
+    );
+    return true;
+  }
+  if (sub === 'click') {
+    const ref = args.flag('--ref');
+    const x = arg1 !== undefined && !arg1.startsWith('--') ? Number(arg1) : undefined;
+    const y = arg2 !== undefined && !arg2.startsWith('--') ? Number(arg2) : undefined;
+    printJson(
+      await client.click({
+        sessionId,
+        x: Number.isFinite(x) ? x : undefined,
+        y: Number.isFinite(y) ? y : undefined,
+        ref,
+        label: args.flag('--label'),
+        mode: args.has('--physical') ? 'physical' : 'virtual',
+      }),
+    );
+    return true;
+  }
+  return false;
+};
+
+export const handleSession: CliCommandHandler = async (args, { client }) => {
+  const sessionId = args.flag('--session') ?? 'default';
+  const sub = args.sub;
+  const arg1 = args.arg(2);
+
+  if (sub === 'lock') {
+    if (!arg1) {
+      throw new Error(
+        'Usage: koff-pointer session lock <app> [--session <id>] [--window-id <wid>] [--ttl <sec>] [--wait-ms <ms>]',
+      );
+    }
+    const ttlFlag = args.flag('--ttl');
+    const windowId = args.flag('--window-id');
+    const waitMsFlag = args.flag('--wait-ms');
+    printJson(
+      await client.lockApp(arg1, sessionId, ttlFlag ? Number(ttlFlag) : 15, {
+        windowId,
+        waitMs: waitMsFlag ? Number(waitMsFlag) : 0,
+      }),
+    );
+    return true;
+  }
+  if (sub === 'unlock') {
+    const targetApp = arg1 && !arg1.startsWith('--') ? arg1 : undefined;
+    const windowId = args.flag('--window-id');
+    printJson(await client.unlockApp(targetApp, sessionId, windowId));
+    return true;
+  }
+  if (sub === 'locks') {
+    printJson(await client.listLocks());
+    return true;
+  }
+  if (sub === 'pause') {
+    printJson(await client.pauseAgents());
+    return true;
+  }
+  if (sub === 'resume') {
+    printJson(await client.resumeAgents());
+    return true;
+  }
+  return false;
+};
+
+export const handleApp: CliCommandHandler = async (args, { client, optimizer }) => {
+  const sub = args.sub;
+  const arg1 = args.arg(2);
+  const arg2 = args.arg(3);
+
+  if (sub === 'list') {
+    printJson(await client.listApps());
+    return true;
+  }
+  if (sub === 'launch') {
+    if (!arg1) throw new Error('Usage: koff-pointer app launch <name>');
+    printJson(await client.launchApp(arg1, true));
+    return true;
+  }
+  if (sub === 'snapshot') {
+    if (!arg1) throw new Error('Usage: koff-pointer app snapshot <name>');
+    const sessionId = args.flag('--session') ?? 'default';
+    const depthStr = args.flag('--depth');
+    const maxDepth = depthStr ? Number(depthStr) : 8;
+    const maxVisitedStr = args.flag('--max-visited');
+    const maxVisited = maxVisitedStr ? Number(maxVisitedStr) : 2000;
+    const interactiveOnly = !args.has('--all');
+    const ocrFallback = args.has('--ocr');
+    const windowId = args.flag('--window-id');
+    const format = args.flag('--format') ?? 'json';
+
+    if (!SUPPORTED_SNAPSHOT_FORMATS.has(format)) {
+      throw new Error(
+        `Unknown --format "${format}". Valid formats: ${Array.from(SUPPORTED_SNAPSHOT_FORMATS).join(', ')}`,
+      );
+    }
+
+    const snap = await client.snapshot(arg1, {
+      sessionId,
+      interactiveOnly,
+      maxDepth,
+      maxVisited,
+      ocrFallback,
+      windowId,
+    });
+    if (format === 'json') {
+      printJson(snap);
+      return true;
+    }
+
+    const mode = format as SnapshotMode;
+    const cacheKey = {
+      socketPath: client.getSocketPath(),
+      sessionId,
+      appName: snap.appName,
+      windowId: windowId ?? snap.windowId,
+      interactiveOnly,
+      maxDepth,
+      ocrFallback,
+    };
+
+    if (mode === 'auto' || mode === 'diff') {
+      const daemonVersion = (await client.status().catch(() => null))?.daemonVersion ?? '0.4.0';
+      const cached = loadCachedSnapshot(cacheKey, {
+        daemonVersion,
+        appPid: snap.appPid,
+      });
+      if (cached) {
+        optimizer.seedPrevSnapshot(sessionId, snap.appName, cached);
+      }
+
+      const kStr = args.flag('--k');
+      const { optimization } = optimizer.optimize({
+        sessionId,
+        appName: snap.appName,
+        elements: snap.elements,
+        mode,
+        query: args.flag('--query') ?? '',
+        topK: kStr ? Number(kStr) : 8,
+      });
+
+      if (optimization.snapshot) {
+        saveCachedSnapshot(cacheKey, optimization.snapshot, {
+          daemonVersion,
+          appPid: snap.appPid,
+        });
+      }
+
+      process.stdout.write(`${optimization.dsl}\n`);
+      const ocrTag = snap.ocrFallbackUsed ? ` ocr:${snap.ocrCount ?? 0}` : '';
+      const foldTag = optimization.foldedCount ? ` folded:${optimization.foldedCount}` : '';
+      process.stderr.write(
+        `[${optimization.mode}] ${optimization.rawTokens} tok -> ${optimization.optimizedTokens} tok (-${optimization.savingsPct}%, kept ${optimization.keptCount}/${snap.count}${foldTag}${ocrTag})\n`,
+      );
+      if (snap.ocrError) {
+        process.stderr.write(`[ocr-warn] ${snap.ocrError}\n`);
+      }
+      return true;
+    }
+
+    const kStr = args.flag('--k');
+    const { optimization } = optimizer.optimize({
+      sessionId,
+      appName: snap.appName,
+      elements: snap.elements,
+      mode,
+      query: args.flag('--query') ?? '',
+      topK: kStr ? Number(kStr) : 8,
+    });
+    if (mode === 'compact' && optimization.snapshot) {
+      saveCachedSnapshot(cacheKey, optimization.snapshot, {
+        daemonVersion: '0.4.0',
+        appPid: snap.appPid,
+      });
+    }
+    process.stdout.write(`${optimization.dsl}\n`);
+    const ocrTag = snap.ocrFallbackUsed ? ` ocr:${snap.ocrCount ?? 0}` : '';
+    const foldTag = optimization.foldedCount ? ` folded:${optimization.foldedCount}` : '';
+    process.stderr.write(
+      `[${optimization.mode}] ${optimization.rawTokens} tok -> ${optimization.optimizedTokens} tok (-${optimization.savingsPct}%, kept ${optimization.keptCount}/${snap.count}${foldTag}${ocrTag})\n`,
+    );
+    if (snap.ocrError) {
+      process.stderr.write(`[ocr-warn] ${snap.ocrError}\n`);
+    }
+    return true;
+  }
+  if (sub === 'click') {
+    if (!arg1 || !arg2) throw new Error('Usage: koff-pointer app click <name> <@eN|@vN>');
+    const sessionId = args.flag('--session') ?? 'default';
+    await client.snapshot(arg1, {
+      sessionId,
+      interactiveOnly: true,
+      ocrFallback: arg2.startsWith('@v'),
+    });
+    printJson(await client.click({ sessionId, appName: arg1, ref: arg2, label: arg2 }));
+    return true;
+  }
+  return false;
+};
+
+export const handleBatch: CliCommandHandler = async (args, { client }) => {
+  const sessionId = args.flag('--session') ?? 'default';
+  const appName = args.flag('--app');
+  const windowId = args.flag('--window-id');
+  const waitMsFlag = args.flag('--wait-ms');
+  const stepsRaw = args.flag('--steps');
+  if (!stepsRaw) {
+    throw new Error(
+      "Usage: koff-pointer batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] --steps '<json>'",
+    );
+  }
+  const parsedRaw = JSON.parse(stepsRaw);
+  if (!Array.isArray(parsedRaw) || parsedRaw.length === 0) {
+    throw new Error('--steps must be a non-empty JSON array');
+  }
+  const actions = parsedRaw.map((step) => BatchActionSchema.parse(step));
+  printJson(
+    await client.batch({
+      sessionId,
+      appName,
+      windowId,
+      waitMs: waitMsFlag ? Number(waitMsFlag) : undefined,
+      actions,
+    }),
+  );
+  return true;
+};
+
+export const handleBenchmark: CliCommandHandler = async (args, { client }) => {
+  const appName = args.sub;
+  if (!appName) throw new Error('Usage: koff-pointer benchmark <app> [--query <q>]');
+  const query = args.flag('--query') ?? '7';
+  const snap = await client.snapshot(appName, { sessionId: 'benchmark', interactiveOnly: true });
+  const compact = compressSnapshot(snap.elements);
+  const unchanged = diffSnapshots(compact, snap.elements);
+  const mutated = snap.elements.map((el, i) =>
+    i === 0 ? { ...el, value: `${el.value || '0'}1` } : el,
+  );
+  const oneEdit = diffSnapshots(compact, mutated);
+  const topk = queryTopKElements(snap.elements, query, { k: 5 });
+
+  printJson({
+    appName: snap.appName,
+    elementCount: snap.count,
+    query,
+    results: {
+      rawJson: { tokens: compact.rawTokens, savingsPct: 0 },
+      compactDsl: {
+        tokens: compact.optimizedTokens,
+        savedTokens: compact.savedTokens,
+        savingsPct: compact.savingsPct,
+        prunedCount: compact.prunedCount,
+        foldedCount: compact.foldedCount,
+      },
+      diffUnchanged: {
+        tokens: unchanged.optimizedTokens,
+        savedTokens: unchanged.savedTokens,
+        savingsPct: unchanged.savingsPct,
+        dsl: unchanged.dsl,
+      },
+      diffOneEdit: {
+        tokens: oneEdit.optimizedTokens,
+        savedTokens: oneEdit.savedTokens,
+        savingsPct: oneEdit.savingsPct,
+        dsl: oneEdit.dsl,
+      },
+      topK: {
+        tokens: topk.optimizedTokens,
+        savedTokens: topk.savedTokens,
+        savingsPct: topk.savingsPct,
+        matches: topk.matches.map((m) => ({ ref: m.ref, score: m.score, line: m.line })),
+      },
+    },
+  });
+  return true;
+};
+
+export const CLI_COMMANDS: Record<string, CliCommandHandler> = {
+  status: handleStatus,
+  doctor: handleDoctor,
+  setup: handleSetup,
+  cursor: handleCursor,
+  session: handleSession,
+  app: handleApp,
+  batch: handleBatch,
+  benchmark: handleBenchmark,
+};

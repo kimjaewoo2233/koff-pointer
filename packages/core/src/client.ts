@@ -1,0 +1,363 @@
+import * as net from 'node:net';
+import { ensureDaemonRunning, type EnsureDaemonResult } from './daemon-launcher.js';
+import {
+  DEFAULT_SOCKET_PATH,
+  type AgentPauseState,
+  type BatchAction,
+  type BatchResult,
+  type CursorSkin,
+  type CursorState,
+  type DaemonStatus,
+  type LockAcquireResult,
+  type MotionPreset,
+  type RunningApp,
+  type SnapshotResult,
+  type WaitForResult,
+  type WindowLock,
+} from './schema.js';
+
+interface RpcEnvelope<T> {
+  id?: string;
+  ok: boolean;
+  error?: string;
+  data?: T;
+}
+
+export interface KoffPointerClientOptions {
+  socketPath?: string;
+  autoStart?: boolean;
+  daemonBin?: string;
+}
+
+function isSocketUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: string }).code;
+  return code === 'ENOENT' || code === 'ECONNREFUSED';
+}
+
+export class KoffPointerClient {
+  private readonly socketPath: string;
+  private readonly autoStart: boolean;
+  private readonly daemonBin?: string;
+  private reqCounter = 0;
+
+  constructor(options?: string | KoffPointerClientOptions) {
+    if (typeof options === 'string') {
+      this.socketPath = options;
+      this.autoStart = process.env.KOFF_POINTER_NO_AUTOSTART !== '1';
+      this.daemonBin = undefined;
+    } else {
+      this.socketPath =
+        options?.socketPath ?? process.env.KOFF_POINTER_SOCKET ?? DEFAULT_SOCKET_PATH;
+      this.autoStart =
+        options?.autoStart ?? process.env.KOFF_POINTER_NO_AUTOSTART !== '1';
+      this.daemonBin = options?.daemonBin;
+    }
+  }
+
+  getSocketPath(): string {
+    return this.socketPath;
+  }
+
+  ensureDaemon(): Promise<EnsureDaemonResult> {
+    return ensureDaemonRunning(this.socketPath, { daemonBin: this.daemonBin });
+  }
+
+  private callOnce<T>(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<T> {
+    const id = `req-${++this.reqCounter}`;
+    return new Promise<T>((resolve, reject) => {
+      const socket = net.createConnection(this.socketPath);
+      let buffer = '';
+      let settled = false;
+
+      const finish = (err?: Error, value?: T) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.destroy();
+        if (err) reject(err);
+        else resolve(value as T);
+      };
+
+      const timer = setTimeout(() => {
+        finish(new Error(`koff-pointer daemon timeout (${this.socketPath})`));
+      }, timeoutMs);
+
+      socket.on('connect', () => {
+        socket.write(`${JSON.stringify({ id, ...payload })}\n`);
+      });
+
+      socket.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        const nl = buffer.indexOf('\n');
+        if (nl === -1) return;
+        const line = buffer.slice(0, nl).trim();
+        try {
+          const parsed = JSON.parse(line) as RpcEnvelope<T>;
+          if (!parsed.ok) {
+            finish(new Error(parsed.error ?? 'Daemon RPC error'));
+          } else {
+            finish(undefined, parsed.data as T);
+          }
+        } catch (err) {
+          finish(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+
+      socket.on('error', (err) => {
+        const wrapped = new Error(
+          `koff-pointer daemon unavailable at ${this.socketPath}: ${err.message}`,
+        ) as Error & { code?: string };
+        wrapped.code = (err as NodeJS.ErrnoException).code;
+        finish(wrapped);
+      });
+    });
+  }
+
+  private async call<T>(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<T> {
+    try {
+      return await this.callOnce<T>(payload, timeoutMs);
+    } catch (err) {
+      if (this.autoStart && isSocketUnavailableError(err)) {
+        await this.ensureDaemon();
+        return await this.callOnce<T>(payload, timeoutMs);
+      }
+      throw err;
+    }
+  }
+
+  status(): Promise<DaemonStatus> {
+    return this.call<DaemonStatus>({ cmd: 'status' }, 2500);
+  }
+
+  listCursors(): Promise<{ cursors: CursorState[] }> {
+    return this.call<{ cursors: CursorState[] }>({ cmd: 'list_cursors' }, 2500);
+  }
+
+  setSkin(sessionId: string, skin: CursorSkin): Promise<{ cursor: CursorState }> {
+    return this.call<{ cursor: CursorState }>({ cmd: 'set_skin', sessionId, skin });
+  }
+
+  showCursor(params: {
+    sessionId?: string;
+    x?: number;
+    y?: number;
+    label?: string;
+    pinned?: boolean;
+  }): Promise<{ cursor: CursorState }> {
+    return this.call<{ cursor: CursorState }>({ cmd: 'show_cursor', ...params });
+  }
+
+  hideCursor(sessionId?: string): Promise<{ hidden: boolean; sessionId: string }> {
+    return this.call<{ hidden: boolean; sessionId: string }>({ cmd: 'hide_cursor', sessionId });
+  }
+
+  move(params: {
+    sessionId?: string;
+    x: number;
+    y: number;
+    targetWidth?: number;
+    preset?: MotionPreset;
+    label?: string;
+  }): Promise<{ sessionId: string; x: number; y: number }> {
+    return this.call<{ sessionId: string; x: number; y: number }>({ cmd: 'move', ...params });
+  }
+
+  hover(params: {
+    sessionId?: string;
+    appName?: string;
+    x?: number;
+    y?: number;
+    ref?: string;
+    targetWidth?: number;
+    preset?: MotionPreset;
+    label?: string;
+  }): Promise<{ sessionId: string; x: number; y: number; hovered: boolean }> {
+    return this.call({ cmd: 'hover', ...params });
+  }
+
+  click(params: {
+    sessionId?: string;
+    appName?: string;
+    x?: number;
+    y?: number;
+    ref?: string;
+    targetWidth?: number;
+    preset?: MotionPreset;
+    label?: string;
+    mode?: 'virtual' | 'physical';
+  }): Promise<{ sessionId: string; x: number; y: number; clicked: boolean; method: string }> {
+    return this.call({ cmd: 'click', ...params });
+  }
+
+  doubleClick(params: {
+    sessionId?: string;
+    appName?: string;
+    x?: number;
+    y?: number;
+    ref?: string;
+    preset?: MotionPreset;
+    label?: string;
+    mode?: 'virtual' | 'physical';
+  }): Promise<{ sessionId: string; x: number; y: number; clicked: boolean; method: string }> {
+    return this.call({ cmd: 'double_click', ...params });
+  }
+
+  rightClick(params: {
+    sessionId?: string;
+    appName?: string;
+    x?: number;
+    y?: number;
+    ref?: string;
+    preset?: MotionPreset;
+    label?: string;
+    mode?: 'virtual' | 'physical';
+  }): Promise<{ sessionId: string; x: number; y: number; clicked: boolean; method: string }> {
+    return this.call({ cmd: 'right_click', ...params });
+  }
+
+  scroll(params: {
+    sessionId?: string;
+    appName?: string;
+    x?: number;
+    y?: number;
+    ref?: string;
+    dx?: number;
+    dy?: number;
+    steps?: number;
+    preset?: MotionPreset;
+    label?: string;
+    mode?: 'virtual' | 'physical';
+  }): Promise<{ sessionId: string; scrolled: boolean; detail: string }> {
+    return this.call({ cmd: 'scroll', ...params });
+  }
+
+  drag(params: {
+    sessionId?: string;
+    appName?: string;
+    fromX?: number;
+    fromY?: number;
+    fromRef?: string;
+    toX?: number;
+    toY?: number;
+    toRef?: string;
+    steps?: number;
+    preset?: MotionPreset;
+    label?: string;
+    mode?: 'virtual' | 'physical';
+  }): Promise<{ sessionId: string; dragged: boolean; detail: string }> {
+    return this.call({ cmd: 'drag', ...params });
+  }
+
+  waitFor(params: {
+    sessionId?: string;
+    appName?: string;
+    query?: string;
+    role?: string;
+    state?: 'present' | 'absent' | 'changed';
+    timeoutMs?: number;
+    pollMs?: number;
+    maxDepth?: number;
+  }): Promise<WaitForResult> {
+    const timeoutMs = params.timeoutMs ?? 5000;
+    return this.call<WaitForResult>({ cmd: 'wait_for', ...params }, timeoutMs + 2500);
+  }
+
+  demoTour(params: {
+    sessionId?: string;
+    multi?: boolean;
+  } = {}): Promise<{ completed: boolean; multi: boolean; sessions: CursorState[] }> {
+    return this.call({ cmd: 'demo_tour', ...params }, 12_000);
+  }
+
+  listApps(): Promise<{ apps: RunningApp[] }> {
+    return this.call<{ apps: RunningApp[] }>({ cmd: 'list_apps' }, 4000);
+  }
+
+  launchApp(appName: string, activate = true): Promise<{ launched: boolean; appName: string }> {
+    return this.call({ cmd: 'launch_app', appName, activate }, 8000);
+  }
+
+  snapshot(
+    appName: string,
+    options: {
+      sessionId?: string;
+      maxDepth?: number;
+      maxVisited?: number;
+      interactiveOnly?: boolean;
+      ocrFallback?: boolean;
+      windowId?: string;
+    } = {},
+  ): Promise<SnapshotResult> {
+    const timeoutMs = options.ocrFallback ? 12_000 : 8000;
+    return this.call<SnapshotResult>(
+      { cmd: 'snapshot', appName, ...options },
+      timeoutMs,
+    );
+  }
+
+  typeText(text: string, ref?: string, sessionId = 'default', appName?: string): Promise<{ typed: boolean; reason?: string }> {
+    return this.call({ cmd: 'type_text', text, ref, sessionId, appName });
+  }
+
+  pressKey(key: string, modifiers: string[] = [], sessionId = 'default'): Promise<{ pressed: boolean; reason?: string }> {
+    return this.call({ cmd: 'press_key', key, modifiers, sessionId });
+  }
+
+  lockApp(
+    appName: string,
+    sessionId = 'default',
+    ttlSec = 15,
+    options: { windowId?: string; waitMs?: number } = {},
+  ): Promise<LockAcquireResult> {
+    const waitMs = options.waitMs ?? 0;
+    return this.call<LockAcquireResult>(
+      { cmd: 'lock_app', appName, sessionId, ttlSec, windowId: options.windowId, waitMs },
+      Math.max(10_000, waitMs + 2500),
+    );
+  }
+
+  unlockApp(
+    appName?: string,
+    sessionId = 'default',
+    windowId?: string,
+  ): Promise<{ releasedCount: number; sessionId: string; appName: string; windowId: string }> {
+    return this.call({ cmd: 'unlock_app', appName, sessionId, windowId });
+  }
+
+  listLocks(): Promise<{ locks: WindowLock[] }> {
+    return this.call<{ locks: WindowLock[] }>({ cmd: 'list_locks' });
+  }
+
+  pauseAgents(): Promise<AgentPauseState> {
+    return this.call<AgentPauseState>({ cmd: 'pause_agents' });
+  }
+
+  resumeAgents(): Promise<AgentPauseState> {
+    return this.call<AgentPauseState>({ cmd: 'resume_agents' });
+  }
+
+  batch(params: {
+    sessionId?: string;
+    appName?: string;
+    windowId?: string;
+    waitMs?: number;
+    actions: BatchAction[];
+    stopOnError?: boolean;
+  }): Promise<BatchResult> {
+    const sumWaitMs = params.actions.reduce(
+      (acc, a) => acc + (a.action === 'wait' ? (a.ms ?? 100) : 0),
+      0,
+    );
+    const sumWaitForMs = params.actions.reduce(
+      (acc, a) => acc + (a.action === 'wait_for' ? (a.timeoutMs ?? 5000) : 0),
+      0,
+    );
+    const lockWaitMs = params.waitMs ?? 0;
+    const timeoutMs = Math.max(
+      12_000,
+      params.actions.length * 4000 + sumWaitMs + sumWaitForMs + lockWaitMs + 3000,
+    );
+    return this.call<BatchResult>({ cmd: 'batch', ...params }, timeoutMs);
+  }
+}
