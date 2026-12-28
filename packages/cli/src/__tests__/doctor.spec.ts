@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 describe('koff-pointer doctor', () => {
-  it('flags symlink socket path as fail', async () => {
+  it('flags symlink socket path as fail on POSIX', async () => {
     const dir = makeTmpDir();
     const target = path.join(dir, 'real');
     fs.writeFileSync(target, '');
@@ -26,6 +26,7 @@ describe('koff-pointer doctor', () => {
     fs.symlinkSync(target, sock);
 
     const report = await runDoctor({
+      platform: 'darwin',
       socketPath: sock,
       homeDir: dir,
       clientFactory: () => ({
@@ -40,10 +41,43 @@ describe('koff-pointer doctor', () => {
     expect(sockCheck?.detail).toContain('symbolic link');
   });
 
+  it('validates Windows Named Pipe mode without POSIX lstat checks', async () => {
+    const dir = makeTmpDir();
+    const pipe = '\\\\.\\pipe\\koff-pointer-test';
+    const report = await runDoctor({
+      platform: 'win32',
+      socketPath: pipe,
+      homeDir: dir,
+      clientFactory: () => ({
+        status: async () => ({
+          daemonVersion: '0.5.0',
+          socketPath: pipe,
+          refreshRateHz: 120,
+          accessibilityGranted: true,
+          inputMonitoringGranted: true,
+          screenRecordingGranted: true,
+          rssMb: 42,
+          screenWidth: 1920,
+          screenHeight: 1080,
+          displayCount: 1,
+          activeCursorCount: 0,
+          cursors: [],
+        }),
+      }),
+    });
+    const sockCheck = report.checks.find((c) => c.id === 'socket-file');
+    expect(sockCheck?.status).toBe('ok');
+    expect(sockCheck?.label).toBe('Named pipe security');
+    const axCheck = report.checks.find((c) => c.id === 'perm-ax');
+    expect(axCheck?.status).toBe('ok');
+    expect(axCheck?.label).toBe('UI Automation availability');
+  });
+
   it('warns about outdated v0.3 daemon omitting screenRecordingGranted & daemonVersion', async () => {
     const dir = makeTmpDir();
     const sock = path.join(dir, 'missing.sock');
     const report = await runDoctor({
+      platform: 'darwin',
       socketPath: sock,
       homeDir: dir,
       clientFactory: () => ({

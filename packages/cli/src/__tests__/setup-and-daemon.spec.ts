@@ -4,7 +4,12 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
 import { CliArgs, handleDaemon } from '../commands.js';
-import { mergeMcpConfigJson, runSetup } from '../setup.js';
+import {
+  detectSetupTargets,
+  mergeCodexConfigToml,
+  mergeMcpConfigJson,
+  runSetup,
+} from '../setup.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -19,7 +24,7 @@ afterEach(() => {
   }
 });
 
-describe('setup --socket & daemon CLI', () => {
+describe('setup (cross-platform MCP + Skill) & daemon CLI', () => {
   it('writes env.KOFF_POINTER_SOCKET only when socketPath is provided and stays idempotent', () => {
     const serverPath = '/abs/packages/mcp/dist/server.js';
     const customSock = '/Users/test/.koff-pointer/kp.sock';
@@ -48,10 +53,74 @@ describe('setup --socket & daemon CLI', () => {
     expect(JSON.parse(removed.nextJson).mcpServers['koff-pointer']).toBeUndefined();
   });
 
-  it('rejects socket paths exceeding 103 UTF-8 bytes in runSetup', () => {
+  it('merges Codex config.toml preserving existing sections and escaping Windows paths', () => {
+    const existing = [
+      'model = "gpt-5-codex"',
+      '',
+      '[mcp_servers.other]',
+      'command = "echo"',
+      '',
+    ].join('\n');
+    const winServer = 'C:\\Users\\kim\\koff-pointer\\packages\\mcp\\dist\\server.js';
+    const winPipe = '\\\\.\\pipe\\koff-pointer-kim';
+
+    const installed = mergeCodexConfigToml(existing, winServer, false, winPipe);
+    expect(installed.changed).toBe(true);
+    expect(installed.nextToml).toContain('[mcp_servers.other]');
+    expect(installed.nextToml).toContain('[mcp_servers.koff-pointer]');
+    expect(installed.nextToml).toContain(JSON.stringify(winServer));
+    expect(installed.nextToml).toContain(JSON.stringify(winPipe));
+
+    const idempotent = mergeCodexConfigToml(installed.nextToml, winServer, false, winPipe);
+    expect(idempotent.changed).toBe(false);
+
+    const uninstalled = mergeCodexConfigToml(installed.nextToml, winServer, true);
+    expect(uninstalled.changed).toBe(true);
+    expect(uninstalled.nextToml).toContain('model = "gpt-5-codex"');
+    expect(uninstalled.nextToml).toContain('[mcp_servers.other]');
+    expect(uninstalled.nextToml).not.toContain('mcp_servers.koff-pointer');
+  });
+
+  it('detects Windows Claude Desktop APPDATA path and installs MCP + Skill for group aliases', () => {
+    const home = makeTmpDir();
+    const appData = path.join(home, 'AppData', 'Roaming');
+    fs.mkdirSync(path.join(appData, 'Claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+
+    const targets = detectSetupTargets({ homeDir: home, platform: 'win32', env: { APPDATA: appData } });
+    const desktop = targets.find((t) => t.id === 'claude-desktop');
+    expect(desktop?.detected).toBe(true);
+    expect(desktop?.configPath).toBe(path.join(appData, 'Claude', 'claude_desktop_config.json'));
+
+    const res = runSetup({
+      apply: true,
+      homeDir: home,
+      platform: 'win32',
+      env: { APPDATA: appData },
+      targets: ['claude-code', 'codex', 'antigravity'],
+    });
+    expect(res.targets.map((t) => t.id)).toEqual([
+      'antigravity-mcp',
+      'antigravity',
+      'claude-code-mcp',
+      'claude-code',
+      'codex-mcp',
+      'codex',
+    ]);
+    expect(fs.existsSync(path.join(home, '.gemini', 'config', 'mcp_config.json'))).toBe(true);
+    expect(fs.existsSync(path.join(home, '.gemini', 'config', 'skills', 'koff-pointer', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(home, '.claude.json'))).toBe(true);
+    expect(fs.existsSync(path.join(home, '.claude', 'skills', 'koff-pointer', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(home, '.codex', 'config.toml'))).toBe(true);
+    expect(fs.existsSync(path.join(home, '.codex', 'skills', 'koff-pointer', 'SKILL.md'))).toBe(true);
+  });
+
+  it('rejects socket paths exceeding 103 UTF-8 bytes on POSIX', () => {
     const dir = makeTmpDir();
     const tooLong = `/tmp/${'a'.repeat(105)}.sock`;
-    expect(() => runSetup({ homeDir: dir, socketPath: tooLong })).toThrow(/103/);
+    expect(() => runSetup({ homeDir: dir, platform: 'darwin', socketPath: tooLong })).toThrow(/103/);
   });
 
   it('reports running:false and alreadyStopped:true on offline socket without spawning', async () => {

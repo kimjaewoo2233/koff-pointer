@@ -1,7 +1,10 @@
 import * as net from 'node:net';
-import { ensureDaemonRunning, type EnsureDaemonResult } from './daemon-launcher.js';
 import {
-  DEFAULT_SOCKET_PATH,
+  ensureDaemonRunning,
+  resolveDefaultSocketPath,
+  type EnsureDaemonResult,
+} from './daemon-launcher.js';
+import {
   type AgentPauseState,
   type BatchAction,
   type BatchResult,
@@ -47,8 +50,7 @@ export class KoffPointerClient {
       this.autoStart = process.env.KOFF_POINTER_NO_AUTOSTART !== '1';
       this.daemonBin = undefined;
     } else {
-      this.socketPath =
-        options?.socketPath ?? process.env.KOFF_POINTER_SOCKET ?? DEFAULT_SOCKET_PATH;
+      this.socketPath = options?.socketPath ?? resolveDefaultSocketPath();
       this.autoStart =
         options?.autoStart ?? process.env.KOFF_POINTER_NO_AUTOSTART !== '1';
       this.daemonBin = options?.daemonBin;

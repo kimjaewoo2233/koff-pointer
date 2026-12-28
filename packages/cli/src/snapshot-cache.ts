@@ -39,6 +39,18 @@ const PRUNE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PRUNE_MAX_FILES = 64;
 
 export function defaultCacheDir(): string {
+  if (process.platform === 'win32') {
+    let user = process.env.USERNAME ?? '';
+    if (!user) {
+      try {
+        user = os.userInfo().username;
+      } catch {
+        user = 'user';
+      }
+    }
+    const safeUser = user.replace(/[^A-Za-z0-9_.-]/g, '_') || 'user';
+    return path.join(os.tmpdir(), `koff-pointer-cache-${safeUser}`);
+  }
   const uid = process.getuid?.();
   return path.join(os.tmpdir(), `koff-pointer-cache-${uid ?? 'user'}`);
 }
@@ -67,15 +79,17 @@ function ensureSafeCacheDir(dir: string): boolean {
   }
   const st = fs.lstatSync(dir);
   if (st.isSymbolicLink() || !st.isDirectory()) return false;
-  if (process.getuid && st.uid !== process.getuid()) return false;
-  if ((st.mode & 0o077) !== 0) {
-    try {
-      fs.chmodSync(dir, 0o700);
-    } catch {
-      return false;
+  if (process.platform !== 'win32') {
+    if (process.getuid && st.uid !== process.getuid()) return false;
+    if ((st.mode & 0o077) !== 0) {
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        return false;
+      }
+      const recheck = fs.lstatSync(dir);
+      if ((recheck.mode & 0o077) !== 0) return false;
     }
-    const recheck = fs.lstatSync(dir);
-    if ((recheck.mode & 0o077) !== 0) return false;
   }
   return true;
 }
@@ -127,7 +141,10 @@ export function loadCachedSnapshot(
   try {
     if (!fs.existsSync(dir) || !ensureSafeCacheDir(dir)) return null;
     const file = path.join(dir, buildCacheFileName(input));
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const fileStat = fs.lstatSync(file);
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+    const readFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(file, readFlags);
     let raw = '';
     try {
       raw = fs.readFileSync(fd, 'utf8');
@@ -199,14 +216,12 @@ export function saveCachedSnapshot(
       },
     };
     const payload = JSON.stringify(record);
-    const fd = fs.openSync(
-      tmpPath,
+    const writeFlags =
       fs.constants.O_WRONLY |
-        fs.constants.O_CREAT |
-        fs.constants.O_EXCL |
-        fs.constants.O_NOFOLLOW,
-      0o600,
-    );
+      fs.constants.O_CREAT |
+      fs.constants.O_EXCL |
+      (fs.constants.O_NOFOLLOW ?? 0);
+    const fd = fs.openSync(tmpPath, writeFlags, 0o600);
     try {
       fs.writeFileSync(fd, payload, 'utf8');
     } finally {

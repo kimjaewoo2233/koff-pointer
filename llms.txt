@@ -1,0 +1,62 @@
+# koff-pointer
+
+> Cross-platform (macOS 14+ & Windows 10/11) open-source desktop agent runtime with 120Hz human-like virtual cursors, zero-physical-cursor Accessibility / UI Automation control, multi-session window-scoped locks, and ~20x fewer LLM tokens (95.1% observation-token savings vs. tuned agent-desktop v1.4.1; up to 99.8% incremental diff reduction).
+
+## One-Line Install & Auto-Register (MCP + SKILL.md)
+
+- **macOS** (requires Node 20+, pnpm 10+, Xcode Command Line Tools / Swift 5.9+):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.sh | bash
+  ```
+- **Windows PowerShell** (requires Node 20+, pnpm 10+, .NET 8+ SDK):
+  ```powershell
+  irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
+  ```
+- **Existing clone**:
+  ```bash
+  pnpm install --frozen-lockfile && pnpm build:native && pnpm build
+  node packages/cli/dist/cli.js setup --apply
+  node packages/cli/dist/cli.js doctor
+  ```
+
+## Supported AI Agents (`setup --apply`)
+
+Auto-configures both MCP and `SKILL.md` non-destructively:
+- **Antigravity**: `~/.gemini/config/mcp_config.json` + `~/.gemini/config/skills/koff-pointer/SKILL.md`
+- **Claude Code**: `~/.claude.json` + `~/.claude/skills/koff-pointer/SKILL.md`
+- **Codex**: `~/.codex/config.toml` (`[mcp_servers.koff-pointer]`) + `~/.codex/skills/koff-pointer/SKILL.md`
+- **Cursor**: `~/.cursor/mcp.json`
+- **Claude Desktop**: `claude_desktop_config.json` (macOS Application Support / Windows `%APPDATA%\Claude`)
+
+## 6 MCP Tools (`@koff-pointer/mcp`, stdio JSON-RPC 2.0)
+
+- `pointer_status` — Daemon version (`0.5.0`), permissions, displays, active cursors, locks, pause state, token telemetry.
+- `pointer_skin` — Configure session cursor skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`).
+- `pointer_snapshot` — BFS + viewport-prioritized scan (`mode: "auto"|"compact"|"diff"|"topk"|"raw"`, `ocrFallback`, `windowId`, `maxDepth: 1..24`, `maxVisited`).
+- `pointer_batch` — Atomic 11-action sequence `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` with optional `app#windowId` lock & `waitMs`.
+- `pointer_lock` — Manage app-wide or window-scoped mutual-exclusion locks (`acquire|release|list`).
+- `pointer_demo` — Run single or dual concurrent 120Hz virtual cursor tour.
+
+## Compact DSL Grammar
+
+```text
+@<id> <role_abbr> ["<name>"] [="<value>"] [[<cx>,<cy>]] [!off]
+```
+Roles: `btn`, `inp`, `pwd`, `txt`, `chk`, `rad`, `sel`, `cmb`, `menu`, `tab`, `lnk`, `sld`, `inc`, `exp`, `seg`, `ocr`.
+Diff tokens: `=unchanged`, `+ <line>`, `~ <line>`, `- <ref>`.
+
+## Platform IPC & Security
+
+- **macOS**: `/tmp/koff-pointer.sock` (`AF_UNIX`, `umask 0077`, `chmod 0600`, `lstat` & inode checks, `SO_NOSIGPIPE`).
+- **Windows**: `\\.\pipe\koff-pointer-<username>` (Named Pipe with CurrentUser SID `FullControl` ACL, single-instance mutex).
+- **SafetyGuard**: Default password-manager deny list, password field redaction (`[REDACTED]`), optional redacted JSONL audit log (`KOFF_POINTER_AUDIT_LOG`), loopback-only Studio server (`127.0.0.1` / `localhost` / `::1`) with Zod validation.
+
+## Key Documentation
+
+- [AGENTS.md](AGENTS.md): Domain map & autonomous install runbook for Codex / Antigravity / Cursor / Claude Code
+- [CLAUDE.md](CLAUDE.md): Claude Code setup & conventions
+- [skills/koff-pointer/SKILL.md](skills/koff-pointer/SKILL.md): Progressive-disclosure skill for token-frugal usage
+- [docs/MCP.md](docs/MCP.md): Full MCP tool reference & DSL grammar
+- [docs/BENCHMARK.md](docs/BENCHMARK.md): Live 3-app benchmark vs. agent-desktop v1.4.1
+- [SPEC.md](SPEC.md): Architecture invariants & roadmap
+- [SECURITY.md](SECURITY.md): Security model & reporting

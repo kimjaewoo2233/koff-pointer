@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import QuartzCore
 
-public let KOFF_POINTER_DAEMON_VERSION = "0.4.0"
+public let KOFF_POINTER_DAEMON_VERSION = "0.5.0"
 
 /// Injected runtime dependencies for RPC handlers and batch actions.
 public struct DaemonContext {

@@ -5,7 +5,7 @@
 <h1 align="center">koff-pointer</h1>
 
 <p align="center">
-  Open-source macOS desktop agent runtime with <strong>120Hz human-like virtual cursors</strong>, <strong>customizable multi-session skins</strong>, <strong>on-device Vision OCR fallback</strong>, and <strong>~20× fewer tokens on complex multi-app workflows</strong> (up to <strong>99.8%</strong> incremental diff reduction).
+  Open-source <strong>cross-platform (macOS &amp; Windows)</strong> desktop agent runtime with <strong>120Hz human-like virtual cursors</strong>, <strong>customizable multi-session skins</strong>, <strong>on-device Vision OCR fallback</strong>, and <strong>~20× fewer tokens on complex multi-app workflows</strong> (up to <strong>99.8%</strong> incremental diff reduction).
 </p>
 
 <p align="center">
@@ -19,11 +19,11 @@
 Headless desktop agents click invisibly, steal your physical cursor, and dump raw Accessibility trees into LLM context windows. **`koff-pointer` solves all three**:
 
 - **Visible 120Hz Virtual Cursors & Spotlight Highlights**: Renders per-display click-through overlays (`.screenSaver` level, `ignoresMouseEvents = true`) driven by Fitts's Law, 5th-order Minimum-Jerk easing, asymmetric Cubic Bézier sweeps, overshoot, damped micro-tremor, and `0.42s` target spotlight frames.
-- **Physical Mouse Untouched**: Executes semantic actions via macOS `AXUIElementPerformAction(kAXPressAction)` and `kAXFocusedAttribute` directly (element + up to 3 parent hops), falling back to save/restore `CGEvent` only when required.
+- **Physical Mouse Untouched**: Executes semantic actions via macOS `AXUIElement` (`kAXPressAction`/`kAXFocusedAttribute`) and Windows `UIAutomation` (`InvokePattern`/`TogglePattern`/`SetFocus`) directly, falling back to save/restore `CGEvent` / `SendInput` only when required.
 - **Multi-Session Skins & Window-Scoped Locks**: Run distinct virtual cursors (8 curated presets via `resolveSkinPreset`) across multiple displays simultaneously with TTL-based `app` or `app#windowId` locks, an `NSCondition` wait queue (`waitMs`), and automatic Human-Takeover yield.
 - **On-Device Vision OCR Hybrid**: For Canvas/Metal apps (e.g., Blender) with sparse AX trees, opt-in `ScreenCaptureKit` + Apple `Vision` OCR emits `@v1..@vN` (`ocr_text`) refs strictly in memory with zero disk writes.
 - **4-Layer Token Optimization (v2)**: Prune invalid/duplicate nodes into a compact DSL with non-destructive `lnk` folding, transmit FNV-1a incremental diffs automatically (`mode: "auto"`), retrieve Korean/English intent Top-K targets, and execute 11-action atomic batches in a single round-trip.
-- **SafetyGuard & Zero-Dependency Native Core**: Protects password managers by default, redacts `AXSecureTextField` values, enforces `IsSecureEventInputEnabled()`, writes optional `0600` redacted JSONL audit logs, and links solely against Apple system frameworks (`AppKit`, `CoreGraphics`, `QuartzCore`, `ApplicationServices`, `Foundation`, `Vision`, `ScreenCaptureKit`, `Carbon`). Ships with an MCP server (`@koff-pointer/mcp`) with zero MCP SDK dependency (runtime uses only `@koff-pointer/core` / `zod`).
+- **SafetyGuard & Zero-Dependency Native Cores**: Protects password managers by default, redacts password fields, writes optional redacted JSONL audit logs, and compiles with **zero external native dependencies** — SwiftPM on macOS (`AppKit`, `CoreGraphics`, `QuartzCore`, `ApplicationServices`, `Foundation`, `Vision`, `ScreenCaptureKit`, `Carbon`) and `.NET 8` on Windows (`WinForms`, `WPF`, `UIAutomation`, zero NuGet packages). Ships with an MCP server (`@koff-pointer/mcp`) with zero MCP SDK dependency.
 
 ---
 
@@ -82,49 +82,85 @@ Live 3-app, multi-session macOS test (same `estimateTokens` metric, 3 displays):
                   @koff-pointer/core (TypeScript)
       Skins (8) · Kinematics · Optimizer v2 (auto/fold) · IPC Client
                                 │
-             AF_UNIX NDJSON (/tmp/koff-pointer.sock, 0600)
+             AF_UNIX (`/tmp/koff-pointer.sock`, 0600)
+          or Windows Named Pipe (`\\.\pipe\koff-pointer-<user>`, SID ACL)
                                 ▼
-            native/mac-core/bin/koff-pointer-daemon (Swift)
-     ├─ UnixSocketServer    (lstat · SO_NOSIGPIPE · 1MiB cap · timeouts)
-     ├─ OverlayCompositor   (per-display CGDisplayBounds · TargetHighlight)
+       ┌────────────────────────────────────────────────┐
+       │ macOS:   native/mac-core (Swift, 0 deps)       │
+       │ Windows: native/win-core (.NET 8, 0 NuGet)     │
+       └────────────────────────────────────────────────┘
+     ├─ UnixSocketServer / NamedPipeServer (1MiB cap · timeouts)
+     ├─ OverlayCompositor   (per-display / UpdateLayeredWindow)
      ├─ MotionPhysics       (Fitts · Minimum-Jerk · Cubic Bézier)
      ├─ CursorRenderer      (arrow · glass · ring · dot · custom-svg)
      ├─ SessionCoordinator  (app#windowId locks · HumanTakeoverMonitor)
-     ├─ SafetyGuard         (deny list · AXSecureTextField · 0600 audit)
-     ├─ RefStore            (per-session/app @eN AX + @vN OCR refs)
-     ├─ VisionOcrBridge     (on-device ScreenCaptureKit + Vision OCR)
-     └─ AXBridge            (BFS + viewport priority · 11 actions)
+     ├─ SafetyGuard         (deny list · password redaction · audit log)
+     ├─ RefStore            (per-session/app @eN AX/UIA + @vN OCR refs)
+     ├─ VisionOcrBridge     (macOS ScreenCaptureKit + Vision OCR)
+     └─ AXBridge / UiaBridge (BFS + viewport priority · 11 actions)
 ```
 
 ---
 
 ## Requirements
 
-- **OS**: macOS 14+ (Sonoma or newer, Apple Silicon `arm64` or Intel `x86_64`) with Swift 5.9+ (SwiftPM via Xcode Command Line Tools)
-- **Runtime**: Node.js 20+ and `pnpm` 10+
-- **Permissions** (System Settings → Privacy & Security):
+- **macOS**: macOS 14+ (Sonoma or newer, `arm64` / `x86_64`) with Swift 5.9+ (SwiftPM via Xcode Command Line Tools)
+- **Windows**: Windows 10/11 (`x64` / `arm64`) with **.NET 8+ SDK** (`winget install Microsoft.DotNet.SDK.8`)
+- **Runtime (Both OS)**: Node.js 20+ and `pnpm` 10+
+- **macOS Permissions** (System Settings → Privacy & Security):
   - **Accessibility** *(required)*: `AXUIElement` snapshot, press, focus, and text input
   - **Input Monitoring** *(recommended)*: Passive physical-mouse Human-Takeover detection
   - **Screen Recording** *(optional)*: Required only for opt-in Vision OCR fallback (`--ocr` / `ocrFallback: true`) on Canvas/Metal apps; runs strictly in memory
 
 ---
 
-## Quickstart
+## One-Line Install & Auto-Registration (macOS & Windows)
+
+Clones (or updates) `~/.koff-pointer`, builds the native daemon and TypeScript packages, auto-registers **both MCP and `SKILL.md`** across all detected AI agents (**Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Claude Desktop**), and runs `doctor`:
+
+```bash
+# macOS
+curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
+```
+
+### 1-Prompt AI Agent Onboarding
+
+Paste this prompt into **Claude Code**, **Codex**, or **Antigravity** — the repo ships [AGENTS.md](./AGENTS.md), [CLAUDE.md](./CLAUDE.md), [llms.txt](./llms.txt), and [skills/koff-pointer/SKILL.md](./skills/koff-pointer/SKILL.md) so agents understand the domain and install/register cleanly:
+
+> *"Read `https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/llms.txt` and `AGENTS.md`, install `koff-pointer` for this OS, register MCP + `SKILL.md` for all detected agents, and run `doctor`."*
+
+| Agent | Registered Files (`setup --apply`) | Filter Flag |
+| --- | --- | --- |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` + `~/.gemini/config/skills/koff-pointer/SKILL.md` | `--targets antigravity` |
+| **Claude Code** | `~/.claude.json` + `~/.claude/skills/koff-pointer/SKILL.md` | `--targets claude-code` |
+| **Codex** | `~/.codex/config.toml` (`[mcp_servers.koff-pointer]`) + `~/.codex/skills/koff-pointer/SKILL.md` | `--targets codex` |
+| **Cursor** | `~/.cursor/mcp.json` | `--targets cursor` |
+| **Claude Desktop** | macOS `~/Library/Application Support/Claude/claude_desktop_config.json` · Windows `%APPDATA%\Claude\claude_desktop_config.json` | `--targets claude-desktop` |
+
+---
+
+## Quickstart (Manual)
 
 ```bash
 # 1. Install workspace dependencies
 pnpm install
 
-# 2. Compile the zero-dependency Swift 120Hz daemon
+# 2. Compile native daemon (Swift on macOS / .NET 8 on Windows automatically)
 pnpm build:native
 
-# 3. Run Swift native unit tests (UnixSocketServer, SafetyGuard, locks, OCR flip)
-swift test --package-path native/mac-core
+# 3. Run native unit tests
+swift test --package-path native/mac-core                                           # macOS
+dotnet run --project native/win-core/KoffPointerWinTests/KoffPointerWinTests.csproj -c Release  # Windows
 
 # 4. Build core, CLI, MCP server, and Pointer Studio UI
 pnpm build
 
-# 5. Run TypeScript unit tests (@koff-pointer/core & @koff-pointer/cli)
+# 5. Run TypeScript unit tests (@koff-pointer/core, @koff-pointer/cli, @koff-pointer/studio)
 pnpm test
 ```
 
@@ -240,6 +276,7 @@ When running via MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), macOS 
 | Path | Package | Responsibility |
 | --- | --- | --- |
 | `native/mac-core` | `koff-pointer-daemon` | Zero-dependency Swift 120Hz overlay, kinematics, locks, `SafetyGuard`, Vision OCR, hardened IPC, and `AXUIElement` bridge |
+| `native/win-core` | `koff-pointer-daemon.exe` | Zero-NuGet `.NET 8` Windows 120Hz `UpdateLayeredWindow` overlay, `UIAutomation` + `SendInput` bridge, `SafetyGuard`, and SID-ACL Named Pipe IPC |
 | `packages/core` | `@koff-pointer/core` | Zod schemas, 8 presets (`resolveSkinPreset`), TS kinematics mirror, Optimizer v2 (`auto` / list folding), and IPC client (`./browser` export for Vite/web) |
 | `packages/cli` | `@koff-pointer/cli` | `koff-pointer` CLI (`doctor`, `setup`, `0600` snapshot cache) |
 | `packages/mcp` | `@koff-pointer/mcp` | Zero-MCP-SDK-dependency stdio MCP server (`JSON-RPC 2.0`, `2024-11-05`; uses `@koff-pointer/core`) |
@@ -253,10 +290,13 @@ When running via MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), macOS 
 
 ## Documentation
 
+- [AGENTS.md](./AGENTS.md) — AI agent domain map & autonomous install/registration runbook (`Codex`, `Antigravity`, `Cursor`, `Claude Code`)
+- [CLAUDE.md](./CLAUDE.md) — Claude Code quick setup & invariants
+- [llms.txt](./llms.txt) — Compact LLM manifest for URL-based onboarding
 - [SPEC.md](./SPEC.md) — Architecture invariants, kinematics math, and roadmap (`v0.1` to `v0.5+`)
 - [docs/BENCHMARK.md](./docs/BENCHMARK.md) — Full 3-app complex workflow benchmark vs. `agent-desktop v1.4.1`
 - [docs/MCP.md](./docs/MCP.md) — Compact DSL specification, MCP tools, and multi-session locking recipes
-- [CHANGELOG.md](./CHANGELOG.md) — Release history (`0.1.0` to `0.4.0`)
+- [CHANGELOG.md](./CHANGELOG.md) — Release history (`0.1.0` to `0.5.0`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development workflow and contributor guidelines
 - [SECURITY.md](./SECURITY.md) — Local socket isolation, `SafetyGuard`, permission scope, and vulnerability reporting
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards

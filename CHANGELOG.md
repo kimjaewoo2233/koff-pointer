@@ -3,6 +3,20 @@
 All notable changes to `koff-pointer` are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-28
+
+### Added
+- **Windows native daemon (`native/win-core`, zero NuGet packages)**: `.NET 8` (`net8.0-windows`) runtime implementing `UpdateLayeredWindow` 120Hz click-through overlay, `UIAutomation` + `SendInput` save/restore bridge (11 actions + full US ANSI `VK_*` keymap), `SafetyGuard` (deny list, password redaction, redacted CurrentUser-ACL audit log), `WindowLockScheduler` (`app#windowId` + `waitMs`), headless mode for CI, and CurrentUser-SID-ACL `NamedPipeServer` (`\\.\pipe\koff-pointer-<user>`), plus `KoffPointerWinTests` (7 tests).
+- **One-line cross-platform installers**: `scripts/install.sh` (macOS) and `scripts/install.ps1` (Windows PowerShell) plus cross-platform `scripts/build-native.mjs`.
+- **Universal agent onboarding & domain discovery**:
+  - Expanded `koff-pointer setup --apply` to register **both MCP and `SKILL.md`** for **Antigravity** (`~/.gemini/config/mcp_config.json`), **Claude Code** (`~/.claude.json`), and **Codex** (`~/.codex/config.toml` surgical TOML merger with Windows backslash escaping), alongside **Cursor** and **Claude Desktop** (macOS & Windows `%APPDATA%`).
+  - Added `AGENTS.md`, `CLAUDE.md`, and `llms.txt`.
+- **Cross-platform Core & CLI**: `resolveDefaultSocketPath()`, platform-aware `resolveDaemonBinary()`, `windowsHide: true` auto-spawn, Windows-safe `snapshot-cache.ts` and `doctor.ts` Named Pipe checks.
+- **Dual-OS GitHub Actions CI**: Parallel `macos-15` (Swift + TS) and `windows-latest` (`.NET 8` + TS + live Named Pipe smoke check).
+
+### Changed
+- Aligned all monorepo packages, MCP server, CLI banner, `doctor`, and native macOS/Windows daemons to `0.5.0`.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

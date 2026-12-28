@@ -119,7 +119,14 @@ $$
 - `SafetyGuard` (default password-manager deny list, `AXSecureTextField` role/subrole masking + `IsSecureEventInputEnabled()`, redacted `O_NOFOLLOW_ANY` audit log flushed on shutdown), `app#windowId` locks with `NSCondition` wait queue, per-display `OverlayWindow` + `TargetHighlight` spotlight frames, `8` curated presets (`resolveSkinPreset`), and `koff-pointer doctor`.
 - Hardened `UnixSocketServer` (`lstat` symlink/live-daemon refusal, serialized `umask(0o077)` + `chmod 0600` + inode check, `SO_NOSIGPIPE`, `1 MiB` per-line cap, `30s`/`5s` timeouts, `32` concurrent clients, `DispatchSource.makeReadSource` lifecycle) and async-signal-safe `DispatchSourceSignal` shutdown in `main.swift`.
 
-### Milestone 5 — `v0.5.0+` (Planned)
-- Cross-platform native backends (Linux X11/Wayland AT-SPI2, Windows UI Automation + DirectComposition overlay).
+### Milestone 5 — `v0.5.0` (Completed)
+- **Windows native daemon (`native/win-core`, zero NuGet packages)**: `.NET 8` (`net8.0-windows`) `UpdateLayeredWindow` 120Hz click-through overlay, `UIAutomation` + `SendInput` save/restore bridge, full US ANSI `VK_*` keymap, `SafetyGuard` + CurrentUser ACL audit log, `WindowLockScheduler` (`app#windowId` + `waitMs`), headless CI mode, and CurrentUser-SID-ACL `NamedPipeServer` (`\\.\pipe\koff-pointer-<user>`).
+- **Cross-platform launcher, cache, doctor & CLI**: `scripts/build-native.mjs`, `resolveDefaultSocketPath()`, Windows-safe `snapshot-cache.ts` and `doctor.ts`, and `scripts/install.sh` / `scripts/install.ps1` one-line installers.
+- **Universal agent onboarding (`MCP + SKILL.md`)**: `setup --apply` now configures both MCP and `SKILL.md` for **Antigravity** (`~/.gemini/config/mcp_config.json`), **Claude Code** (`~/.claude.json`), and **Codex** (`~/.codex/config.toml` surgical TOML merger with Windows backslash escaping), plus **Cursor** and **Claude Desktop** (macOS & Windows `%APPDATA%`). Added `AGENTS.md`, `CLAUDE.md`, and `llms.txt`.
+- **Dual-OS GitHub Actions CI**: Parallel `macos-15` (Swift + TS) and `windows-latest` (`.NET 8` + TS + live Named Pipe smoke check).
+
+### Milestone 6 — `v0.5.0+` (Planned)
+- Cross-platform Linux backend (X11/Wayland AT-SPI2).
+- Bundled Windows Media OCR WinRT projection / opt-in OCR pack.
 - Portable cursor skin bundle export/import (`.cursor-skin.json`) with preset gallery sharing.
 - Optional dark/light gallery theme switcher in Pointer Studio.

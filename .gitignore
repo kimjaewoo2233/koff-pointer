@@ -8,6 +8,11 @@ dist/
 native/mac-core/bin/
 native/mac-core/.build/
 
+# Windows .NET native daemon
+native/win-core/bin/
+native/win-core/**/bin/
+native/win-core/**/obj/
+
 # Runtime / OS
 *.sock
 *.log

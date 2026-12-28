@@ -14,7 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  macos:
+    name: macOS (Swift + TS)
     runs-on: macos-15
 
     steps:
@@ -49,3 +50,58 @@ jobs:
 
       - name: Run unit tests
         run: pnpm test
+
+      - name: CLI smoke check (setup dry-run)
+        run: node packages/cli/dist/cli.js setup --dry-run
+
+  windows:
+    name: Windows (.NET 8 + TS)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows .NET 8 native daemon
+        run: pnpm build:native
+
+      - name: Run Windows native unit tests
+        run: dotnet run --project native/win-core/KoffPointerWinTests/KoffPointerWinTests.csproj -c Release
+
+      - name: Build core and all packages
+        run: pnpm build
+
+      - name: Typecheck all packages
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Live Windows Named Pipe daemon smoke check
+        shell: pwsh
+        env:
+          KOFF_POINTER_HEADLESS: "1"
+        run: |
+          node packages/cli/dist/cli.js status
+          node packages/cli/dist/cli.js doctor
+          node packages/cli/dist/cli.js setup --dry-run
+          node packages/cli/dist/cli.js daemon stop

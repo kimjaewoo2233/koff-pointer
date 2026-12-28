@@ -4,7 +4,7 @@ Thank you for contributing to `koff-pointer`! This guide covers local setup, arc
 
 ## Prerequisites
 
-- macOS 14+ (Sonoma or newer) with Xcode Command Line Tools (Swift 5.9+ / SwiftPM)
+- macOS 14+ (Sonoma or newer) with Xcode Command Line Tools (Swift 5.9+ / SwiftPM), OR Windows 10/11 with **.NET 8+ SDK**
 - Node.js 20+ and `pnpm` 10+
 - Accessibility permission granted to your terminal app for live AX testing
 
@@ -47,7 +47,7 @@ node packages/cli/dist/cli.js status
 
 Please preserve these invariants in every PR:
 
-1. **Zero external Swift dependencies**: `native/mac-core` must compile solely with `native/mac-core/build.sh` against built-in macOS frameworks. Avoid introducing third-party Swift packages.
+1. **Zero external native dependencies**: `native/mac-core` must compile solely against built-in macOS frameworks, and `native/win-core` must compile solely against built-in `.NET 8` Windows frameworks (zero NuGet `<PackageReference>` entries).
 2. **Browser-safe `@koff-pointer/core/browser` export**: Keep `packages/core/src/schema.ts`, `physics.ts`, and `optimizer.ts` strictly free of Node built-ins (`node:net`, `node:fs`, `node:crypto`, etc.) so Vite bundles `apps/studio` cleanly with zero warnings.
 3. **Physical mouse untouched by default**: Default actions use `AXUIElementPerformAction(kAXPressAction)` and overlay rendering. Any `CGEvent` fallback must save and restore the user's physical cursor position and respect `HumanTakeoverMonitor`.
 4. **Zero-warning native and web builds**: `bash native/mac-core/build.sh`, `pnpm typecheck`, and `pnpm build` should complete with zero errors and zero warnings.

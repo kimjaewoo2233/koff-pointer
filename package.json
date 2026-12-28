@@ -1,17 +1,17 @@
 {
   "name": "koff-pointer-monorepo",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "engines": {
     "node": ">=20"
   },
   "description": "Open-source desktop agent runtime with 120Hz human-like virtual cursors, customizable skins, and token-frugal AX control",
   "scripts": {
-    "build:native": "bash native/mac-core/build.sh",
+    "build:native": "node scripts/build-native.mjs",
     "build": "pnpm --filter @koff-pointer/core build && pnpm --filter @koff-pointer/cli build && pnpm --filter @koff-pointer/mcp build && pnpm --filter @koff-pointer/studio build",
     "test": "pnpm --filter @koff-pointer/core test && pnpm --filter @koff-pointer/cli test && pnpm --filter @koff-pointer/studio test",
     "typecheck": "pnpm --filter @koff-pointer/core typecheck && pnpm --filter @koff-pointer/cli typecheck && pnpm --filter @koff-pointer/mcp typecheck && pnpm --filter @koff-pointer/studio typecheck",
-    "daemon": "./native/mac-core/bin/koff-pointer-daemon",
+    "daemon": "node packages/cli/dist/cli.js daemon start",
     "mcp": "node packages/mcp/dist/server.js",
     "setup": "node packages/cli/dist/cli.js setup",
     "studio": "node apps/studio/server.mjs"

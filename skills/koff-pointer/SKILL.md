@@ -1,11 +1,18 @@
 ---
 name: koff-pointer
-description: Control native macOS desktop applications with 120Hz human-like virtual cursors, on-device Vision OCR fallback, window-scoped locks, SafetyGuard protection, and up to 99.8% token-reduced Accessibility (AX) snapshots via the koff-pointer MCP server or CLI.
+description: Control native macOS & Windows desktop applications with 120Hz human-like virtual cursors, zero-cursor AX/UIA control, on-device Vision OCR fallback (macOS), window-scoped locks, SafetyGuard protection, and ~20x fewer tokens via the koff-pointer MCP server or CLI.
 ---
 
-# koff-pointer (v0.4.0)
+# koff-pointer (v0.5.0)
 
-Operate native macOS applications through **120Hz click-through virtual cursors**, **zero-cursor AX focus/press**, and **on-device Apple Vision OCR fallback** for Canvas/Metal apps (e.g., Blender). The native daemon (`koff-pointer-daemon`) **starts automatically** on the first MCP or CLI call when built with `pnpm build:native`.
+Operate native **macOS 14+** and **Windows 10/11** desktop applications through **120Hz click-through virtual cursors**, **zero-cursor AX / UI Automation focus & press**, and **on-device Apple Vision OCR fallback** for Canvas/Metal apps on macOS (e.g., Blender). The native daemon (`koff-pointer-daemon` / `koff-pointer-daemon.exe`) **starts automatically** on the first MCP or CLI call when built with `pnpm build:native`.
+
+## Install & Register (If Not Yet Installed)
+
+- macOS: `curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.sh | bash`
+- Windows PowerShell: `irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex`
+- Existing clone: `pnpm install --frozen-lockfile && pnpm build:native && pnpm build && node packages/cli/dist/cli.js setup --apply`
+- Use `"cmd"` on macOS and `"ctrl"` on Windows for keyboard shortcuts (`t`, `w`, `a`, `c`, `v`).
 
 ## Core Workflow (Token-Frugal Loop)
 
@@ -23,7 +30,7 @@ Operate native macOS applications through **120Hz click-through virtual cursors*
 
 ## MCP Tools
 
-- `pointer_status` — Daemon version (`0.4.0`), permissions (`accessibilityGranted`, `inputMonitoringGranted`, `screenRecordingGranted`), displays, active cursors, locks, pause state, and token telemetry.
+- `pointer_status` — Daemon version (`0.5.0`), permissions, displays, active cursors, locks, pause state, and token telemetry.
 - `pointer_skin` — Configure session skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`). Unknown preset names throw an explicit error listing valid presets.
 - `pointer_snapshot` — BFS + viewport-prioritized AX scan (`mode: "auto" | "compact" | "diff" | "topk" | "raw"`, `ocrFallback`, `windowId`, `maxVisited`).
 - `pointer_batch` — Run `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` in one round-trip with Zod-validated schemas and dynamic lock TTL.

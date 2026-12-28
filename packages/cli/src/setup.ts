@@ -4,16 +4,35 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_SOCKET_PATH } from '@koff-pointer/core';
 
+export type SetupTargetId =
+  | 'claude-desktop'
+  | 'cursor'
+  | 'antigravity-mcp'
+  | 'antigravity'
+  | 'claude-code-mcp'
+  | 'claude-code'
+  | 'codex-mcp'
+  | 'codex';
+
+export type SetupTargetGroup =
+  | 'claude-desktop'
+  | 'cursor'
+  | 'antigravity'
+  | 'claude-code'
+  | 'codex';
+
 export interface SetupTarget {
-  id: 'claude-desktop' | 'cursor' | 'claude-code' | 'antigravity' | 'codex';
+  id: SetupTargetId;
+  group: SetupTargetGroup;
   label: string;
-  kind: 'mcp' | 'skill';
+  kind: 'mcp' | 'mcp-toml' | 'skill';
   configPath: string;
   detected: boolean;
 }
 
 export interface SetupActionReport {
-  id: SetupTarget['id'];
+  id: SetupTargetId;
+  group: SetupTargetGroup;
   label: string;
   kind: SetupTarget['kind'];
   configPath: string;
@@ -43,14 +62,34 @@ export interface RunSetupOptions {
   socketPath?: string;
   homeDir?: string;
   projectRoot?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
 }
 
 const MAX_UNIX_SOCKET_PATH_BYTES = 103;
+const MAX_WINDOWS_PIPE_CHARS = 256;
 
-function normalizeSocketPathForMcp(rawPath: string | undefined, homeDir: string): string | undefined {
+function normalizeSocketPathForMcp(
+  rawPath: string | undefined,
+  homeDir: string,
+  platform: NodeJS.Platform,
+): string | undefined {
   if (!rawPath) return undefined;
   const trimmed = rawPath.trim();
   if (!trimmed) return undefined;
+
+  if (platform === 'win32' || trimmed.startsWith('\\\\.\\pipe\\')) {
+    if (!trimmed.startsWith('\\\\.\\pipe\\') || trimmed.length <= '\\\\.\\pipe\\'.length) {
+      throw new Error(`Windows pipe path must start with \\\\.\\pipe\\: ${trimmed}`);
+    }
+    if (trimmed.length > MAX_WINDOWS_PIPE_CHARS) {
+      throw new Error(
+        `Windows pipe path exceeds limit (${trimmed.length} > ${MAX_WINDOWS_PIPE_CHARS} chars): ${trimmed}`,
+      );
+    }
+    return trimmed;
+  }
+
   const expanded = trimmed.startsWith('~/') ? path.join(homeDir, trimmed.slice(2)) : trimmed;
   const byteLen = Buffer.byteLength(expanded, 'utf8');
   if (byteLen > MAX_UNIX_SOCKET_PATH_BYTES) {
@@ -104,6 +143,7 @@ export function mergeMcpConfigJson(
         env: { KOFF_POINTER_SOCKET: socketPath },
       }
     : { command: 'node', args: [serverScriptPath] };
+
   const current = servers['koff-pointer'];
   const same =
     current !== undefined && JSON.stringify(current) === JSON.stringify(desired);
@@ -112,31 +152,125 @@ export function mergeMcpConfigJson(
   return { changed: !same, nextJson: `${JSON.stringify(nextRoot, null, 2)}\n` };
 }
 
-export function detectSetupTargets(options: { homeDir?: string } = {}): SetupTarget[] {
-  const home = options.homeDir ?? os.homedir();
+function buildCodexTomlBlock(serverScriptPath: string, socketPath?: string): string {
+  const lines = [
+    '[mcp_servers.koff-pointer]',
+    'command = "node"',
+    `args = [${JSON.stringify(serverScriptPath)}]`,
+  ];
+  if (socketPath) {
+    lines.push('');
+    lines.push('[mcp_servers.koff-pointer.env]');
+    lines.push(`KOFF_POINTER_SOCKET = ${JSON.stringify(socketPath)}`);
+  }
+  return lines.join('\n');
+}
 
-  const claudeDesktopPath = path.join(
-    home,
-    'Library',
-    'Application Support',
-    'Claude',
-    'claude_desktop_config.json',
-  );
+function stripCodexKoffPointerSections(raw: string): { hadSection: boolean; stripped: string } {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const kept: string[] = [];
+  let skip = false;
+  let hadSection = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const headerMatch = /^\[([^\[\]]+)\]$/.exec(trimmed);
+    if (headerMatch) {
+      const header = headerMatch[1]!.trim();
+      const isKoff =
+        header === 'mcp_servers.koff-pointer' ||
+        header === 'mcp_servers."koff-pointer"' ||
+        header.startsWith('mcp_servers.koff-pointer.') ||
+        header.startsWith('mcp_servers."koff-pointer".');
+      if (isKoff) {
+        hadSection = true;
+        skip = true;
+        continue;
+      }
+      skip = false;
+    }
+    if (!skip) {
+      kept.push(line);
+    }
+  }
+
+  const joined = kept
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
+  return { hadSection, stripped: joined.length > 0 ? `${joined}\n` : '' };
+}
+
+/**
+ * Surgically insert, update, or remove `[mcp_servers.koff-pointer]` in Codex `config.toml`
+ * without disturbing any existing sections or comments. Uses JSON.stringify for Windows-safe escaping.
+ */
+export function mergeCodexConfigToml(
+  existingRaw: string | null,
+  serverScriptPath: string,
+  uninstall: boolean,
+  socketPath?: string,
+): { changed: boolean; nextToml: string } {
+  const current = existingRaw ?? '';
+  const { hadSection, stripped } = stripCodexKoffPointerSections(current);
+
+  if (uninstall) {
+    if (!hadSection) {
+      return { changed: false, nextToml: current };
+    }
+    return { changed: true, nextToml: stripped };
+  }
+
+  const block = buildCodexTomlBlock(serverScriptPath, socketPath);
+  const nextToml =
+    stripped.length > 0 ? `${stripped.trimEnd()}\n\n${block}\n` : `${block}\n`;
+
+  const currentNorm = current.replace(/\r\n/g, '\n');
+  const nextNorm = nextToml.replace(/\r\n/g, '\n');
+  const sameBlock =
+    hadSection &&
+    currentNorm.includes(block) &&
+    stripCodexKoffPointerSections(currentNorm).stripped === stripped &&
+    currentNorm.trim() === nextNorm.trim();
+
+  if (sameBlock) {
+    return { changed: false, nextToml: current };
+  }
+  return { changed: true, nextToml };
+}
+
+export function detectSetupTargets(
+  options: {
+    homeDir?: string;
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+  } = {},
+): SetupTarget[] {
+  const home = options.homeDir ?? os.homedir();
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+
+  const claudeDesktopPath =
+    platform === 'win32'
+      ? path.join(env.APPDATA ?? path.join(home, 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json')
+      : path.join(home, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
   const cursorPath = path.join(home, '.cursor', 'mcp.json');
+  const antigravityMcpPath = path.join(home, '.gemini', 'config', 'mcp_config.json');
+  const antigravitySkillPath = path.join(home, '.gemini', 'config', 'skills', 'koff-pointer', 'SKILL.md');
+  const claudeCodeMcpPath = path.join(home, '.claude.json');
   const claudeCodeSkillPath = path.join(home, '.claude', 'skills', 'koff-pointer', 'SKILL.md');
-  const antigravitySkillPath = path.join(
-    home,
-    '.gemini',
-    'config',
-    'skills',
-    'koff-pointer',
-    'SKILL.md',
-  );
+  const codexMcpPath = path.join(home, '.codex', 'config.toml');
   const codexSkillPath = path.join(home, '.codex', 'skills', 'koff-pointer', 'SKILL.md');
+
+  const hasClaude = fs.existsSync(path.join(home, '.claude')) || fs.existsSync(claudeCodeMcpPath);
+  const hasGemini = fs.existsSync(path.join(home, '.gemini'));
+  const hasCodex = fs.existsSync(path.join(home, '.codex'));
 
   return [
     {
       id: 'claude-desktop',
+      group: 'claude-desktop',
       label: 'Claude Desktop (MCP)',
       kind: 'mcp',
       configPath: claudeDesktopPath,
@@ -144,31 +278,59 @@ export function detectSetupTargets(options: { homeDir?: string } = {}): SetupTar
     },
     {
       id: 'cursor',
+      group: 'cursor',
       label: 'Cursor (MCP)',
       kind: 'mcp',
       configPath: cursorPath,
       detected: fs.existsSync(path.dirname(cursorPath)),
     },
     {
-      id: 'claude-code',
-      label: 'Claude Code (SKILL.md)',
-      kind: 'skill',
-      configPath: claudeCodeSkillPath,
-      detected: fs.existsSync(path.join(home, '.claude')),
+      id: 'antigravity-mcp',
+      group: 'antigravity',
+      label: 'Antigravity (MCP)',
+      kind: 'mcp',
+      configPath: antigravityMcpPath,
+      detected: hasGemini,
     },
     {
       id: 'antigravity',
+      group: 'antigravity',
       label: 'Antigravity (SKILL.md)',
       kind: 'skill',
       configPath: antigravitySkillPath,
-      detected: fs.existsSync(path.join(home, '.gemini')),
+      detected: hasGemini,
+    },
+    {
+      id: 'claude-code-mcp',
+      group: 'claude-code',
+      label: 'Claude Code (MCP)',
+      kind: 'mcp',
+      configPath: claudeCodeMcpPath,
+      detected: hasClaude,
+    },
+    {
+      id: 'claude-code',
+      group: 'claude-code',
+      label: 'Claude Code (SKILL.md)',
+      kind: 'skill',
+      configPath: claudeCodeSkillPath,
+      detected: hasClaude,
+    },
+    {
+      id: 'codex-mcp',
+      group: 'codex',
+      label: 'Codex (MCP)',
+      kind: 'mcp-toml',
+      configPath: codexMcpPath,
+      detected: hasCodex,
     },
     {
       id: 'codex',
+      group: 'codex',
       label: 'Codex (SKILL.md)',
       kind: 'skill',
       configPath: codexSkillPath,
-      detected: fs.existsSync(path.join(home, '.codex')),
+      detected: hasCodex,
     },
   ];
 }
@@ -180,8 +342,13 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
       ? 'apply'
       : 'dry-run';
 
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
   const projectRoot = resolveProjectRoot(options.projectRoot);
-  const daemonBinary = path.join(projectRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+  const daemonBinary =
+    platform === 'win32'
+      ? path.join(projectRoot, 'native', 'win-core', 'bin', 'koff-pointer-daemon.exe')
+      : path.join(projectRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
   const mcpServer = path.join(projectRoot, 'packages', 'mcp', 'dist', 'server.js');
   const skillFile = path.join(projectRoot, 'skills', 'koff-pointer', 'SKILL.md');
 
@@ -202,16 +369,16 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
   const homeDir = options.homeDir ?? os.homedir();
   const rawSocket =
     options.socketPath ??
-    (process.env.KOFF_POINTER_SOCKET && process.env.KOFF_POINTER_SOCKET !== DEFAULT_SOCKET_PATH
-      ? process.env.KOFF_POINTER_SOCKET
+    (env.KOFF_POINTER_SOCKET && env.KOFF_POINTER_SOCKET !== DEFAULT_SOCKET_PATH
+      ? env.KOFF_POINTER_SOCKET
       : undefined);
-  const effectiveSocketPath = normalizeSocketPathForMcp(rawSocket, homeDir);
+  const effectiveSocketPath = normalizeSocketPathForMcp(rawSocket, homeDir, platform);
 
-  const detectedTargets = detectSetupTargets({ homeDir });
+  const detectedTargets = detectSetupTargets({ homeDir, platform, env });
   const reports: SetupActionReport[] = [];
 
   for (const target of detectedTargets) {
-    if (allowSet && !allowSet.has(target.id)) {
+    if (allowSet && !allowSet.has(target.id) && !allowSet.has(target.group)) {
       continue;
     }
 
@@ -274,6 +441,55 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
       continue;
     }
 
+    if (target.kind === 'mcp-toml') {
+      const existingRaw = fs.existsSync(target.configPath)
+        ? fs.readFileSync(target.configPath, 'utf8')
+        : null;
+      const merged = mergeCodexConfigToml(
+        existingRaw,
+        mcpServer,
+        mode === 'uninstall',
+        effectiveSocketPath,
+      );
+
+      if (!merged.changed) {
+        reports.push({
+          ...target,
+          action: 'noop',
+          applied: false,
+          message: mode === 'uninstall' ? 'already absent' : 'already up to date',
+        });
+        continue;
+      }
+
+      const action: SetupActionReport['action'] =
+        mode === 'uninstall'
+          ? 'remove'
+          : existingRaw === null
+            ? 'install'
+            : 'update';
+
+      let applied = false;
+      if (mode === 'apply' || mode === 'uninstall') {
+        fs.mkdirSync(path.dirname(target.configPath), { recursive: true });
+        fs.writeFileSync(target.configPath, merged.nextToml, 'utf8');
+        applied = true;
+      }
+
+      const past =
+        action === 'install' ? 'installed' : action === 'update' ? 'updated' : 'removed';
+      reports.push({
+        ...target,
+        action,
+        applied,
+        message:
+          mode === 'dry-run'
+            ? `would ${action} [mcp_servers.koff-pointer]`
+            : `${past} [mcp_servers.koff-pointer]`,
+      });
+      continue;
+    }
+
     // Skill target
     if (mode === 'uninstall') {
       const exists = fs.existsSync(target.configPath);
@@ -287,7 +503,6 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
         continue;
       }
       fs.unlinkSync(target.configPath);
-      // Clean up empty koff-pointer skill folder if empty
       const dir = path.dirname(target.configPath);
       try {
         if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);

@@ -350,7 +350,7 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     };
 
     if (mode === 'auto' || mode === 'diff') {
-      const daemonVersion = (await client.status().catch(() => null))?.daemonVersion ?? '0.4.0';
+      const daemonVersion = (await client.status().catch(() => null))?.daemonVersion ?? '0.5.0';
       const cached = loadCachedSnapshot(cacheKey, {
         daemonVersion,
         appPid: snap.appPid,
@@ -399,7 +399,7 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     });
     if (mode === 'compact' && optimization.snapshot) {
       saveCachedSnapshot(cacheKey, optimization.snapshot, {
-        daemonVersion: '0.4.0',
+        daemonVersion: '0.5.0',
         appPid: snap.appPid,
       });
     }

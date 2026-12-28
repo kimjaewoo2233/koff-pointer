@@ -14,7 +14,7 @@ pnpm build:native && pnpm build
 
 The native daemon (`koff-pointer-daemon`) **auto-starts on first MCP or CLI call** (opt out with `KOFF_POINTER_NO_AUTOSTART=1`).
 
-Auto-detect and configure supported clients (dry-run by default):
+Auto-detect and configure supported clients (dry-run by default; installs **both MCP and `SKILL.md`** for **Antigravity**, **Claude Code**, and **Codex**, plus MCP for **Cursor** and **Claude Desktop** on macOS & Windows):
 
 ```bash
 pnpm setup

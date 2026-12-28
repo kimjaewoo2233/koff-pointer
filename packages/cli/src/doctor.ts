@@ -1,7 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_SOCKET_PATH, KoffPointerClient, type DaemonStatus } from '@koff-pointer/core';
+import {
+  KoffPointerClient,
+  resolveDefaultSocketPath,
+  type DaemonStatus,
+} from '@koff-pointer/core';
 import { detectSetupTargets } from './setup.js';
 
 export type DoctorSeverity = 'ok' | 'warn' | 'fail';
@@ -26,11 +30,13 @@ export interface RunDoctorOptions {
   socketPath?: string;
   projectRoot?: string;
   homeDir?: string;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
   expectedVersion?: string;
   clientFactory?: (socketPath: string) => Pick<KoffPointerClient, 'status'>;
 }
 
-const EXPECTED_VERSION = '0.4.0';
+const EXPECTED_VERSION = '0.5.0';
 
 function resolveProjectRoot(override?: string): string {
   if (override) return path.resolve(override);
@@ -39,16 +45,20 @@ function resolveProjectRoot(override?: string): string {
 }
 
 export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorReport> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const isWindows = platform === 'win32';
   const socketPath =
-    options.socketPath ?? process.env.KOFF_POINTER_SOCKET ?? DEFAULT_SOCKET_PATH;
+    options.socketPath ?? resolveDefaultSocketPath({ platform, env });
   const projectRoot = resolveProjectRoot(options.projectRoot);
   const expectedVersion = options.expectedVersion ?? EXPECTED_VERSION;
   const checks: DoctorCheckItem[] = [];
 
   // 1. Daemon binary
-  const daemonBin =
-    process.env.KOFF_POINTER_DAEMON_BIN ??
-    path.join(projectRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+  const defaultBin = isWindows
+    ? path.join(projectRoot, 'native', 'win-core', 'bin', 'koff-pointer-daemon.exe')
+    : path.join(projectRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+  const daemonBin = env.KOFF_POINTER_DAEMON_BIN ?? defaultBin;
   if (fs.existsSync(daemonBin)) {
     checks.push({ id: 'daemon-bin', label: 'Daemon binary', status: 'ok', detail: daemonBin });
   } else {
@@ -61,61 +71,81 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     });
   }
 
-  // 2. Socket lstat safety check
+  // 2. IPC endpoint security check (Unix socket on POSIX, Named Pipe on Windows)
   let socketPresent = false;
   let socketSafe = false;
-  try {
-    const st = fs.lstatSync(socketPath);
-    if (st.isSymbolicLink()) {
-      checks.push({
-        id: 'socket-file',
-        label: 'Unix socket security',
-        status: 'fail',
-        detail: `${socketPath} is a symbolic link`,
-        fixHint: `Remove symlink and restart daemon: rm "${socketPath}"`,
-      });
-    } else if (!st.isSocket()) {
-      checks.push({
-        id: 'socket-file',
-        label: 'Unix socket security',
-        status: 'fail',
-        detail: `${socketPath} exists but is not a Unix socket`,
-        fixHint: `Remove invalid file and restart daemon: rm "${socketPath}"`,
-      });
-    } else if (process.getuid && st.uid !== process.getuid()) {
-      checks.push({
-        id: 'socket-file',
-        label: 'Unix socket security',
-        status: 'fail',
-        detail: `${socketPath} owned by uid ${st.uid} (expected ${process.getuid()})`,
-        fixHint: 'Use a private socket path via KOFF_POINTER_SOCKET',
-      });
-    } else if ((st.mode & 0o777) !== 0o600) {
-      checks.push({
-        id: 'socket-file',
-        label: 'Unix socket security',
-        status: 'fail',
-        detail: `${socketPath} permissions ${(st.mode & 0o777).toString(8)} (expected 600)`,
-        fixHint: `Tighten permissions or restart daemon: chmod 600 "${socketPath}"`,
-      });
-    } else {
-      socketPresent = true;
+  if (isWindows) {
+    if (socketPath.startsWith('\\\\.\\pipe\\') && socketPath.length > '\\\\.\\pipe\\'.length) {
       socketSafe = true;
       checks.push({
         id: 'socket-file',
-        label: 'Unix socket security',
+        label: 'Named pipe security',
         status: 'ok',
-        detail: `${socketPath} (0600, owned by current user)`,
+        detail: `${socketPath} (CurrentUser SID ACL enforced by daemon)`,
+      });
+    } else {
+      checks.push({
+        id: 'socket-file',
+        label: 'Named pipe security',
+        status: 'fail',
+        detail: `invalid Windows named pipe path: ${socketPath}`,
+        fixHint: 'Use a path starting with \\\\.\\pipe\\ or unset KOFF_POINTER_SOCKET',
       });
     }
-  } catch {
-    checks.push({
-      id: 'socket-file',
-      label: 'Unix socket security',
-      status: 'warn',
-      detail: `${socketPath} not present (daemon offline)`,
-      fixHint: 'Start daemon or run: koff-pointer status',
-    });
+  } else {
+    try {
+      const st = fs.lstatSync(socketPath);
+      if (st.isSymbolicLink()) {
+        checks.push({
+          id: 'socket-file',
+          label: 'Unix socket security',
+          status: 'fail',
+          detail: `${socketPath} is a symbolic link`,
+          fixHint: `Remove symlink and restart daemon: rm "${socketPath}"`,
+        });
+      } else if (!st.isSocket()) {
+        checks.push({
+          id: 'socket-file',
+          label: 'Unix socket security',
+          status: 'fail',
+          detail: `${socketPath} exists but is not a Unix socket`,
+          fixHint: `Remove invalid file and restart daemon: rm "${socketPath}"`,
+        });
+      } else if (process.getuid && st.uid !== process.getuid()) {
+        checks.push({
+          id: 'socket-file',
+          label: 'Unix socket security',
+          status: 'fail',
+          detail: `${socketPath} owned by uid ${st.uid} (expected ${process.getuid()})`,
+          fixHint: 'Use a private socket path via KOFF_POINTER_SOCKET',
+        });
+      } else if ((st.mode & 0o777) !== 0o600) {
+        checks.push({
+          id: 'socket-file',
+          label: 'Unix socket security',
+          status: 'fail',
+          detail: `${socketPath} permissions ${(st.mode & 0o777).toString(8)} (expected 600)`,
+          fixHint: `Tighten permissions or restart daemon: chmod 600 "${socketPath}"`,
+        });
+      } else {
+        socketPresent = true;
+        socketSafe = true;
+        checks.push({
+          id: 'socket-file',
+          label: 'Unix socket security',
+          status: 'ok',
+          detail: `${socketPath} (0600, owned by current user)`,
+        });
+      }
+    } catch {
+      checks.push({
+        id: 'socket-file',
+        label: 'Unix socket security',
+        status: 'warn',
+        detail: `${socketPath} not present (daemon offline)`,
+        fixHint: 'Start daemon or run: koff-pointer status',
+      });
+    }
   }
 
   // 3. Live daemon probe (strictly autoStart: false)
@@ -139,7 +169,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     checks.push({
       id: 'daemon-rpc',
       label: 'Daemon RPC status',
-      status: isStale ? 'fail' : socketSafe ? 'fail' : 'warn',
+      status: isStale ? 'fail' : !isWindows && socketSafe ? 'fail' : 'warn',
       detail: isStale ? `stale socket (daemon dead) at ${socketPath}` : msg,
       fixHint: isStale
         ? `rm "${socketPath}" && koff-pointer status`
@@ -147,7 +177,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     });
   }
 
-  // 4. Version & macOS TCC permissions
+  // 4. Version & OS Accessibility/Permission checks
   if (status) {
     if (!status.daemonVersion) {
       checks.push({
@@ -155,7 +185,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         label: 'Daemon version',
         status: 'warn',
         detail: `outdated daemon (missing daemonVersion, expected ${expectedVersion})`,
-        fixHint: 'Rebuild and restart: pnpm build:native && restart koff-pointer-daemon',
+        fixHint: 'Rebuild and restart: pnpm build:native && node packages/cli/dist/cli.js daemon stop && pnpm daemon',
       });
     } else if (status.daemonVersion !== expectedVersion) {
       checks.push({
@@ -163,7 +193,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         label: 'Daemon version',
         status: 'warn',
         detail: `version mismatch: daemon=${status.daemonVersion}, expected=${expectedVersion}`,
-        fixHint: 'Rebuild and restart: pnpm build:native && restart koff-pointer-daemon',
+        fixHint: 'Rebuild and restart: pnpm build:native && node packages/cli/dist/cli.js daemon stop && pnpm daemon',
       });
     } else {
       checks.push({
@@ -176,42 +206,53 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
 
     checks.push({
       id: 'perm-ax',
-      label: 'Accessibility permission',
+      label: isWindows ? 'UI Automation availability' : 'Accessibility permission',
       status: status.accessibilityGranted ? 'ok' : 'fail',
       detail: status.accessibilityGranted ? 'granted' : 'not granted',
       ...(status.accessibilityGranted
         ? {}
-        : { fixHint: 'System Settings → Privacy & Security → Accessibility → enable terminal/daemon' }),
+        : {
+            fixHint: isWindows
+              ? 'Run inside an interactive Windows desktop session (not Session 0)'
+              : 'System Settings → Privacy & Security → Accessibility → enable terminal/daemon',
+          }),
     });
     checks.push({
       id: 'perm-input',
-      label: 'Input Monitoring permission',
+      label: isWindows ? 'Cursor delta monitoring' : 'Input Monitoring permission',
       status: status.inputMonitoringGranted ? 'ok' : 'warn',
       detail: status.inputMonitoringGranted ? 'granted' : 'not granted',
       ...(status.inputMonitoringGranted
         ? {}
-        : { fixHint: 'System Settings → Privacy & Security → Input Monitoring → enable terminal/daemon' }),
+        : {
+            fixHint: isWindows
+              ? 'Ensure interactive desktop access for GetCursorPos'
+              : 'System Settings → Privacy & Security → Input Monitoring → enable terminal/daemon',
+          }),
     });
 
     if (status.screenRecordingGranted === undefined) {
       checks.push({
         id: 'perm-screen',
-        label: 'Screen Recording permission (OCR)',
+        label: isWindows ? 'OCR availability' : 'Screen Recording permission (OCR)',
         status: 'warn',
         detail: 'warn: outdated daemon (screenRecordingGranted unavailable)',
-        fixHint: 'Rebuild and restart koff-pointer-daemon (v0.4.0+)',
+        fixHint: 'Rebuild and restart koff-pointer-daemon',
       });
     } else {
       checks.push({
         id: 'perm-screen',
-        label: 'Screen Recording permission (OCR)',
+        label: isWindows ? 'OCR availability' : 'Screen Recording permission (OCR)',
         status: status.screenRecordingGranted ? 'ok' : 'warn',
-        detail: status.screenRecordingGranted ? 'granted' : 'not granted (Vision OCR disabled)',
+        detail: status.screenRecordingGranted
+          ? 'granted'
+          : 'not granted (Vision OCR disabled)',
         ...(status.screenRecordingGranted
           ? {}
           : {
-              fixHint:
-                'System Settings → Privacy & Security → Screen Recording → enable daemon, then restart daemon',
+              fixHint: isWindows
+                ? 'Enable Windows Media OCR language pack if OCR fallback is needed'
+                : 'System Settings → Privacy & Security → Screen Recording → enable daemon, then restart daemon',
             }),
       });
     }
@@ -235,14 +276,20 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   });
 
   // 6. AI Client config installation status (check actual entry presence)
-  const targets = detectSetupTargets({ homeDir: options.homeDir });
+  const targets = detectSetupTargets({ homeDir: options.homeDir, platform, env });
   for (const t of targets) {
     if (!t.detected) continue;
     let installed = false;
     try {
       if (fs.existsSync(t.configPath)) {
         const raw = fs.readFileSync(t.configPath, 'utf8');
-        installed = t.kind === 'mcp' ? raw.includes('"koff-pointer"') : raw.length > 0;
+        if (t.kind === 'mcp') {
+          installed = raw.includes('"koff-pointer"');
+        } else if (t.kind === 'mcp-toml') {
+          installed = raw.includes('[mcp_servers.koff-pointer]') || raw.includes('[mcp_servers."koff-pointer"]');
+        } else {
+          installed = raw.length > 0;
+        }
       }
     } catch {
       installed = false;
@@ -252,7 +299,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       label: t.label,
       status: installed ? 'ok' : 'warn',
       detail: installed ? `configured (${t.configPath})` : `detected, not configured (${t.configPath})`,
-      ...(installed ? {} : { fixHint: `koff-pointer setup --apply --targets ${t.id}` }),
+      ...(installed ? {} : { fixHint: `node packages/cli/dist/cli.js setup --apply --targets ${t.group}` }),
     });
   }
 

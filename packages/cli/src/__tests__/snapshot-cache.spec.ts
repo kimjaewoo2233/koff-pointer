@@ -75,7 +75,7 @@ describe('CLI snapshot-cache', () => {
     expect(loadCachedSnapshot(key, { daemonVersion: '0.4.0', cacheDir: dir, nowMs: now })).toBeNull();
 
     const symDir = path.join(makeTmpDir(), 'link-cache');
-    fs.symlinkSync(dir, symDir);
+    fs.symlinkSync(dir, symDir, process.platform === 'win32' ? 'junction' : 'dir');
     expect(saveCachedSnapshot(key, snap, { daemonVersion: '0.4.0', cacheDir: symDir })).toBe(false);
     expect(loadCachedSnapshot(key, { daemonVersion: '0.4.0', cacheDir: symDir })).toBeNull();
   });

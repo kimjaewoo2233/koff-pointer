@@ -3,7 +3,7 @@ import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
 import { CLI_COMMANDS, CliArgs } from './commands.js';
 
 function printHelp(): void {
-  process.stdout.write(`koff-pointer v0.4 — 120Hz Human-Like Virtual Cursor, OCR Hybrid & Token-Frugal AX CLI
+  process.stdout.write(`koff-pointer v0.5 — Cross-Platform (macOS & Windows) 120Hz Virtual Cursor & Token-Frugal Agent CLI
 
 Commands:
   status

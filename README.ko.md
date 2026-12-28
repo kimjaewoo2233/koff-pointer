@@ -5,7 +5,7 @@
 <h1 align="center">koff-pointer</h1>
 
 <p align="center">
-  <strong>120Hz 사람 손 물리 가상 커서</strong>, <strong>멀티 세션 커스텀 스킨</strong>, <strong>온디바이스 Vision OCR 폴백</strong>, <strong>복잡한 다중 앱 작업에서 약 20배 적은 토큰</strong>(증분 diff 최대 <strong>99.8%</strong> 절감)을 제공하는 오픈소스 macOS 데스크톱 에이전트 런타임입니다.
+  <strong>120Hz 사람 손 물리 가상 커서</strong>, <strong>멀티 세션 커스텀 스킨</strong>, <strong>온디바이스 Vision OCR 폴백</strong>, <strong>복잡한 다중 앱 작업에서 약 20배 적은 토큰</strong>(증분 diff 최대 <strong>99.8%</strong> 절감)을 제공하는 오픈소스 <strong>크로스 플랫폼(macOS &amp; Windows)</strong> 데스크톱 에이전트 런타임입니다.
 </p>
 
 <p align="center">
@@ -19,11 +19,11 @@
 기존의 헤드리스 데스크톱 에이전트는 화면에 커서가 보이지 않아 동작을 신뢰하기 어렵고, 사용자의 물리 마우스를 빼앗으며, 방대한 Accessibility JSON 트리를 매 턴 LLM에 보내 토큰을 낭비합니다. **`koff-pointer`는 이 세 가지를 동시에 해결합니다.**
 
 - **보이는 120Hz 가상 커서 & 스포트라이트 하이라이트**: Fitts's Law, 5차 Minimum-Jerk 가감속, 비대칭 Cubic Bézier 곡선, 오버슈트, 감쇠 미세 떨림 및 `0.42s` 타깃 하이라이트 프레임을 디스플레이별 클릭 관통 오버레이(`.screenSaver` 레벨, `ignoresMouseEvents = true`)에 렌더링합니다.
-- **물리 마우스 비침투 제어**: `AXUIElementPerformAction(kAXPressAction)`과 `kAXFocusedAttribute`로 자기 자신 + 최대 3단계 부모 노드를 탐색해 직접 조작하며, 지원하지 않는 요소에만 물리 마우스 좌표 저장/복원 `CGEvent` 폴백을 사용합니다.
+- **물리 마우스 비침투 제어**: macOS `AXUIElement`(`kAXPressAction`/`kAXFocusedAttribute`)와 Windows `UIAutomation`(`InvokePattern`/`TogglePattern`/`SetFocus`)으로 직접 조작하며, 지원하지 않는 요소에만 좌표 저장/복원 `CGEvent` / `SendInput` 폴백을 사용합니다.
 - **멀티 세션 스킨 & 윈도우 단위 락**: `8`종 프리셋(`resolveSkinPreset`) 기반 세션별 커서를 다중 모니터 위에 동시에 띄우고, TTL 기반 `app` / `app#windowId` 상호 배제 락과 `NSCondition` 대기 큐(`waitMs`), Human-Takeover 자동 양보 가드로 충돌을 방지합니다.
 - **온디바이스 Vision OCR 하이브리드**: AX 트리가 빈약한 Canvas/Metal 앱(예: Blender)에서도 `ScreenCaptureKit` + Apple `Vision` OCR을 메모리 내에서만 수행해 `@v1..@vN`(`ocr_text`) 참조를 제공합니다(디스크 저장 없음).
 - **4단계 토큰 절감 알고리즘 (v2)**: 비파괴 `lnk` 리스트 폴딩이 포함된 압축 DSL, `mode: "auto"` FNV-1a 증분 Diff, 한/영 의도 기반 Top-K 검색, 단일 왕복 11종 원자적 배치 실행으로 컨텍스트 비용을 대폭 줄입니다.
-- **SafetyGuard & 외부 의존성 0개 네이티브 코어**: 기본 패스워드 매니저 차단, `AXSecureTextField` 값 마스킹, `IsSecureEventInputEnabled()` 보호, 선택형 `0600` 마스킹 JSONL 감사 로그를 제공하며, 순수 macOS 프레임워크(`AppKit`, `CoreGraphics`, `QuartzCore`, `ApplicationServices`, `Foundation`, `Vision`, `ScreenCaptureKit`, `Carbon`)로 빌드됩니다. MCP 서버(`@koff-pointer/mcp`)는 MCP SDK 의존성 없이 `@koff-pointer/core` / `zod`만 사용합니다.
+- **SafetyGuard & 외부 의존성 0개 네이티브 코어**: 기본 패스워드 매니저 차단, 비밀번호 입력 필드 마스킹, 선택형 마스킹 JSONL 감사 로그를 제공하며, **외부 네이티브 의존성 0개**로 빌드됩니다 — macOS는 SwiftPM(애플 시스템 프레임워크 8종), Windows는 `.NET 8`(`WinForms`, `WPF`, `UIAutomation`, NuGet 0개). MCP 서버(`@koff-pointer/mcp`) 역시 MCP SDK 없이 동작합니다.
 
 ---
 
@@ -82,26 +82,31 @@ node packages/cli/dist/cli.js benchmark Calculator --query "7"
                     @koff-pointer/core (TypeScript)
       스킨(8) · 물리 엔진 · 옵티마이저 v2(auto/fold) · IPC 클라이언트
                                   │
-                   AF_UNIX NDJSON (/tmp/koff-pointer.sock, 0600)
+                   AF_UNIX (`/tmp/koff-pointer.sock`, 0600)
+                또는 Windows Named Pipe (`\\.\pipe\koff-pointer-<user>`, SID ACL)
                                   ▼
-              native/mac-core/bin/koff-pointer-daemon (Swift)
-       ├─ UnixSocketServer    (lstat · SO_NOSIGPIPE · 1MiB 상한 · 타임아웃)
-       ├─ OverlayCompositor   (디스플레이별 CGDisplayBounds · TargetHighlight)
+         ┌──────────────────────────────────────────────────┐
+         │ macOS:   native/mac-core (Swift, 외부 의존성 0)  │
+         │ Windows: native/win-core (.NET 8, NuGet 0)       │
+         └──────────────────────────────────────────────────┘
+       ├─ UnixSocketServer / NamedPipeServer (1MiB 상한 · 타임아웃)
+       ├─ OverlayCompositor   (디스플레이별 / UpdateLayeredWindow)
        ├─ MotionPhysics       (Fitts · Minimum-Jerk · Cubic Bézier)
        ├─ CursorRenderer      (arrow · glass · ring · dot · custom-svg)
        ├─ SessionCoordinator  (app#windowId 락 · HumanTakeoverMonitor)
-       ├─ SafetyGuard         (차단 목록 · AXSecureTextField · 0600 감사 로그)
-       ├─ RefStore            (세션/앱별 @eN AX + @vN OCR ref 격리)
-       ├─ VisionOcrBridge     (온디바이스 ScreenCaptureKit + Vision OCR)
-       └─ AXBridge            (BFS + 뷰포트 우선순위 · 11종 액션)
+       ├─ SafetyGuard         (차단 목록 · 비밀번호 마스킹 · 감사 로그)
+       ├─ RefStore            (세션/앱별 @eN AX/UIA + @vN OCR ref 격리)
+       ├─ VisionOcrBridge     (macOS ScreenCaptureKit + Vision OCR)
+       └─ AXBridge / UiaBridge (BFS + 뷰포트 우선순위 · 11종 액션)
 ```
 
 ---
 
 ## 요구 사항
 
-- **OS**: macOS 14+ (Sonoma 이상, Apple Silicon `arm64` / Intel `x86_64`), Swift 5.9+ (Xcode Command Line Tools SwiftPM)
-- **런타임**: Node.js 20+, `pnpm` 10+
+- **macOS**: macOS 14+ (Sonoma 이상, `arm64` / `x86_64`), Swift 5.9+ (Xcode Command Line Tools SwiftPM)
+- **Windows**: Windows 10/11 (`x64` / `arm64`), **.NET 8+ SDK** (`winget install Microsoft.DotNet.SDK.8`)
+- **런타임 (공통)**: Node.js 20+, `pnpm` 10+
 - **macOS 권한** (시스템 설정 → 개인정보 보호 및 보안):
   - **손쉬운 사용(Accessibility)** *(필수)*: `AXUIElement` 스냅샷, 직접 클릭/포커스, 텍스트 입력
   - **입력 모니터링(Input Monitoring)** *(권장)*: 물리 마우스 이동 감지(Human-Takeover 양보)
@@ -109,22 +114,53 @@ node packages/cli/dist/cli.js benchmark Calculator --query "7"
 
 ---
 
-## 빠른 시작
+## 한 줄 설치 & AI 에이전트 자동 등록 (macOS & Windows)
+
+`~/.koff-pointer`에 클론(또는 업데이트) 후 네이티브 데몬과 TypeScript 패키지를 빌드하고, 설치된 모든 AI 에이전트(**Claude Code**, **Codex**, **Antigravity**, **Cursor**, **Claude Desktop**)에 **MCP와 `SKILL.md`를 함께 등록**한 뒤 `doctor` 점검까지 한 번에 수행합니다:
+
+```bash
+# macOS
+curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.sh | bash
+```
+
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
+```
+
+### AI 에이전트에게 한 문장으로 설치·등록 맡기기
+
+저장소에 [AGENTS.md](./AGENTS.md), [CLAUDE.md](./CLAUDE.md), [llms.txt](./llms.txt), [skills/koff-pointer/SKILL.md](./skills/koff-pointer/SKILL.md)가 포함되어 있어 아래 프롬프트만 입력하면 에이전트가 도메인과 설정 경로를 즉시 파악하고 등록까지 마칩니다:
+
+> *"`https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/llms.txt`와 `AGENTS.md`를 읽고 현재 OS에 `koff-pointer`를 설치한 뒤, 감지되는 모든 에이전트에 MCP와 `SKILL.md`를 등록하고 `doctor`로 검증해줘."*
+
+| 에이전트 | `setup --apply`가 자동 등록하는 파일 | 필터 옵션 |
+| --- | --- | --- |
+| **Antigravity** | `~/.gemini/config/mcp_config.json` + `~/.gemini/config/skills/koff-pointer/SKILL.md` | `--targets antigravity` |
+| **Claude Code** | `~/.claude.json` + `~/.claude/skills/koff-pointer/SKILL.md` | `--targets claude-code` |
+| **Codex** | `~/.codex/config.toml` (`[mcp_servers.koff-pointer]`) + `~/.codex/skills/koff-pointer/SKILL.md` | `--targets codex` |
+| **Cursor** | `~/.cursor/mcp.json` | `--targets cursor` |
+| **Claude Desktop** | macOS `~/Library/Application Support/Claude/claude_desktop_config.json` · Windows `%APPDATA%\Claude\claude_desktop_config.json` | `--targets claude-desktop` |
+
+---
+
+## 빠른 시작 (수동)
 
 ```bash
 # 1. 워크스페이스 의존성 설치
 pnpm install
 
-# 2. 외부 의존성 없는 Swift 120Hz 데몬 컴파일
+# 2. OS별 네이티브 데몬 자동 빌드 (macOS Swift / Windows .NET 8)
 pnpm build:native
 
-# 3. Swift 네이티브 유닛 테스트 실행 (UnixSocketServer, SafetyGuard, 락, OCR 좌표 변환)
-swift test --package-path native/mac-core
+# 3. 네이티브 유닛 테스트 실행
+swift test --package-path native/mac-core                                                       # macOS
+dotnet run --project native/win-core/KoffPointerWinTests/KoffPointerWinTests.csproj -c Release  # Windows
 
 # 4. 코어, CLI, MCP 서버, Studio UI 빌드
 pnpm build
 
-# 5. TypeScript 유닛 테스트 실행 (@koff-pointer/core & @koff-pointer/cli)
+# 5. TypeScript 유닛 테스트 실행 (@koff-pointer/core, @koff-pointer/cli, @koff-pointer/studio)
 pnpm test
 ```
 
@@ -240,6 +276,7 @@ node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-p
 | 경로 | 패키지 | 역할 |
 | --- | --- | --- |
 | `native/mac-core` | `koff-pointer-daemon` | 외부 의존성 없는 Swift 120Hz 오버레이, 물리 엔진, 락, `SafetyGuard`, Vision OCR, 하드닝된 IPC, `AXUIElement` 브릿지 |
+| `native/win-core` | `koff-pointer-daemon.exe` | NuGet 의존성 없는 `.NET 8` Windows 120Hz `UpdateLayeredWindow` 오버레이, `UIAutomation` + `SendInput` 브릿지, `SafetyGuard`, SID ACL Named Pipe IPC |
 | `packages/core` | `@koff-pointer/core` | Zod 스키마, 8종 프리셋(`resolveSkinPreset`), TS 물리 미러, 옵티마이저 v2(`auto`/리스트 폴딩), IPC 클라이언트 (`./browser` 분리 export) |
 | `packages/cli` | `@koff-pointer/cli` | `koff-pointer` CLI 바이너리 (`doctor`, `setup`, `0600` 스냅샷 캐시) |
 | `packages/mcp` | `@koff-pointer/mcp` | MCP SDK 의존성 없는 stdio MCP 서버 (`JSON-RPC 2.0`, `2024-11-05`; `@koff-pointer/core` 사용) |
@@ -253,10 +290,13 @@ node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-p
 
 ## 문서
 
+- [AGENTS.md](./AGENTS.md) — AI 에이전트 도메인 맵 및 자동 설치·등록 런북 (`Codex`, `Antigravity`, `Cursor`, `Claude Code`)
+- [CLAUDE.md](./CLAUDE.md) — Claude Code 빠른 설정 및 아키텍처 불변 규칙
+- [llms.txt](./llms.txt) — URL 기반 온보딩용 경량 LLM 매니페스트
 - [SPEC.md](./SPEC.md) — 아키텍처 불변 규칙, 물리 수식, 로드맵 (`v0.1` ~ `v0.5+`)
 - [docs/BENCHMARK.md](./docs/BENCHMARK.md) — `agent-desktop v1.4.1` 대비 3개 앱 복합 워크플로우 실측 벤치마크
 - [docs/MCP.md](./docs/MCP.md) — 압축 DSL 문법, MCP 도구 명세, 멀티 세션 락 레시피
-- [CHANGELOG.md](./CHANGELOG.md) — 릴리즈 변경 이력 (`0.1.0` ~ `0.4.0`)
+- [CHANGELOG.md](./CHANGELOG.md) — 릴리즈 변경 이력 (`0.1.0` ~ `0.5.0`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — 개발 환경, 코드 경계 규칙, PR 가이드
 - [SECURITY.md](./SECURITY.md) — 로컬 소켓 격리, `SafetyGuard`, 권한 범위, 보안 취약점 제보 절차
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — 커뮤니티 행동 강령

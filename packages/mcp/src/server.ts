@@ -11,7 +11,7 @@ interface JsonRpcRequest {
 }
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.4.0' };
+const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.5.0' };
 
 const context: McpToolContext = {
   client: new KoffPointerClient(),

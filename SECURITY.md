@@ -4,7 +4,8 @@ Because `koff-pointer` interacts with macOS Accessibility APIs, optional Screen 
 
 ## Security Model
 
-1. **Hardened Local Unix Domain Socket (`lstat` + `umask 0077` + `chmod 0600`)**
+1. **Hardened Local IPC (macOS Unix Socket `0600` & Windows Named Pipe SID ACL)**
+   - **Windows**: `koff-pointer-daemon.exe` creates a Named Pipe (`\\.\pipe\koff-pointer-<username>`) with a `PipeSecurity` ACL granting `FullControl` exclusively to the current user's Windows SID (`WindowsIdentity.GetCurrent().User`), enforces single-instance ownership via a local mutex, and shares the same `1 MiB` frame cap, `30s`/`5s` timeouts, and `32`-client concurrency limit.
    - `koff-pointer-daemon` creates its `AF_UNIX` stream socket (default `/tmp/koff-pointer.sock`) inside a mutex-serialized `umask(0o077)` section, verifies ownership and `S_IFSOCK` type via `lstat`, enforces `chmod 0600`, and records `(st_dev, st_ino)` so failures and shutdowns only unlink the socket this process bound.
    - Startup refuses existing symlinks, regular files, directories, sockets owned by other users, or live daemons (`EADDRINUSE` via non-blocking `connect()` probe) without overwriting or unlinking them. Dead stale sockets owned by the current UID are safely cleaned and rebound.
    - Accepted client sockets enforce `FD_CLOEXEC`, `SO_NOSIGPIPE`, a `1 MiB` per-line NDJSON frame limit (`maxLineBytes`), read/write timeouts (`30s` / `5s`), and a bounded concurrent client limit (`32` active connections, non-blocking busy rejection).
@@ -48,9 +49,9 @@ Because `koff-pointer` interacts with macOS Accessibility APIs, optional Screen 
 
 | Version | Supported |
 | --- | --- |
-| `0.4.x` | Yes |
-| `0.3.x` | Security fixes only |
-| `<= 0.2.x` | Upgrade to `0.4.x` |
+| `0.5.x` | Yes |
+| `0.4.x` | Security fixes only |
+| `<= 0.3.x` | Upgrade to `0.5.x` |
 
 ## Reporting a Vulnerability
 
