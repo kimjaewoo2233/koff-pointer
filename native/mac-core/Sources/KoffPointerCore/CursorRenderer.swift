@@ -319,7 +319,205 @@ enum ShapeRendererRegistry {
     }
 }
 
+struct CursorSprite {
+    let image: CGImage
+    let sizePt: CGSize
+    let hotspotPt: CGPoint
+    let backingScale: CGFloat
+}
+
+struct CursorSpriteCacheKey: Hashable {
+    let shape: CursorShape
+    let primaryColor: String
+    let secondaryColor: String
+    let strokeColor: String
+    let sizeBits: Int
+    let glowBits: Int
+    let showLabel: Bool
+    let label: String
+    let svgPath: String
+    let scaleBucket: Int
+
+    init(skin: CursorSkin, activeLabel: String, backingScale: CGFloat) {
+        self.shape = skin.shape
+        self.primaryColor = skin.primaryColor
+        self.secondaryColor = skin.secondaryColor
+        self.strokeColor = skin.strokeColor
+        self.sizeBits = Int((skin.size * 10.0).rounded())
+        self.glowBits = Int((skin.glowIntensity * 100.0).rounded())
+        self.showLabel = skin.showLabel
+        self.label = skin.showLabel ? activeLabel : ""
+        self.svgPath = skin.svgPath ?? ""
+        self.scaleBucket = Int((max(1.0, min(4.0, backingScale)) * 100.0).rounded())
+    }
+}
+
+/// Bounded LRU cache of pre-rasterized Retina cursor sprites (avoids per-frame CoreGraphics + CoreText work).
+final class CursorSpriteCache {
+    static let shared = CursorSpriteCache()
+
+    private let lock = NSLock()
+    private let maxEntries = 64
+    private var entries: [CursorSpriteCacheKey: CursorSprite] = [:]
+    private var order: [CursorSpriteCacheKey] = []
+
+    private init() {}
+
+    func get(_ key: CursorSpriteCacheKey) -> CursorSprite? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let hit = entries[key] else { return nil }
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+            order.append(key)
+        }
+        return hit
+    }
+
+    func set(_ key: CursorSpriteCacheKey, sprite: CursorSprite) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries[key] != nil {
+            if let idx = order.firstIndex(of: key) {
+                order.remove(at: idx)
+            }
+        } else if order.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        entries[key] = sprite
+        order.append(key)
+    }
+
+    func count() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+}
+
 enum CursorRenderer {
+    static func spriteCacheCountForTesting() -> Int {
+        CursorSpriteCache.shared.count()
+    }
+
+    private static func measureLabelPillSize(text: String) -> CGSize {
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let textSize = (text as NSString).size(withAttributes: attrs)
+        let padX: CGFloat = 9.0
+        let padY: CGFloat = 4.0
+        let dotSize: CGFloat = 6.0
+        let gap: CGFloat = 6.0
+        let pillW = padX * 2 + dotSize + gap + ceil(textSize.width)
+        let pillH = max(22.0, ceil(textSize.height) + padY * 2)
+        return CGSize(width: pillW, height: pillH)
+    }
+
+    /// Rasterizes a cursor (glow + shadow + vector shape + optional label pill) into a cached Retina CGImage.
+    /// The returned image uses top-left flipped drawing coordinates matching a layer with `isGeometryFlipped = true`.
+    static func renderCursorSprite(
+        skin: CursorSkin,
+        activeLabel: String,
+        backingScale: CGFloat
+    ) -> CursorSprite? {
+        let scale = max(1.0, min(4.0, backingScale))
+        let key = CursorSpriteCacheKey(skin: skin, activeLabel: activeLabel, backingScale: scale)
+        if let cached = CursorSpriteCache.shared.get(key) {
+            return cached
+        }
+
+        let scaleFactor = CGFloat(skin.size / 26.0)
+        let pad = ceil(max(36.0, 32.0 * scaleFactor))
+        var rightExtent = max(pad, ceil(28.0 * scaleFactor + 18.0))
+        var bottomExtent = max(pad, ceil(30.0 * scaleFactor + 18.0))
+
+        let showPill = skin.showLabel && !activeLabel.isEmpty
+        let pillOffset = CGPoint(x: 18.0 * scaleFactor, y: 18.0 * scaleFactor)
+        if showPill {
+            let pillSize = measureLabelPillSize(text: activeLabel)
+            rightExtent = max(rightExtent, ceil(pillOffset.x + pillSize.width + 18.0))
+            bottomExtent = max(bottomExtent, ceil(pillOffset.y + pillSize.height + 18.0))
+        }
+
+        let sizePt = CGSize(width: pad + rightExtent, height: pad + bottomExtent)
+        let pxW = max(1, Int(ceil(sizePt.width * scale)))
+        let pxH = max(1, Int(ceil(sizePt.height * scale)))
+        let bytesPerRow = pxW * 4
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        ctx.translateBy(x: 0, y: CGFloat(pxH))
+        ctx.scaleBy(x: scale, y: -scale)
+
+        let palette = CursorPalette(
+            primary: colorFromHex(skin.primaryColor),
+            secondary: colorFromHex(skin.secondaryColor),
+            stroke: colorFromHex(skin.strokeColor),
+            ripple: colorFromHex(skin.rippleColor)
+        )
+        let hotspot = CGPoint(x: pad, y: pad)
+        let spriteModel = CursorRenderModel(
+            position: hotspot,
+            opacity: 1.0,
+            scale: 1.0,
+            skin: skin,
+            trail: [],
+            ripples: [],
+            activeLabel: activeLabel
+        )
+
+        drawGlow(in: ctx, model: spriteModel, palette: palette, scaleFactor: scaleFactor)
+
+        ctx.saveGState()
+        ctx.translateBy(x: hotspot.x, y: hotspot.y)
+        ctx.scaleBy(x: scaleFactor, y: scaleFactor)
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: 3),
+            blur: 8,
+            color: NSColor.black.withAlphaComponent(0.42).cgColor
+        )
+        ShapeRendererRegistry.renderer(for: skin.shape).render(
+            in: ctx,
+            palette: palette,
+            skin: skin
+        )
+        ctx.restoreGState()
+
+        if showPill {
+            drawLabelPill(
+                ctx: ctx,
+                anchor: hotspot,
+                offset: pillOffset,
+                text: activeLabel,
+                dotColor: palette.primary,
+                opacity: 1.0
+            )
+        }
+
+        guard let image = ctx.makeImage() else { return nil }
+        let sprite = CursorSprite(
+            image: image,
+            sizePt: sizePt,
+            hotspotPt: hotspot,
+            backingScale: scale
+        )
+        CursorSpriteCache.shared.set(key, sprite: sprite)
+        return sprite
+    }
+
     static func draw(in ctx: CGContext, model: CursorRenderModel, now: Double) {
         if model.opacity <= 0.01 { return }
 

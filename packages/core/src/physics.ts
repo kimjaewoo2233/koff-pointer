@@ -29,7 +29,7 @@ export const MOTION_PROFILES: Record<MotionPreset, MotionProfile> = {
     maxMs: 680,
     curveRatio: 0.16,
     overshootPx: 3.5,
-    tremorAmp: 1.15,
+    tremorAmp: 0.38,
   },
   precise: {
     baseMs: 135,
@@ -38,7 +38,7 @@ export const MOTION_PROFILES: Record<MotionPreset, MotionProfile> = {
     maxMs: 760,
     curveRatio: 0.08,
     overshootPx: 0,
-    tremorAmp: 0.35,
+    tremorAmp: 0.12,
   },
   swift: {
     baseMs: 65,
@@ -47,7 +47,7 @@ export const MOTION_PROFILES: Record<MotionPreset, MotionProfile> = {
     maxMs: 320,
     curveRatio: 0.11,
     overshootPx: 1.0,
-    tremorAmp: 0.25,
+    tremorAmp: 0.08,
   },
   instant: {
     baseMs: 0,
@@ -141,16 +141,18 @@ export function generateHumanPath(
     let x = uuu * start.x + 3 * uu * t * c1x + 3 * u * tt * c2x + ttt * end.x;
     let y = uuu * start.y + 3 * uu * t * c1y + 3 * u * tt * c2y + ttt * end.y;
 
-    if (overshootScale > 0 && linear > 0.55) {
-      const tail = (linear - 0.55) / 0.45;
-      const bump = Math.sin(tail * Math.PI) * (1 - tail * 0.4) * overshootScale;
+    if (overshootScale > 0 && linear > 0.5) {
+      const tail = (linear - 0.5) / 0.5;
+      const s = Math.sin(tail * Math.PI);
+      const bump = s * s * (1 - tail * 0.35) * overshootScale;
       x += ux * bump;
       y += uy * bump;
     }
 
     if (p.tremorAmp > 0) {
-      const env = Math.sin(linear * Math.PI) * (1 - linear * 0.65);
-      const wave = Math.sin(linear * Math.PI * 7 + phase) * p.tremorAmp * env;
+      const s = Math.sin(linear * Math.PI);
+      const env = s * s * (1 - linear * 0.55);
+      const wave = Math.sin(linear * Math.PI * 2 + phase) * p.tremorAmp * env;
       x += nx * wave;
       y += ny * wave;
     }

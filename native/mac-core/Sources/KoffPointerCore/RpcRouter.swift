@@ -69,12 +69,25 @@ enum DemoTourRunner {
             (CGPoint(x: cx - rx * 0.6, y: cy + ry * 0.6), "\(sessionId) · 완료")
         ]
 
+        _ = compositor.showCursor(
+            sessionId: sessionId,
+            point: CGPoint(x: cx - rx * 0.8, y: cy + ry * 0.2),
+            label: "\(sessionId) · 대기",
+            pinned: false
+        )
+
         let group = DispatchGroup()
         dispatchStops(sessionId: sessionId, stops: stopsA, compositor: compositor, group: group)
 
         if multi {
             let secondId = sessionId == "coder" ? "researcher" : "coder"
             _ = compositor.setSkin(sessionId: secondId, skin: .secondary)
+            _ = compositor.showCursor(
+                sessionId: secondId,
+                point: CGPoint(x: cx + rx * 0.8, y: cy - ry * 0.2),
+                label: "\(secondId) · 대기",
+                pinned: false
+            )
             let stopsB: [(CGPoint, String)] = [
                 (CGPoint(x: cx + rx, y: cy + ry * 0.5), "\(secondId) · 스캔"),
                 (CGPoint(x: cx, y: cy + ry), "\(secondId) · 분석"),
@@ -85,7 +98,7 @@ enum DemoTourRunner {
             dispatchStops(sessionId: secondId, stops: stopsB, compositor: compositor, group: group)
         }
 
-        _ = group.wait(timeout: .now() + 8.0)
+        _ = group.wait(timeout: .now() + 10.0)
         return [
             "completed": true,
             "multi": multi,
@@ -109,9 +122,9 @@ enum DemoTourRunner {
                 _ = sem.wait(timeout: .now() + 2.0)
                 if idx == 2 || idx == 4 {
                     compositor.triggerClickEffect(sessionId: sessionId, at: pt)
-                    usleep(180_000)
+                    usleep(240_000)
                 } else {
-                    usleep(90_000)
+                    usleep(130_000)
                 }
             }
             group.leave()

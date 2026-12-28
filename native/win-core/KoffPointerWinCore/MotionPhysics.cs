@@ -21,11 +21,11 @@ public static class MotionPhysics
 {
     public static PresetParams ParamsFor(MotionPreset preset) => preset switch
     {
-        MotionPreset.Human => new PresetParams(115, 105, 170, 680, 0.16, 3.5, 1.15),
-        MotionPreset.Precise => new PresetParams(135, 120, 220, 760, 0.08, 0.0, 0.35),
-        MotionPreset.Swift => new PresetParams(65, 58, 95, 320, 0.11, 1.0, 0.25),
+        MotionPreset.Human => new PresetParams(115, 105, 170, 680, 0.16, 3.5, 0.38),
+        MotionPreset.Precise => new PresetParams(135, 120, 220, 760, 0.08, 0.0, 0.12),
+        MotionPreset.Swift => new PresetParams(65, 58, 95, 320, 0.11, 1.0, 0.08),
         MotionPreset.Instant => new PresetParams(0, 0, 0, 0, 0, 0, 0),
-        _ => new PresetParams(115, 105, 170, 680, 0.16, 3.5, 1.15),
+        _ => new PresetParams(115, 105, 170, 680, 0.16, 3.5, 0.38),
     };
 
     public static double MinimumJerk(double t)
@@ -90,10 +90,10 @@ public static class MotionPhysics
         var phase = phaseOverride ?? (Random.Shared.NextDouble() * Math.PI * 2.0);
         var bend = Math.Min(110.0, p.CurveRatio * dist) * sign;
 
-        var c1 = new PointD(start.X + dx * 0.28 + nx * bend, start.Y + dy * 0.28 + ny * bend);
-        var c2 = new PointD(start.X + dx * 0.72 + nx * bend * 0.48, start.Y + dy * 0.72 + ny * bend * 0.48);
+        var c1 = new PointD(start.X + dx * 0.27 + nx * bend * 0.85, start.Y + dy * 0.27 + ny * bend * 0.85);
+        var c2 = new PointD(start.X + dx * 0.72 + nx * bend * 0.42, start.Y + dy * 0.72 + ny * bend * 0.42);
 
-        var overshootTarget = new PointD(end.X + ux * p.OvershootPx, end.Y + uy * p.OvershootPx);
+        var overshootScale = (dist > 70.0 && p.OvershootPx > 0.0) ? Math.Min(p.OvershootPx, dist * 0.025) : 0.0;
         var steps = Math.Max(8, (int)Math.Ceiling((durationMs / 1000.0) * fps));
         var durationSec = durationMs / 1000.0;
         var samples = new List<TrajectorySample>(steps + 1);
@@ -101,29 +101,83 @@ public static class MotionPhysics
         for (var i = 0; i <= steps; i++)
         {
             var tau = (double)i / steps;
-            var s = MinimumJerk(tau);
-            var pt = CubicBezier(start, c1, c2, overshootTarget, s);
-
-            if (p.OvershootPx > 0.0 && tau > 0.78)
+            if (i == steps)
             {
-                var settle = MinimumJerk((tau - 0.78) / 0.22);
-                pt = new PointD(
-                    pt.X + (end.X - overshootTarget.X) * settle,
-                    pt.Y + (end.Y - overshootTarget.Y) * settle
-                );
+                samples.Add(new TrajectorySample(end, durationSec));
+                continue;
             }
 
-            if (p.TremorAmp > 0.0 && i > 0 && i < steps)
+            var s = MinimumJerk(tau);
+            var pt = CubicBezier(start, c1, c2, end, s);
+
+            if (overshootScale > 0.0 && tau > 0.50)
             {
-                var envelope = Math.Sin(Math.PI * tau) * (1.0 - tau * 0.45);
-                var tremor = p.TremorAmp * envelope * Math.Sin(phase + tau * 17.0);
+                var tail = (tau - 0.50) / 0.50;
+                var sv = Math.Sin(tail * Math.PI);
+                var bump = (sv * sv) * (1.0 - tail * 0.35) * overshootScale;
+                pt = new PointD(pt.X + ux * bump, pt.Y + uy * bump);
+            }
+
+            if (p.TremorAmp > 0.0 && i > 0)
+            {
+                var sv = Math.Sin(Math.PI * tau);
+                var envelope = (sv * sv) * (1.0 - tau * 0.55);
+                var tremor = p.TremorAmp * envelope * Math.Sin(tau * Math.PI * 2.0 + phase);
                 pt = new PointD(pt.X + nx * tremor, pt.Y + ny * tremor);
             }
 
             samples.Add(new TrajectorySample(pt, tau * durationSec));
         }
 
-        samples[^1] = new TrajectorySample(end, durationSec);
         return samples;
+    }
+
+    public static (PointD Point, bool Finished) SamplePath(
+        IReadOnlyList<TrajectorySample> path,
+        double elapsedSec,
+        ref int hintIndex
+    )
+    {
+        if (path.Count == 0)
+        {
+            hintIndex = 0;
+            return (new PointD(0, 0), true);
+        }
+        if (path.Count == 1)
+        {
+            hintIndex = 0;
+            return (path[0].Point, true);
+        }
+        if (elapsedSec >= path[^1].ElapsedSec)
+        {
+            hintIndex = path.Count - 1;
+            return (path[^1].Point, true);
+        }
+        if (elapsedSec <= path[0].ElapsedSec)
+        {
+            hintIndex = 0;
+            return (path[0].Point, false);
+        }
+
+        var idx = Math.Max(1, Math.Min(path.Count - 1, hintIndex));
+        if (path[idx - 1].ElapsedSec > elapsedSec)
+        {
+            idx = 1;
+        }
+        while (idx < path.Count - 1 && path[idx].ElapsedSec < elapsedSec)
+        {
+            idx++;
+        }
+        hintIndex = idx;
+
+        var prev = path[idx - 1];
+        var curr = path[idx];
+        var dt = Math.Max(1e-6, curr.ElapsedSec - prev.ElapsedSec);
+        var alpha = Math.Max(0.0, Math.Min(1.0, (elapsedSec - prev.ElapsedSec) / dt));
+        var pt = new PointD(
+            prev.Point.X + (curr.Point.X - prev.Point.X) * alpha,
+            prev.Point.Y + (curr.Point.Y - prev.Point.Y) * alpha
+        );
+        return (pt, false);
     }
 }

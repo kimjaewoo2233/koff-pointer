@@ -1,13 +1,30 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 struct TargetHighlight {
     let sessionId: String
-    let rect: CGRect // Global top-left CG coordinates (matches isFlipped = true)
+    let rect: CGRect // Global top-left CG coordinates (matches isGeometryFlipped = true)
     let colorHex: String
     let startedAt: Double
     let duration: Double
+}
+
+struct TrailSample {
+    let point: CGPoint
+    let timestamp: Double
+}
+
+struct RenderCursorFrame {
+    let sessionId: String
+    let position: CGPoint
+    let opacity: CGFloat
+    let scale: CGFloat
+    let skin: CursorSkin
+    let trail: [TrailSample]
+    let ripples: [ClickRipple]
+    let activeLabel: String
 }
 
 final class SessionCursorState {
@@ -20,20 +37,24 @@ final class SessionCursorState {
     var scale: CGFloat = 1.0
     var lastActivityAt: Double
     var activeLabel: String
-    var trail: [CGPoint] = []
+    var trail: [TrailSample] = []
     var ripples: [ClickRipple] = []
 
     var path: [TrajectorySample] = []
+    var pathIndex: Int = 0
+    var velocity: CGPoint = .zero
     var moveStartAt: Double = 0.0
     var moveCompletion: (() -> Void)?
     var clickDownUntil: Double = 0.0
+    var hasExplicitPosition: Bool
 
-    init(sessionId: String, skin: CursorSkin, initialPosition: CGPoint, now: Double) {
+    init(sessionId: String, skin: CursorSkin, initialPosition: CGPoint, now: Double, hasExplicitPosition: Bool = false) {
         self.sessionId = sessionId
         self.skin = skin.clamped()
         self.position = initialPosition
         self.lastActivityAt = now
         self.activeLabel = skin.label
+        self.hasExplicitPosition = hasExplicitPosition
     }
 
     var isMoving: Bool { !path.isEmpty }
@@ -45,29 +66,138 @@ final class OverlayWindow: NSWindow {
     }
 }
 
-private final class DisplayOverlay {
-    let displayId: CGDirectDisplayID
-    let window: OverlayWindow
-    let view: OverlayCanvasView
-    let cgBounds: CGRect
-    var wasDirty: Bool = true
+private final class SessionOverlayLayers {
+    static let trailBandCount = 6
 
-    init(displayId: CGDirectDisplayID, window: OverlayWindow, view: OverlayCanvasView, cgBounds: CGRect) {
-        self.displayId = displayId
-        self.window = window
-        self.view = view
-        self.cgBounds = cgBounds
+    let trailBands: [CAShapeLayer]
+    let spriteLayer: CALayer
+    var lastSpriteKey: CursorSpriteCacheKey?
+
+    init(rootLayer: CALayer, backingScale: CGFloat) {
+        var bands: [CAShapeLayer] = []
+        bands.reserveCapacity(Self.trailBandCount)
+        for i in 0..<Self.trailBandCount {
+            let band = CAShapeLayer()
+            band.fillColor = nil
+            band.lineCap = .round
+            band.lineJoin = .round
+            band.contentsScale = backingScale
+            band.zPosition = CGFloat(20 + i)
+            band.isHidden = true
+            rootLayer.addSublayer(band)
+            bands.append(band)
+        }
+        self.trailBands = bands
+
+        let sprite = CALayer()
+        sprite.contentsGravity = .resize
+        sprite.contentsScale = backingScale
+        sprite.zPosition = 40
+        sprite.isHidden = true
+        rootLayer.addSublayer(sprite)
+        self.spriteLayer = sprite
+    }
+
+    func hideAll() {
+        for band in trailBands {
+            band.isHidden = true
+        }
+        spriteLayer.isHidden = true
+    }
+
+    func removeFromSuperlayer() {
+        for band in trailBands {
+            band.removeFromSuperlayer()
+        }
+        spriteLayer.removeFromSuperlayer()
     }
 }
 
-final class OverlayCanvasView: NSView {
-    var drawCallback: ((CGContext) -> Void)?
-    override var isFlipped: Bool { true }
+private final class DisplayOverlay {
+    let displayId: CGDirectDisplayID
+    let window: OverlayWindow
+    let view: NSView
+    let rootLayer: CALayer
+    let cgBounds: CGRect
+    let backingScale: CGFloat
+    let maxFps: Int
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        ctx.clear(dirtyRect)
-        drawCallback?(ctx)
+    var highlightLayers: [CALayer] = []
+    var rippleLayers: [CAShapeLayer] = []
+    var sessionNodes: [String: SessionOverlayLayers] = [:]
+
+    init(
+        displayId: CGDirectDisplayID,
+        window: OverlayWindow,
+        view: NSView,
+        rootLayer: CALayer,
+        cgBounds: CGRect,
+        backingScale: CGFloat,
+        maxFps: Int
+    ) {
+        self.displayId = displayId
+        self.window = window
+        self.view = view
+        self.rootLayer = rootLayer
+        self.cgBounds = cgBounds
+        self.backingScale = backingScale
+        self.maxFps = maxFps
+    }
+
+    func node(for sessionId: String) -> SessionOverlayLayers {
+        if let existing = sessionNodes[sessionId] {
+            return existing
+        }
+        let created = SessionOverlayLayers(rootLayer: rootLayer, backingScale: backingScale)
+        sessionNodes[sessionId] = created
+        return created
+    }
+
+    func ensureHighlightLayer(at index: Int) -> CALayer {
+        while highlightLayers.count <= index {
+            let layer = CALayer()
+            layer.contentsScale = backingScale
+            layer.borderWidth = 1.8
+            layer.cornerRadius = 4.0
+            layer.zPosition = 10
+            layer.isHidden = true
+            rootLayer.addSublayer(layer)
+            highlightLayers.append(layer)
+        }
+        return highlightLayers[index]
+    }
+
+    func ensureRippleLayer(at index: Int) -> CAShapeLayer {
+        while rippleLayers.count <= index {
+            let layer = CAShapeLayer()
+            layer.contentsScale = backingScale
+            layer.lineWidth = 2.0
+            layer.zPosition = 30
+            layer.isHidden = true
+            rootLayer.addSublayer(layer)
+            rippleLayers.append(layer)
+        }
+        return rippleLayers[index]
+    }
+
+    func clearAll() {
+        for layer in highlightLayers { layer.isHidden = true }
+        for layer in rippleLayers { layer.isHidden = true }
+        for node in sessionNodes.values { node.hideAll() }
+    }
+}
+
+private final class DisplayLinkProxy: NSObject {
+    weak var owner: OverlayCompositor?
+
+    init(owner: OverlayCompositor) {
+        self.owner = owner
+    }
+
+    @objc func onFrame(_ link: CADisplayLink) {
+        let wallNow = CACurrentMediaTime()
+        let sampleTime = max(wallNow, min(link.targetTimestamp, wallNow + 0.020))
+        owner?.tick(sampleTime: sampleTime, wallNow: wallNow)
     }
 }
 
@@ -78,12 +208,26 @@ public final class OverlayCompositor {
     private var coordinator: SessionCoordinator
     private var sessions: [String: SessionCursorState] = [:]
     private var highlights: [TargetHighlight] = []
-    private var timer: DispatchSourceTimer?
+    private var cachedDisplayBounds: [CGRect] = []
+
+    private var displayLink: CADisplayLink?
+    private lazy var displayLinkProxy = DisplayLinkProxy(owner: self)
+    private var fallbackTimer: DispatchSourceTimer?
     private var idleTakeoverTimer: DispatchSourceTimer?
     private var timerRunning = false
+
     private let fadeIdleSec: Double = 5.0
+    private let fadeInSec: Double = 0.12
+    private let takeoverPollIntervalSec: Double = 0.05
     private let sessionEvictTtlSec: Double = 300.0
     private let maxSessions: Int = 64
+
+    private var lastTickWallAt: Double = 0.0
+    private var lastTakeoverSampleAt: Double = 0.0
+    private var frameDeltasMs: [Double] = []
+    private var frameDeltaWriteIdx: Int = 0
+    private let maxFrameDeltaSamples: Int = 120
+
     private var overlays: [DisplayOverlay] = []
     private var screenObserverInstalled = false
 
@@ -95,7 +239,8 @@ public final class OverlayCompositor {
             sessionId: "default",
             skin: .default,
             initialPosition: center,
-            now: now
+            now: now,
+            hasExplicitPosition: true
         )
     }
 
@@ -107,6 +252,18 @@ public final class OverlayCompositor {
 
     public func displayCount() -> Int {
         max(1, NSScreen.screens.count)
+    }
+
+    public func frameTimingSummary() -> (count: Int, avgMs: Double, p50Ms: Double, p95Ms: Double, maxMs: Double) {
+        lock.lock()
+        let samples = frameDeltasMs
+        lock.unlock()
+        guard !samples.isEmpty else { return (0, 0, 0, 0, 0) }
+        let sorted = samples.sorted()
+        let avg = sorted.reduce(0, +) / Double(sorted.count)
+        let p50 = sorted[min(sorted.count - 1, sorted.count / 2)]
+        let p95 = sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))]
+        return (sorted.count, avg, p50, p95, sorted.last ?? 0)
     }
 
     public func setupWindowOnMain() {
@@ -124,6 +281,7 @@ public final class OverlayCompositor {
     }
 
     private func rebuildOverlayWindowsOnMain() {
+        invalidateDisplayLinkOnMain()
         for ov in overlays {
             ov.window.orderOut(nil)
             ov.window.contentView = nil
@@ -132,8 +290,14 @@ public final class OverlayCompositor {
         overlays.removeAll()
 
         let screens = NSScreen.screens
-        guard !screens.isEmpty else { return }
+        guard !screens.isEmpty else {
+            lock.lock()
+            cachedDisplayBounds = []
+            lock.unlock()
+            return
+        }
         let primaryHeight = screens[0].frame.height
+        var newBounds: [CGRect] = []
 
         for scr in screens {
             let displayId = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? 0
@@ -148,6 +312,10 @@ public final class OverlayCompositor {
                     height: scr.frame.height
                 )
             }
+            newBounds.append(cgBounds)
+
+            let backingScale = max(1.0, scr.backingScaleFactor)
+            let maxFps = max(60, scr.maximumFramesPerSecond)
 
             let win = OverlayWindow(
                 contentRect: NSRect(origin: .zero, size: scr.frame.size),
@@ -166,25 +334,69 @@ public final class OverlayCompositor {
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             win.setFrame(scr.frame, display: true)
 
-            let view = OverlayCanvasView(frame: NSRect(origin: .zero, size: scr.frame.size))
+            let view = NSView(frame: NSRect(origin: .zero, size: scr.frame.size))
+            let rootLayer = CALayer()
+            rootLayer.frame = CGRect(origin: .zero, size: scr.frame.size)
+            rootLayer.isGeometryFlipped = true
+            rootLayer.masksToBounds = true
+            rootLayer.backgroundColor = NSColor.clear.cgColor
+            rootLayer.contentsScale = backingScale
+            // Layer-hosting NSView: assign view.layer BEFORE setting wantsLayer = true
+            view.layer = rootLayer
             view.wantsLayer = true
-            view.layer?.backgroundColor = NSColor.clear.cgColor
-            view.drawCallback = { [weak self] ctx in
-                self?.renderAll(in: ctx, displayBounds: cgBounds)
-            }
+
             win.contentView = view
             win.orderFrontRegardless()
 
-            overlays.append(DisplayOverlay(displayId: displayId, window: win, view: view, cgBounds: cgBounds))
+            overlays.append(
+                DisplayOverlay(
+                    displayId: displayId,
+                    window: win,
+                    view: view,
+                    rootLayer: rootLayer,
+                    cgBounds: cgBounds,
+                    backingScale: backingScale,
+                    maxFps: maxFps
+                )
+            )
         }
 
-        markAllOverlaysDirtyOnMain()
+        lock.lock()
+        cachedDisplayBounds = newBounds
+        lock.unlock()
+
+        if timerRunning {
+            attachDisplayLinkOnMain()
+        }
+        renderCurrentStateOnMain()
     }
 
-    private func markAllOverlaysDirtyOnMain() {
-        for ov in overlays {
-            ov.wasDirty = true
-            ov.view.setNeedsDisplay(ov.view.bounds)
+    private func invalidateDisplayLinkOnMain() {
+        displayLink?.invalidate()
+        displayLink = nil
+        fallbackTimer?.cancel()
+        fallbackTimer = nil
+    }
+
+    private func attachDisplayLinkOnMain() {
+        invalidateDisplayLinkOnMain()
+        if let bestOverlay = overlays.max(by: { $0.maxFps < $1.maxFps }) ?? overlays.first {
+            let link = bestOverlay.view.displayLink(
+                target: displayLinkProxy,
+                selector: #selector(DisplayLinkProxy.onFrame(_:))
+            )
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        } else {
+            let t = DispatchSource.makeTimerSource(queue: .main)
+            t.schedule(deadline: .now(), repeating: .microseconds(8333), leeway: .microseconds(500))
+            t.setEventHandler { [weak self] in
+                let now = CACurrentMediaTime()
+                self?.tick(sampleTime: now, wallNow: now)
+            }
+            fallbackTimer = t
+            t.resume()
         }
     }
 
@@ -192,24 +404,26 @@ public final class OverlayCompositor {
         lock.lock()
         stopIdleTakeoverTimer()
         lock.unlock()
-        DispatchQueue.main.async { [weak self] in
+
+        let start = { [weak self] in
             guard let self = self, !self.timerRunning else { return }
             self.coordinator.takeover.resetSampleBaseline()
-            let t = DispatchSource.makeTimerSource(queue: .main)
-            t.schedule(deadline: .now(), repeating: .microseconds(8333), leeway: .microseconds(500))
-            t.setEventHandler { [weak self] in
-                self?.tick()
-            }
-            self.timer = t
+            let now = CACurrentMediaTime()
+            self.lastTickWallAt = now
+            self.lastTakeoverSampleAt = now
             self.timerRunning = true
-            t.resume()
+            self.attachDisplayLinkOnMain()
+        }
+        if Thread.isMainThread {
+            start()
+        } else {
+            DispatchQueue.main.async(execute: start)
         }
     }
 
     private func stopTimerIfIdle() {
         guard timerRunning else { return }
-        timer?.cancel()
-        timer = nil
+        invalidateDisplayLinkOnMain()
         timerRunning = false
         ensureIdleTakeoverWatcherIfNeeded()
     }
@@ -310,7 +524,13 @@ public final class OverlayCompositor {
             x: 360 + Double(sessions.count * 120).truncatingRemainder(dividingBy: 500),
             y: 300 + Double(sessions.count * 70).truncatingRemainder(dividingBy: 300)
         )
-        let created = SessionCursorState(sessionId: sessionId, skin: skin, initialPosition: startPt, now: now)
+        let created = SessionCursorState(
+            sessionId: sessionId,
+            skin: skin,
+            initialPosition: startPt,
+            now: now,
+            hasExplicitPosition: false
+        )
         sessions[sessionId] = created
         return created
     }
@@ -320,35 +540,43 @@ public final class OverlayCompositor {
         let st = getOrCreateSession(sessionId)
         st.skin = skin.clamped()
         st.activeLabel = st.skin.label
+        if !st.visible && st.opacity <= 0.01 {
+            st.opacity = 0.15
+        }
         st.visible = true
-        st.opacity = 1.0
         st.lastActivityAt = CACurrentMediaTime()
         let dto = snapshotDTO(st)
         lock.unlock()
 
         ensureTimerRunning()
-        DispatchQueue.main.async { [weak self] in self?.markAllOverlaysDirtyOnMain() }
+        DispatchQueue.main.async { [weak self] in self?.renderCurrentStateOnMain() }
         return dto
     }
 
     public func showCursor(sessionId: String, point: CGPoint?, label: String?, pinned: Bool?) -> CursorSnapshotDTO {
         lock.lock()
         let st = getOrCreateSession(sessionId)
-        if let pt = point { st.position = pt }
+        if let pt = point {
+            st.position = pt
+            st.hasExplicitPosition = true
+        }
         if let lbl = label { st.activeLabel = lbl }
         if let pin = pinned { st.pinned = pin }
+        if !st.visible && st.opacity <= 0.01 {
+            st.opacity = 0.15
+        }
         st.visible = true
-        st.opacity = 1.0
         st.lastActivityAt = CACurrentMediaTime()
         let dto = snapshotDTO(st)
         lock.unlock()
 
         ensureTimerRunning()
-        DispatchQueue.main.async { [weak self] in self?.markAllOverlaysDirtyOnMain() }
+        DispatchQueue.main.async { [weak self] in self?.renderCurrentStateOnMain() }
         return dto
     }
 
     public func hideCursor(sessionId: String?) {
+        var completions: [() -> Void] = []
         lock.lock()
         if let sid = sessionId {
             if let st = sessions[sid] {
@@ -356,8 +584,14 @@ public final class OverlayCompositor {
                 st.pinned = false
                 st.opacity = 0.0
                 st.path = []
+                st.pathIndex = 0
+                st.velocity = .zero
                 st.trail = []
                 st.ripples = []
+                if let done = st.moveCompletion {
+                    st.moveCompletion = nil
+                    completions.append(done)
+                }
             }
             highlights.removeAll { $0.sessionId == sid }
         } else {
@@ -366,13 +600,23 @@ public final class OverlayCompositor {
                 st.pinned = false
                 st.opacity = 0.0
                 st.path = []
+                st.pathIndex = 0
+                st.velocity = .zero
                 st.trail = []
                 st.ripples = []
+                if let done = st.moveCompletion {
+                    st.moveCompletion = nil
+                    completions.append(done)
+                }
             }
             highlights.removeAll()
         }
         lock.unlock()
-        DispatchQueue.main.async { [weak self] in self?.markAllOverlaysDirtyOnMain() }
+
+        for cb in completions {
+            DispatchQueue.global(qos: .userInteractive).async { cb() }
+        }
+        DispatchQueue.main.async { [weak self] in self?.renderCurrentStateOnMain() }
     }
 
     public func triggerHighlight(sessionId: String, bounds: BoundsDTO?, duration: Double = 0.42) {
@@ -402,6 +646,26 @@ public final class OverlayCompositor {
         return list
     }
 
+    private func smartEntryPointLocked(near target: CGPoint) -> CGPoint {
+        let candidates: [CGPoint] = [
+            CGPoint(x: target.x - 140, y: target.y + 115),
+            CGPoint(x: target.x + 140, y: target.y + 115),
+            CGPoint(x: target.x - 140, y: target.y - 115),
+            CGPoint(x: target.x + 140, y: target.y - 115)
+        ]
+        if let display = cachedDisplayBounds.first(where: { $0.contains(target) }) {
+            let safe = display.insetBy(dx: 36, dy: 36)
+            if let fit = candidates.first(where: { safe.contains($0) }) {
+                return fit
+            }
+            return CGPoint(
+                x: max(safe.minX, min(safe.maxX, candidates[0].x)),
+                y: max(safe.minY, min(safe.maxY, candidates[0].y))
+            )
+        }
+        return candidates[0]
+    }
+
     public func animateMove(
         sessionId: String,
         to target: CGPoint,
@@ -411,18 +675,39 @@ public final class OverlayCompositor {
         completion: (() -> Void)? = nil
     ) {
         let now = CACurrentMediaTime()
+        var superseded: (() -> Void)?
+        var immediate: (() -> Void)?
+
         lock.lock()
         let st = getOrCreateSession(sessionId)
+        superseded = st.moveCompletion
+        st.moveCompletion = nil
+
+        if !st.hasExplicitPosition {
+            let dist = hypot(Double(target.x - st.position.x), Double(target.y - st.position.y))
+            if dist > 550.0 {
+                st.position = smartEntryPointLocked(near: target)
+                st.opacity = 0.0
+                st.trail.removeAll()
+                st.velocity = .zero
+            }
+            st.hasExplicitPosition = true
+        }
+
         let activePreset = presetOverride ?? st.skin.preset
         let path = MotionPhysics.generatePath(
             from: st.position,
             to: target,
             preset: activePreset,
             targetWidth: targetWidth,
-            fps: 120.0
+            fps: 120.0,
+            initialVelocity: st.velocity
         )
+
+        if !st.visible && st.opacity <= 0.01 {
+            st.opacity = 0.15
+        }
         st.visible = true
-        st.opacity = 1.0
         st.lastActivityAt = now
         if let lbl = label, !lbl.isEmpty {
             st.activeLabel = lbl
@@ -433,30 +718,43 @@ public final class OverlayCompositor {
         if path.count <= 1 || activePreset == .instant {
             st.position = target
             st.path = []
-            st.trail.append(target)
-            if st.trail.count > max(1, st.skin.trailLength) {
-                st.trail.removeFirst(st.trail.count - max(1, st.skin.trailLength))
+            st.pathIndex = 0
+            st.velocity = .zero
+            if st.skin.trailLength > 0 {
+                st.trail.append(TrailSample(point: target, timestamp: now))
+            } else {
+                st.trail.removeAll()
             }
-            lock.unlock()
-            ensureTimerRunning()
-            completion?()
-            return
+            immediate = completion
+        } else {
+            st.moveStartAt = now
+            st.path = path
+            st.pathIndex = 0
+            st.moveCompletion = completion
         }
-
-        st.moveStartAt = now
-        st.path = path
-        st.moveCompletion = completion
         lock.unlock()
+
+        if let prev = superseded {
+            DispatchQueue.global(qos: .userInteractive).async { prev() }
+        }
         ensureTimerRunning()
+        if let done = immediate {
+            DispatchQueue.global(qos: .userInteractive).async { done() }
+        }
     }
 
     public func triggerClickEffect(sessionId: String, at point: CGPoint? = nil) {
         let now = CACurrentMediaTime()
         lock.lock()
         let st = getOrCreateSession(sessionId)
-        if let pt = point { st.position = pt }
+        if let pt = point {
+            st.position = pt
+            st.hasExplicitPosition = true
+        }
+        if !st.visible && st.opacity <= 0.01 {
+            st.opacity = 0.15
+        }
         st.visible = true
-        st.opacity = 1.0
         st.lastActivityAt = now
         st.clickDownUntil = now + 0.11
         st.scale = 0.80
@@ -482,117 +780,161 @@ public final class OverlayCompositor {
         )
     }
 
-    private func tick() {
-        coordinator.takeover.samplePhysicalMouse()
-        let now = CACurrentMediaTime()
+    private func recordFrameDeltaLocked(wallNow: Double) -> Double {
+        if lastTickWallAt <= 0.0 {
+            lastTickWallAt = wallNow
+            return 1.0 / 120.0
+        }
+        let rawDt = wallNow - lastTickWallAt
+        lastTickWallAt = wallNow
+        let clampedDt = max(0.001, min(0.05, rawDt))
+        let deltaMs = rawDt * 1000.0
+        if deltaMs > 0.5 && deltaMs < 250.0 {
+            if frameDeltasMs.count < maxFrameDeltaSamples {
+                frameDeltasMs.append(deltaMs)
+            } else {
+                frameDeltasMs[frameDeltaWriteIdx] = deltaMs
+                frameDeltaWriteIdx = (frameDeltaWriteIdx + 1) % maxFrameDeltaSamples
+            }
+        }
+        return clampedDt
+    }
+
+    fileprivate func tick(sampleTime: Double, wallNow: Double) {
+        if wallNow - lastTakeoverSampleAt >= takeoverPollIntervalSec {
+            lastTakeoverSampleAt = wallNow
+            coordinator.takeover.samplePhysicalMouse()
+        }
+
         var anyActive = false
         var completions: [() -> Void] = []
-        var activePoints: [CGPoint] = []
-        var activeHighlightRects: [CGRect] = []
+        var renderModels: [RenderCursorFrame] = []
+        var activeHighlights: [TargetHighlight] = []
 
         lock.lock()
-        highlights.removeAll { now - $0.startedAt >= $0.duration }
+        let dt = recordFrameDeltaLocked(wallNow: wallNow)
+
+        highlights.removeAll { wallNow - $0.startedAt >= $0.duration }
         if !highlights.isEmpty {
             anyActive = true
-            activeHighlightRects = highlights.map(\.rect)
+            activeHighlights = highlights
         }
 
         for st in sessions.values {
-            if !st.visible && st.opacity <= 0.01 && st.ripples.isEmpty {
+            if !st.visible && st.opacity <= 0.01 && st.ripples.isEmpty && st.trail.isEmpty {
                 continue
             }
 
             if !st.path.isEmpty {
                 anyActive = true
-                let elapsed = now - st.moveStartAt
-                var chosen = st.path.last!.point
-                var finished = true
+                let elapsed = max(0.0, sampleTime - st.moveStartAt)
+                let sampled = MotionPhysics.samplePath(st.path, at: elapsed, hintIndex: &st.pathIndex)
+                st.position = sampled.point
+                st.velocity = sampled.velocity
+                st.lastActivityAt = wallNow
 
-                for sample in st.path {
-                    if sample.tSec >= elapsed {
-                        chosen = sample.point
-                        finished = false
-                        break
+                if st.skin.trailLength > 0 {
+                    let shouldAppend: Bool
+                    if let last = st.trail.last {
+                        shouldAppend = hypot(st.position.x - last.point.x, st.position.y - last.point.y) >= 1.5
+                    } else {
+                        shouldAppend = true
                     }
-                }
-                st.position = chosen
-                st.lastActivityAt = now
-
-                let maxTrail = max(0, st.skin.trailLength)
-                if maxTrail > 0 {
-                    st.trail.append(chosen)
-                    if st.trail.count > maxTrail {
-                        st.trail.removeFirst(st.trail.count - maxTrail)
+                    if shouldAppend {
+                        st.trail.append(TrailSample(point: st.position, timestamp: sampleTime))
                     }
                 } else {
                     st.trail.removeAll()
                 }
 
-                if finished {
+                if sampled.finished {
                     st.path.removeAll()
+                    st.pathIndex = 0
+                    st.velocity = .zero
                     if let done = st.moveCompletion {
                         st.moveCompletion = nil
                         completions.append(done)
                     }
                 }
-            } else if !st.trail.isEmpty {
-                st.trail.removeFirst()
+            }
+
+            let trailLifeSec = max(0.06, Double(st.skin.trailLength) * 0.014)
+            if st.skin.trailLength <= 0 {
+                st.trail.removeAll()
+            } else {
+                st.trail.removeAll { sampleTime - $0.timestamp > trailLifeSec }
+            }
+            if !st.trail.isEmpty {
                 anyActive = true
             }
 
-            if now < st.clickDownUntil {
+            if wallNow < st.clickDownUntil {
                 anyActive = true
-            } else if abs(st.scale - 1.0) > 0.01 {
-                st.scale += (1.0 - st.scale) * 0.28
+            } else if abs(st.scale - 1.0) > 0.005 {
+                st.scale += (1.0 - st.scale) * CGFloat(1.0 - exp(-dt * 22.0))
                 anyActive = true
             } else {
                 st.scale = 1.0
             }
 
-            st.ripples.removeAll { now - $0.startedAt >= $0.duration }
+            st.ripples.removeAll { wallNow - $0.startedAt >= $0.duration }
             if !st.ripples.isEmpty {
                 anyActive = true
             }
 
             if st.visible && !st.pinned && st.path.isEmpty {
-                let idle = now - st.lastActivityAt
+                let idle = wallNow - st.lastActivityAt
                 if idle > fadeIdleSec {
                     let fadeFrac = CGFloat(min(1.0, (idle - fadeIdleSec) / 0.8))
                     st.opacity = max(0.0, 1.0 - fadeFrac)
                     anyActive = true
                     if st.opacity <= 0.01 {
                         st.visible = false
+                        st.opacity = 0.0
                         st.trail.removeAll()
                     }
                 } else {
-                    st.opacity = 1.0
+                    if st.opacity < 0.999 {
+                        st.opacity = min(1.0, st.opacity + CGFloat(dt / fadeInSec))
+                    } else {
+                        st.opacity = 1.0
+                    }
                     anyActive = true
                 }
-            } else if st.pinned && st.visible {
-                st.opacity = 1.0
+            } else if st.visible {
+                if st.opacity < 0.999 {
+                    st.opacity = min(1.0, st.opacity + CGFloat(dt / fadeInSec))
+                } else {
+                    st.opacity = 1.0
+                }
+                anyActive = true
             }
 
-            if st.opacity > 0.01 || !st.ripples.isEmpty {
-                activePoints.append(st.position)
-                activePoints.append(contentsOf: st.trail)
-                for ripple in st.ripples {
-                    activePoints.append(ripple.origin)
-                }
+            if st.opacity > 0.01 || !st.ripples.isEmpty || !st.trail.isEmpty {
+                renderModels.append(
+                    RenderCursorFrame(
+                        sessionId: st.sessionId,
+                        position: st.position,
+                        opacity: st.opacity,
+                        scale: st.scale,
+                        skin: st.skin,
+                        trail: st.trail,
+                        ripples: st.ripples,
+                        activeLabel: st.activeLabel
+                    )
+                )
             }
         }
-        evictIdleSessionsLocked(now: now)
+        evictIdleSessionsLocked(now: wallNow)
+        let aliveSessionIds = Set(sessions.keys)
         lock.unlock()
 
-        for ov in overlays {
-            let padded = ov.cgBounds.insetBy(dx: -260, dy: -260)
-            let hasCursor = activePoints.contains { padded.contains($0) }
-            let hasHighlight = activeHighlightRects.contains { padded.intersects($0) }
-            let hasContent = hasCursor || hasHighlight
-            if hasContent || ov.wasDirty {
-                ov.view.setNeedsDisplay(ov.view.bounds)
-                ov.wasDirty = hasContent
-            }
-        }
+        renderLayersOnMain(
+            models: renderModels,
+            highlights: activeHighlights,
+            aliveSessionIds: aliveSessionIds,
+            now: wallNow
+        )
 
         for cb in completions {
             DispatchQueue.global(qos: .userInteractive).async { cb() }
@@ -603,25 +945,13 @@ public final class OverlayCompositor {
         }
     }
 
-    private func cursorIntersects(_ model: CursorRenderModel, paddedBounds: CGRect) -> Bool {
-        if paddedBounds.contains(model.position) {
-            return true
-        }
-        if model.trail.contains(where: { paddedBounds.contains($0) }) {
-            return true
-        }
-        if model.ripples.contains(where: { paddedBounds.contains($0.origin) }) {
-            return true
-        }
-        return false
-    }
-
-    private func renderAll(in ctx: CGContext, displayBounds: CGRect) {
+    private func renderCurrentStateOnMain() {
         let now = CACurrentMediaTime()
         lock.lock()
-        let models: [CursorRenderModel] = sessions.values.compactMap { st in
-            guard st.opacity > 0.01 || !st.ripples.isEmpty else { return nil }
-            return CursorRenderModel(
+        let models: [RenderCursorFrame] = sessions.values.compactMap { st in
+            guard st.opacity > 0.01 || !st.ripples.isEmpty || !st.trail.isEmpty else { return nil }
+            return RenderCursorFrame(
+                sessionId: st.sessionId,
                 position: st.position,
                 opacity: st.opacity,
                 scale: st.scale,
@@ -632,21 +962,247 @@ public final class OverlayCompositor {
             )
         }
         let activeHighlights = highlights.filter { now - $0.startedAt < $0.duration }
+        let aliveSessionIds = Set(sessions.keys)
         lock.unlock()
 
-        let padded = displayBounds.insetBy(dx: -260, dy: -260)
-        ctx.saveGState()
-        ctx.translateBy(x: -displayBounds.origin.x, y: -displayBounds.origin.y)
+        renderLayersOnMain(
+            models: models,
+            highlights: activeHighlights,
+            aliveSessionIds: aliveSessionIds,
+            now: now
+        )
+    }
 
-        for hl in activeHighlights where padded.intersects(hl.rect) {
-            let progress = max(0.0, min(1.0, (now - hl.startedAt) / hl.duration))
-            let alpha = CGFloat(1.0 - progress)
-            CursorRenderer.drawHighlight(in: ctx, rect: hl.rect, colorHex: hl.colorHex, opacity: alpha)
+    private func cursorIntersects(_ model: RenderCursorFrame, paddedBounds: CGRect) -> Bool {
+        if paddedBounds.contains(model.position) {
+            return true
         }
+        if model.trail.contains(where: { paddedBounds.contains($0.point) }) {
+            return true
+        }
+        if model.ripples.contains(where: { paddedBounds.contains($0.origin) }) {
+            return true
+        }
+        return false
+    }
 
-        for m in models where cursorIntersects(m, paddedBounds: padded) {
-            CursorRenderer.draw(in: ctx, model: m, now: now)
+    private static func buildSmoothBandPaths(
+        samples: [TrailSample],
+        head: CGPoint,
+        displayOrigin: CGPoint,
+        bandCount: Int
+    ) -> [CGMutablePath?] {
+        var result = [CGMutablePath?](repeating: nil, count: bandCount)
+        var rawPoints = samples.map(\.point)
+        if let last = rawPoints.last {
+            if hypot(head.x - last.x, head.y - last.y) >= 0.25 {
+                rawPoints.append(head)
+            }
         }
-        ctx.restoreGState()
+        guard rawPoints.count >= 2 else { return result }
+
+        // Split on teleport/cross-monitor jumps (>260px) so streaks never span empty space.
+        var runs: [[CGPoint]] = []
+        var current: [CGPoint] = [rawPoints[0]]
+        for i in 1..<rawPoints.count {
+            let prev = rawPoints[i - 1]
+            let curr = rawPoints[i]
+            if hypot(curr.x - prev.x, curr.y - prev.y) > 260.0 {
+                if current.count >= 2 { runs.append(current) }
+                current = [curr]
+            } else {
+                current.append(curr)
+            }
+        }
+        if current.count >= 2 { runs.append(current) }
+
+        var totalSegs = 0
+        for run in runs { totalSegs += max(0, run.count - 1) }
+        guard totalSegs > 0 else { return result }
+
+        var segIndex = 0
+        let ox = displayOrigin.x
+        let oy = displayOrigin.y
+
+        for run in runs {
+            for i in 1..<run.count {
+                let p0 = run[i - 1]
+                let p1 = run[i]
+                let bandIdx = min(bandCount - 1, (segIndex * bandCount) / totalSegs)
+                let path = result[bandIdx] ?? CGMutablePath()
+                if result[bandIdx] == nil { result[bandIdx] = path }
+
+                let local0 = CGPoint(x: p0.x - ox, y: p0.y - oy)
+                let local1 = CGPoint(x: p1.x - ox, y: p1.y - oy)
+
+                if run.count == 2 {
+                    path.move(to: local0)
+                    path.addLine(to: local1)
+                } else if i == 1 {
+                    let midNext = CGPoint(x: (p0.x + p1.x) * 0.5 - ox, y: (p0.y + p1.y) * 0.5 - oy)
+                    path.move(to: local0)
+                    path.addLine(to: midNext)
+                } else if i == run.count - 1 {
+                    let prev = run[i - 2]
+                    let midPrev = CGPoint(x: (prev.x + p0.x) * 0.5 - ox, y: (prev.y + p0.y) * 0.5 - oy)
+                    path.move(to: midPrev)
+                    path.addQuadCurve(to: local1, control: local0)
+                } else {
+                    let prev = run[i - 2]
+                    let midPrev = CGPoint(x: (prev.x + p0.x) * 0.5 - ox, y: (prev.y + p0.y) * 0.5 - oy)
+                    let midNext = CGPoint(x: (p0.x + p1.x) * 0.5 - ox, y: (p0.y + p1.y) * 0.5 - oy)
+                    path.move(to: midPrev)
+                    path.addQuadCurve(to: midNext, control: local0)
+                }
+                segIndex += 1
+            }
+        }
+        return result
+    }
+
+    private func renderLayersOnMain(
+        models: [RenderCursorFrame],
+        highlights: [TargetHighlight],
+        aliveSessionIds: Set<String>,
+        now: Double
+    ) {
+        guard !overlays.isEmpty else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        for ov in overlays {
+            let padded = ov.cgBounds.insetBy(dx: -260, dy: -260)
+            let ox = ov.cgBounds.origin.x
+            let oy = ov.cgBounds.origin.y
+
+            // 1. Prune evicted sessions' layer nodes
+            let deadIds = ov.sessionNodes.keys.filter { !aliveSessionIds.contains($0) }
+            for sid in deadIds {
+                ov.sessionNodes[sid]?.removeFromSuperlayer()
+                ov.sessionNodes.removeValue(forKey: sid)
+            }
+
+            // 2. Highlights
+            var hlIdx = 0
+            for hl in highlights where padded.intersects(hl.rect) {
+                let progress = max(0.0, min(1.0, (now - hl.startedAt) / hl.duration))
+                let alpha = CGFloat(1.0 - progress)
+                if alpha <= 0.01 { continue }
+                let color = colorFromHex(hl.colorHex, alpha: 1.0)
+                let layer = ov.ensureHighlightLayer(at: hlIdx)
+                layer.frame = CGRect(
+                    x: hl.rect.origin.x - ox,
+                    y: hl.rect.origin.y - oy,
+                    width: hl.rect.width,
+                    height: hl.rect.height
+                )
+                layer.backgroundColor = color.withAlphaComponent(0.08 * alpha).cgColor
+                layer.borderColor = color.withAlphaComponent(0.92 * alpha).cgColor
+                layer.isHidden = false
+                hlIdx += 1
+            }
+            for i in hlIdx..<ov.highlightLayers.count {
+                ov.highlightLayers[i].isHidden = true
+            }
+
+            // 3. Per-session trails, sprites, and pooled click ripples
+            var seenSessions = Set<String>()
+            var rippleIdx = 0
+
+            for m in models where cursorIntersects(m, paddedBounds: padded) {
+                seenSessions.insert(m.sessionId)
+                let node = ov.node(for: m.sessionId)
+                let scaleFactor = CGFloat(m.skin.size / 26.0)
+                let primaryColor = colorFromHex(m.skin.primaryColor, alpha: 1.0)
+
+                // Progressive GPU CAShapeLayer trail bands
+                if m.skin.trailLength > 0 && m.opacity > 0.01 && !m.trail.isEmpty {
+                    let bandPaths = Self.buildSmoothBandPaths(
+                        samples: m.trail,
+                        head: m.position,
+                        displayOrigin: ov.cgBounds.origin,
+                        bandCount: SessionOverlayLayers.trailBandCount
+                    )
+                    for b in 0..<SessionOverlayLayers.trailBandCount {
+                        let band = node.trailBands[b]
+                        if let path = bandPaths[b] {
+                            let frac = CGFloat(b + 1) / CGFloat(SessionOverlayLayers.trailBandCount)
+                            band.path = path
+                            band.lineWidth = max(1.2, (1.4 + frac * 4.4) * scaleFactor)
+                            band.strokeColor = primaryColor.withAlphaComponent(frac * frac * 0.42 * m.opacity).cgColor
+                            band.isHidden = false
+                        } else {
+                            band.isHidden = true
+                        }
+                    }
+                } else {
+                    for band in node.trailBands {
+                        band.isHidden = true
+                    }
+                }
+
+                // Cached Retina cursor sprite layer (only re-rasterizes when skin/label/scale changes)
+                if m.opacity > 0.01 {
+                    let spriteKey = CursorSpriteCacheKey(
+                        skin: m.skin,
+                        activeLabel: m.activeLabel,
+                        backingScale: ov.backingScale
+                    )
+                    if node.lastSpriteKey != spriteKey || node.spriteLayer.contents == nil {
+                        if let sprite = CursorRenderer.renderCursorSprite(
+                            skin: m.skin,
+                            activeLabel: m.activeLabel,
+                            backingScale: ov.backingScale
+                        ) {
+                            node.spriteLayer.contents = sprite.image
+                            node.spriteLayer.contentsScale = sprite.backingScale
+                            node.spriteLayer.bounds = CGRect(origin: .zero, size: sprite.sizePt)
+                            node.spriteLayer.anchorPoint = CGPoint(
+                                x: sprite.hotspotPt.x / sprite.sizePt.width,
+                                y: sprite.hotspotPt.y / sprite.sizePt.height
+                            )
+                            node.lastSpriteKey = spriteKey
+                        }
+                    }
+                    node.spriteLayer.position = CGPoint(x: m.position.x - ox, y: m.position.y - oy)
+                    node.spriteLayer.transform = CATransform3DMakeScale(m.scale, m.scale, 1.0)
+                    node.spriteLayer.opacity = Float(m.opacity)
+                    node.spriteLayer.isHidden = false
+                } else {
+                    node.spriteLayer.isHidden = true
+                }
+
+                // Pooled click ripples
+                let rippleColor = colorFromHex(m.skin.rippleColor, alpha: 1.0)
+                for ripple in m.ripples where padded.contains(ripple.origin) {
+                    let progress = CGFloat(max(0.0, min(1.0, (now - ripple.startedAt) / ripple.duration)))
+                    if progress >= 1.0 { continue }
+                    let eased = 1.0 - pow(1.0 - progress, 3.0)
+                    let radius = (8.0 + eased * 28.0) * scaleFactor
+                    let alpha = (1.0 - progress) * 0.85 * max(0.25, m.opacity)
+                    let rect = CGRect(
+                        x: ripple.origin.x - ox - radius,
+                        y: ripple.origin.y - oy - radius,
+                        width: radius * 2,
+                        height: radius * 2
+                    )
+                    let layer = ov.ensureRippleLayer(at: rippleIdx)
+                    layer.path = CGPath(ellipseIn: rect, transform: nil)
+                    layer.fillColor = rippleColor.withAlphaComponent(alpha * 0.2).cgColor
+                    layer.strokeColor = rippleColor.withAlphaComponent(alpha).cgColor
+                    layer.isHidden = false
+                    rippleIdx += 1
+                }
+            }
+
+            for (sid, node) in ov.sessionNodes where !seenSessions.contains(sid) {
+                node.hideAll()
+            }
+            for i in rippleIdx..<ov.rippleLayers.count {
+                ov.rippleLayers[i].isHidden = true
+            }
+        }
     }
 }

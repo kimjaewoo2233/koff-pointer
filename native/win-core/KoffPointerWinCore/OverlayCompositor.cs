@@ -12,6 +12,8 @@ using Microsoft.Win32;
 
 namespace KoffPointerWinCore;
 
+internal readonly record struct TrailSample(PointD Point, double TimestampSec);
+
 internal sealed class SessionCursorState
 {
     public string SessionId { get; }
@@ -23,22 +25,25 @@ internal sealed class SessionCursorState
     public double Scale { get; set; } = 1.0;
     public double LastActivityAt { get; set; }
     public string ActiveLabel { get; set; }
-    public List<PointD> Trail { get; } = new();
+    public List<TrailSample> Trail { get; } = new();
     public List<ClickRipple> Ripples { get; } = new();
     public List<TrajectorySample> Path { get; set; } = new();
+    public int PathIndex;
+    public bool HasExplicitPosition { get; set; }
     public double MoveStartAt { get; set; }
     public Action? MoveCompletion { get; set; }
     public double ClickDownUntil { get; set; }
 
     public bool IsMoving => Path.Count > 0;
 
-    public SessionCursorState(string sessionId, CursorSkin skin, PointD initialPosition, double now)
+    public SessionCursorState(string sessionId, CursorSkin skin, PointD initialPosition, double now, bool hasExplicitPosition = false)
     {
         SessionId = sessionId;
         Skin = skin.Clamped();
         Position = initialPosition;
         LastActivityAt = now;
         ActiveLabel = Skin.Label;
+        HasExplicitPosition = hasExplicitPosition;
     }
 }
 
@@ -167,8 +172,12 @@ public sealed class OverlayCompositor : IDisposable
     private readonly List<TargetHighlight> _highlights = new();
     private readonly bool _headless;
     private readonly double _fadeIdleSec = 5.0;
+    private readonly double _fadeInSec = 0.12;
+    private readonly double _takeoverPollIntervalSec = 0.05;
     private readonly double _sessionEvictTtlSec = 300.0;
     private readonly int _maxSessions = 64;
+    private double _lastTickAt;
+    private double _lastTakeoverSampleAt;
 
     private Thread? _uiThread;
     private LayeredOverlayForm? _form;
@@ -199,7 +208,7 @@ public sealed class OverlayCompositor : IDisposable
         _headless = headless ?? DetectHeadless();
 
         var now = MonoNow();
-        _sessions["default"] = new SessionCursorState("default", CursorSkin.Default(), new PointD(520, 360), now);
+        _sessions["default"] = new SessionCursorState("default", CursorSkin.Default(), new PointD(520, 360), now, hasExplicitPosition: true);
 
         try
         {
@@ -310,6 +319,9 @@ public sealed class OverlayCompositor : IDisposable
         if (_disposed || _timerRunning) return;
         StopIdleTakeoverTimerLocked();
         _timerRunning = true;
+        var now = MonoNow();
+        _lastTickAt = now;
+        _lastTakeoverSampleAt = now;
         _coordinator.Takeover.ResetSampleBaseline();
 
         if (_headless)
@@ -371,6 +383,9 @@ public sealed class OverlayCompositor : IDisposable
             StopIdleTakeoverTimerLocked();
             return;
         }
+        var now = MonoNow();
+        _lastTickAt = now;
+        _lastTakeoverSampleAt = now;
         _coordinator.Takeover.ResetSampleBaseline();
         if (_idleTakeoverTimer == null)
         {
@@ -464,8 +479,8 @@ public sealed class OverlayCompositor : IDisposable
             var s = GetOrCreateLocked(sessionId, now);
             s.Skin = skin.Clamped();
             s.ActiveLabel = s.Skin.Label;
+            if (!s.Visible && s.Opacity <= 0.01) s.Opacity = 0.15;
             s.Visible = true;
-            s.Opacity = 1.0;
             s.LastActivityAt = now;
             EnsureTimerRunningLocked();
             return ToDto(s);
@@ -478,11 +493,15 @@ public sealed class OverlayCompositor : IDisposable
         lock (_lock)
         {
             var s = GetOrCreateLocked(sessionId, now);
-            if (point.HasValue) s.Position = point.Value;
+            if (point.HasValue)
+            {
+                s.Position = point.Value;
+                s.HasExplicitPosition = true;
+            }
             if (label != null) s.ActiveLabel = label.Length > 40 ? label[..40] : label;
             if (pinned.HasValue) s.Pinned = pinned.Value;
+            if (!s.Visible && s.Opacity <= 0.01) s.Opacity = 0.15;
             s.Visible = true;
-            s.Opacity = 1.0;
             s.LastActivityAt = now;
             EnsureTimerRunningLocked();
             return ToDto(s);
@@ -625,8 +644,20 @@ public sealed class OverlayCompositor : IDisposable
             superseded = s.MoveCompletion;
             s.MoveCompletion = null;
 
+            if (!s.HasExplicitPosition)
+            {
+                var dist = Math.Sqrt(Math.Pow(target.X - s.Position.X, 2) + Math.Pow(target.Y - s.Position.Y, 2));
+                if (dist > 550.0)
+                {
+                    s.Position = new PointD(target.X - 140.0, target.Y + 115.0);
+                    s.Opacity = 0.0;
+                    s.Trail.Clear();
+                }
+                s.HasExplicitPosition = true;
+            }
+
+            if (!s.Visible && s.Opacity <= 0.01) s.Opacity = 0.15;
             s.Visible = true;
-            s.Opacity = 1.0;
             s.LastActivityAt = now;
             if (label != null) s.ActiveLabel = label.Length > 40 ? label[..40] : label;
 
@@ -635,6 +666,7 @@ public sealed class OverlayCompositor : IDisposable
             {
                 s.Position = target;
                 s.Path.Clear();
+                s.PathIndex = 0;
                 s.Trail.Clear();
                 immediate = completion;
                 EnsureTimerRunningLocked();
@@ -643,6 +675,7 @@ public sealed class OverlayCompositor : IDisposable
             {
                 var path = MotionPhysics.GeneratePath(s.Position, target, preset, targetWidth, 120.0);
                 s.Path = path;
+                s.PathIndex = 0;
                 s.MoveStartAt = now;
                 s.MoveCompletion = completion;
                 EnsureTimerRunningLocked();
@@ -656,8 +689,15 @@ public sealed class OverlayCompositor : IDisposable
     private void TickAndRender(bool renderGdi)
     {
         if (_disposed) return;
-        _coordinator.Takeover.SamplePointer();
         var now = MonoNow();
+        if (now - _lastTakeoverSampleAt >= _takeoverPollIntervalSec)
+        {
+            _lastTakeoverSampleAt = now;
+            _coordinator.Takeover.SamplePointer();
+        }
+        var dt = _lastTickAt <= 0.0 ? (1.0 / 120.0) : Math.Max(0.001, Math.Min(0.05, now - _lastTickAt));
+        _lastTickAt = now;
+
         var completions = new List<Action>();
         var anyActive = false;
 
@@ -670,47 +710,68 @@ public sealed class OverlayCompositor : IDisposable
             {
                 if (s.Path.Count > 0)
                 {
-                    var elapsed = now - s.MoveStartAt;
-                    var last = s.Path[^1];
-                    if (elapsed >= last.ElapsedSec)
+                    var elapsed = Math.Max(0.0, now - s.MoveStartAt);
+                    var (pt, finished) = MotionPhysics.SamplePath(s.Path, elapsed, ref s.PathIndex);
+                    s.Position = pt;
+                    s.LastActivityAt = now;
+
+                    if (s.Skin.TrailLength > 0)
                     {
-                        s.Position = last.Point;
+                        var append = s.Trail.Count == 0 ||
+                                     Math.Sqrt(Math.Pow(pt.X - s.Trail[^1].Point.X, 2) + Math.Pow(pt.Y - s.Trail[^1].Point.Y, 2)) >= 1.5;
+                        if (append)
+                        {
+                            s.Trail.Add(new TrailSample(pt, now));
+                        }
+                    }
+                    else
+                    {
+                        s.Trail.Clear();
+                    }
+
+                    if (finished)
+                    {
                         s.Path.Clear();
-                        s.LastActivityAt = now;
+                        s.PathIndex = 0;
                         if (s.MoveCompletion != null)
                         {
                             completions.Add(s.MoveCompletion);
                             s.MoveCompletion = null;
                         }
                     }
-                    else
-                    {
-                        var sample = s.Path.FirstOrDefault(p => p.ElapsedSec >= elapsed);
-                        if (sample.ElapsedSec <= 0 && elapsed > 0) sample = last;
-                        s.Position = sample.Point;
-                        s.LastActivityAt = now;
-                    }
+                    anyActive = true;
+                }
 
-                    s.Trail.Add(s.Position);
-                    while (s.Trail.Count > Math.Max(1, s.Skin.TrailLength))
-                    {
-                        s.Trail.RemoveAt(0);
-                    }
-                    anyActive = true;
-                }
-                else if (s.Trail.Count > 0)
+                var trailLifeSec = Math.Max(0.06, s.Skin.TrailLength * 0.014);
+                if (s.Skin.TrailLength <= 0)
                 {
-                    s.Trail.RemoveAt(0);
-                    anyActive = true;
+                    s.Trail.Clear();
                 }
+                else
+                {
+                    s.Trail.RemoveAll(t => (now - t.TimestampSec) > trailLifeSec);
+                }
+                if (s.Trail.Count > 0) anyActive = true;
 
                 s.Ripples.RemoveAll(r => (now - r.StartedAtSec) > 0.48);
                 if (s.Ripples.Count > 0) anyActive = true;
 
-                s.Scale = now < s.ClickDownUntil ? 0.88 : 1.0;
-                if (now < s.ClickDownUntil) anyActive = true;
+                if (now < s.ClickDownUntil)
+                {
+                    s.Scale = 0.88;
+                    anyActive = true;
+                }
+                else if (Math.Abs(s.Scale - 1.0) > 0.005)
+                {
+                    s.Scale += (1.0 - s.Scale) * (1.0 - Math.Exp(-dt * 22.0));
+                    anyActive = true;
+                }
+                else
+                {
+                    s.Scale = 1.0;
+                }
 
-                if (s.Visible && !s.Pinned)
+                if (s.Visible && !s.Pinned && s.Path.Count == 0)
                 {
                     var idle = now - s.LastActivityAt;
                     if (idle > _fadeIdleSec)
@@ -720,6 +781,7 @@ public sealed class OverlayCompositor : IDisposable
                         {
                             s.Visible = false;
                             s.Opacity = 0.0;
+                            s.Trail.Clear();
                         }
                         else
                         {
@@ -728,12 +790,13 @@ public sealed class OverlayCompositor : IDisposable
                     }
                     else
                     {
+                        s.Opacity = s.Opacity < 0.999 ? Math.Min(1.0, s.Opacity + dt / _fadeInSec) : 1.0;
                         anyActive = true;
                     }
                 }
-                else if (s.Visible && s.Pinned)
+                else if (s.Visible)
                 {
-                    s.Opacity = 1.0;
+                    s.Opacity = s.Opacity < 0.999 ? Math.Min(1.0, s.Opacity + dt / _fadeInSec) : 1.0;
                     anyActive = true;
                 }
             }
@@ -746,7 +809,7 @@ public sealed class OverlayCompositor : IDisposable
             drawHighlights = _highlights.ToList();
             drawCursors = _sessions.Values
                 .Where(s => s.Visible || s.Ripples.Count > 0 || s.Trail.Count > 0)
-                .Select(s => (s.Position, s.Skin, s.Opacity, s.Scale, s.ActiveLabel, s.Trail.ToList(), s.Ripples.ToList()))
+                .Select(s => (s.Position, s.Skin, s.Opacity, s.Scale, s.ActiveLabel, s.Trail.Select(t => t.Point).ToList(), s.Ripples.ToList()))
                 .ToList();
 
             if (!anyActive)

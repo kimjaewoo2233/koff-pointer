@@ -719,4 +719,89 @@ final class KoffPointerCoreTests: XCTestCase {
         XCTAssertTrue(pausedResp.ok)
         XCTAssertNil(pausedResp.data?["afterSnapshot"])
     }
+
+    func testMotionPhysicsSubFrameInterpolationAndContinuity() {
+        let path = MotionPhysics.generatePath(
+            from: CGPoint(x: 100, y: 200),
+            to: CGPoint(x: 700, y: 200),
+            preset: .human,
+            targetWidth: 44.0,
+            fps: 120.0,
+            curveSignOverride: 1.0,
+            phaseOverride: 0.0
+        )
+        XCTAssertGreaterThan(path.count, 20)
+        let maxLateral = path.map { abs($0.point.y - 200.0) }.max() ?? 0.0
+        XCTAssertGreaterThan(maxLateral, 15.0)
+
+        var hint = 0
+        let sampleA = path[4]
+        let sampleB = path[5]
+        let midT = (sampleA.tSec + sampleB.tSec) * 0.5
+        let mid = MotionPhysics.samplePath(path, at: midT, hintIndex: &hint)
+        XCTAssertFalse(mid.finished)
+        XCTAssertEqual(hint, 5)
+        XCTAssertEqual(mid.point.x, (sampleA.point.x + sampleB.point.x) * 0.5, accuracy: 0.01)
+        XCTAssertEqual(mid.point.y, (sampleA.point.y + sampleB.point.y) * 0.5, accuracy: 0.01)
+
+        // Monotonic forward advance & terminal exactness
+        let later = MotionPhysics.samplePath(path, at: path[path.count - 3].tSec, hintIndex: &hint)
+        XCTAssertFalse(later.finished)
+        XCTAssertGreaterThanOrEqual(hint, path.count - 3)
+
+        let endSample = MotionPhysics.samplePath(path, at: path.last!.tSec + 0.5, hintIndex: &hint)
+        XCTAssertTrue(endSample.finished)
+        XCTAssertEqual(endSample.point.x, 700.0, accuracy: 0.001)
+        XCTAssertEqual(endSample.point.y, 200.0, accuracy: 0.001)
+
+        // Incoming momentum bends early trajectory smoothly toward initial velocity vector
+        let flat = MotionPhysics.generatePath(
+            from: CGPoint(x: 100, y: 200),
+            to: CGPoint(x: 500, y: 200),
+            preset: .human,
+            targetWidth: 44.0,
+            fps: 120.0,
+            initialVelocity: .zero,
+            curveSignOverride: 1.0,
+            phaseOverride: 0.0
+        )
+        let momentum = MotionPhysics.generatePath(
+            from: CGPoint(x: 100, y: 200),
+            to: CGPoint(x: 500, y: 200),
+            preset: .human,
+            targetWidth: 44.0,
+            fps: 120.0,
+            initialVelocity: CGPoint(x: 0, y: -900),
+            curveSignOverride: 1.0,
+            phaseOverride: 0.0
+        )
+        XCTAssertLessThan(momentum[3].point.y, flat[3].point.y)
+    }
+
+    func testOverlayCompositorSupersededCompletionAndSpriteCache() {
+        let comp = OverlayCompositor(coordinator: SessionCoordinator())
+        let supersededExp = expectation(description: "superseded move completion fired")
+        let hiddenExp = expectation(description: "hideCursor completion fired")
+
+        comp.animateMove(sessionId: "s-smooth", to: CGPoint(x: 800, y: 500), targetWidth: 44, presetOverride: .human, label: "first") {
+            supersededExp.fulfill()
+        }
+        comp.animateMove(sessionId: "s-smooth", to: CGPoint(x: 300, y: 200), targetWidth: 44, presetOverride: .human, label: "second") {
+            hiddenExp.fulfill()
+        }
+        wait(for: [supersededExp], timeout: 1.0)
+        comp.hideCursor(sessionId: "s-smooth")
+        wait(for: [hiddenExp], timeout: 1.0)
+
+        let before = CursorRenderer.spriteCacheCountForTesting()
+        let s1 = CursorRenderer.renderCursorSprite(skin: .default, activeLabel: "sprite-test-uniq", backingScale: 2.0)
+        let afterFirst = CursorRenderer.spriteCacheCountForTesting()
+        let s2 = CursorRenderer.renderCursorSprite(skin: .default, activeLabel: "sprite-test-uniq", backingScale: 2.0)
+        let afterSecond = CursorRenderer.spriteCacheCountForTesting()
+        XCTAssertNotNil(s1)
+        XCTAssertNotNil(s2)
+        XCTAssertGreaterThan(s1!.image.width, 60)
+        XCTAssertEqual(afterFirst, before + 1)
+        XCTAssertEqual(afterSecond, afterFirst)
+    }
 }

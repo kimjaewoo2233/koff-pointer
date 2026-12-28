@@ -27,7 +27,7 @@ enum MotionPhysics {
                 maxMs: 680,
                 curveRatio: 0.16,
                 overshootPx: 3.5,
-                tremorAmp: 1.15
+                tremorAmp: 0.38
             )
         case .precise:
             return MotionProfile(
@@ -37,7 +37,7 @@ enum MotionPhysics {
                 maxMs: 760,
                 curveRatio: 0.08,
                 overshootPx: 0.0,
-                tremorAmp: 0.35
+                tremorAmp: 0.12
             )
         case .swift:
             return MotionProfile(
@@ -47,7 +47,7 @@ enum MotionPhysics {
                 maxMs: 320,
                 curveRatio: 0.11,
                 overshootPx: 1.0,
-                tremorAmp: 0.25
+                tremorAmp: 0.08
             )
         case .instant:
             return MotionProfile(
@@ -86,7 +86,10 @@ enum MotionPhysics {
         to end: CGPoint,
         preset: MotionPreset,
         targetWidth: Double = 44.0,
-        fps: Double = 120.0
+        fps: Double = 120.0,
+        initialVelocity: CGPoint = .zero,
+        curveSignOverride: Double? = nil,
+        phaseOverride: Double? = nil
     ) -> [TrajectorySample] {
         if preset == .instant {
             return [TrajectorySample(point: end, tSec: 0.0)]
@@ -110,21 +113,35 @@ enum MotionPhysics {
         // Perpendicular vector for natural lateral wrist arc
         let nx = -uy
         let ny = ux
-        let sign: Double = Bool.random() ? 1.0 : -1.0
+        let sign: Double = curveSignOverride ?? (Bool.random() ? 1.0 : -1.0)
         let arcOffset = min(110.0, dist * p.curveRatio) * sign
 
         // Asymmetric cubic control points simulate human wrist sweep
-        let c1 = CGPoint(
+        var c1 = CGPoint(
             x: start.x + CGFloat(dx * 0.27 + nx * arcOffset * 0.85),
             y: start.y + CGFloat(dy * 0.27 + ny * arcOffset * 0.85)
         )
+        let speed = hypot(Double(initialVelocity.x), Double(initialVelocity.y))
+        if speed > 15.0 {
+            let momentum = min(110.0, speed * durationSec * 0.24)
+            let vux = Double(initialVelocity.x) / speed
+            let vuy = Double(initialVelocity.y) / speed
+            let momentumPt = CGPoint(
+                x: start.x + CGFloat(vux * momentum),
+                y: start.y + CGFloat(vuy * momentum)
+            )
+            c1 = CGPoint(
+                x: c1.x * 0.45 + momentumPt.x * 0.55,
+                y: c1.y * 0.45 + momentumPt.y * 0.55
+            )
+        }
         let c2 = CGPoint(
             x: start.x + CGFloat(dx * 0.72 + nx * arcOffset * 0.42),
             y: start.y + CGFloat(dy * 0.72 + ny * arcOffset * 0.42)
         )
 
         let overshootScale = (dist > 70.0 && p.overshootPx > 0.0) ? min(p.overshootPx, dist * 0.025) : 0.0
-        let phase = Double.random(in: 0...(Double.pi * 2.0))
+        let phase = phaseOverride ?? Double.random(in: 0...(Double.pi * 2.0))
 
         var samples: [TrajectorySample] = []
         samples.reserveCapacity(steps + 1)
@@ -139,18 +156,20 @@ enum MotionPhysics {
             let eased = minimumJerk(linear)
             var pt = cubicBezier(start, c1, c2, end, t: eased)
 
-            // Subtle overshoot & settle near the end of human sweep
-            if overshootScale > 0.0 && linear > 0.55 {
-                let tail = (linear - 0.55) / 0.45
-                let bump = sin(tail * Double.pi) * (1.0 - tail * 0.4) * overshootScale
+            // C2-smooth overshoot & settle near the end of human sweep
+            if overshootScale > 0.0 && linear > 0.50 {
+                let tail = (linear - 0.50) / 0.50
+                let s = sin(tail * Double.pi)
+                let bump = (s * s) * (1.0 - tail * 0.35) * overshootScale
                 pt.x += CGFloat(ux * bump)
                 pt.y += CGFloat(uy * bump)
             }
 
-            // Damped micro-tremor fading cleanly to 0 at target
+            // Gentle single-cycle wrist breath fading cleanly to 0 at both endpoints
             if p.tremorAmp > 0.0 {
-                let envelope = sin(linear * Double.pi) * (1.0 - linear * 0.65)
-                let wave = sin(linear * Double.pi * 7.0 + phase) * p.tremorAmp * envelope
+                let s = sin(linear * Double.pi)
+                let envelope = (s * s) * (1.0 - linear * 0.55)
+                let wave = sin(linear * Double.pi * 2.0 + phase) * p.tremorAmp * envelope
                 pt.x += CGFloat(nx * wave)
                 pt.y += CGFloat(ny * wave)
             }
@@ -159,5 +178,52 @@ enum MotionPhysics {
         }
 
         return samples
+    }
+
+    /// O(1) amortized sub-frame linear interpolation along a monotonically timed trajectory.
+    static func samplePath(
+        _ path: [TrajectorySample],
+        at elapsedSec: Double,
+        hintIndex: inout Int
+    ) -> (point: CGPoint, velocity: CGPoint, finished: Bool) {
+        guard !path.isEmpty else {
+            hintIndex = 0
+            return (.zero, .zero, true)
+        }
+        if path.count == 1 {
+            hintIndex = 0
+            return (path[0].point, .zero, true)
+        }
+        if elapsedSec >= path[path.count - 1].tSec {
+            hintIndex = path.count - 1
+            return (path[path.count - 1].point, .zero, true)
+        }
+        if elapsedSec <= path[0].tSec {
+            hintIndex = 0
+            return (path[0].point, .zero, false)
+        }
+
+        var idx = max(1, min(path.count - 1, hintIndex))
+        if path[idx - 1].tSec > elapsedSec {
+            idx = 1
+        }
+        while idx < path.count - 1 && path[idx].tSec < elapsedSec {
+            idx += 1
+        }
+        hintIndex = idx
+
+        let prev = path[idx - 1]
+        let curr = path[idx]
+        let dt = max(1e-6, curr.tSec - prev.tSec)
+        let alpha = max(0.0, min(1.0, (elapsedSec - prev.tSec) / dt))
+        let pt = CGPoint(
+            x: prev.point.x + (curr.point.x - prev.point.x) * CGFloat(alpha),
+            y: prev.point.y + (curr.point.y - prev.point.y) * CGFloat(alpha)
+        )
+        let vel = CGPoint(
+            x: (curr.point.x - prev.point.x) / CGFloat(dt),
+            y: (curr.point.y - prev.point.y) / CGFloat(dt)
+        )
+        return (pt, vel, false)
     }
 }

@@ -47,6 +47,19 @@ internal static class Program
         var maxDev = 0.0;
         foreach (var s in pts) maxDev = Math.Max(maxDev, Math.Abs(s.Point.Y - 200));
         AssertTrue(maxDev > 15.0, "curved deviation > 15");
+
+        // Sub-frame linear interpolation & monotonic hintIndex
+        var hint = 0;
+        var a = pts[4];
+        var b = pts[5];
+        var mid = MotionPhysics.SamplePath(pts, (a.ElapsedSec + b.ElapsedSec) * 0.5, ref hint);
+        AssertTrue(!mid.Finished, "mid not finished");
+        AssertEqual(hint, 5, "hint advanced to 5");
+        AssertTrue(Math.Abs(mid.Point.X - (a.Point.X + b.Point.X) * 0.5) < 0.01, "mid x lerp");
+        AssertTrue(Math.Abs(mid.Point.Y - (a.Point.Y + b.Point.Y) * 0.5) < 0.01, "mid y lerp");
+        var done = MotionPhysics.SamplePath(pts, pts[^1].ElapsedSec + 0.5, ref hint);
+        AssertTrue(done.Finished, "terminal finished");
+        AssertTrue(Math.Abs(done.Point.X - 700.0) < 0.001 && Math.Abs(done.Point.Y - 200.0) < 0.001, "terminal exact");
     }
 
     private static void TestRefStore()
