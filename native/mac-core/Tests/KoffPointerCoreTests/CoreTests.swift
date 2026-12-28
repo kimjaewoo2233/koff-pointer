@@ -644,4 +644,79 @@ final class KoffPointerCoreTests: XCTestCase {
         fg.exit(sessionId: "a")
         XCTAssertTrue(fg.tryEnter(sessionId: "b"))
     }
+
+    func testWindowMatchingAndBatchAfterSnapshotContracts() throws {
+        // 1. Exact bounds match
+        let cands = [
+            WindowMatchCandidate(bounds: BoundsDTO(x: 0, y: 0, width: 600, height: 400), title: "Doc Alpha"),
+            WindowMatchCandidate(bounds: BoundsDTO(x: 650, y: 0, width: 600, height: 400), title: "Doc Beta"),
+        ]
+        XCTAssertEqual(
+            AXBridge.selectMatchingAxWindowIndex(
+                targetBounds: BoundsDTO(x: 651, y: 1, width: 600, height: 400),
+                targetTitle: nil,
+                candidates: cands
+            ),
+            1
+        )
+
+        // 2. Stacked identical-bounds windows tie-break via title
+        let stacked = [
+            WindowMatchCandidate(bounds: BoundsDTO(x: 100, y: 100, width: 500, height: 400), title: "First"),
+            WindowMatchCandidate(bounds: BoundsDTO(x: 100, y: 100, width: 500, height: 400), title: "Second"),
+        ]
+        XCTAssertEqual(
+            AXBridge.selectMatchingAxWindowIndex(
+                targetBounds: BoundsDTO(x: 100, y: 100, width: 500, height: 400),
+                targetTitle: "Second",
+                candidates: stacked
+            ),
+            1
+        )
+
+        // 3. Non-overlapping & different title returns nil (fail-closed)
+        XCTAssertNil(
+            AXBridge.selectMatchingAxWindowIndex(
+                targetBounds: BoundsDTO(x: 2500, y: 2500, width: 400, height: 300),
+                targetTitle: "Ghost",
+                candidates: cands
+            )
+        )
+
+        // 4. Batch rejects afterSnapshot without appName, and omits afterSnapshot on safety/human halt
+        let coord = SessionCoordinator()
+        let guardObj = SafetyGuard(env: [:])
+        let refStore = RefStore()
+        let ocr = VisionOcrBridge()
+        let comp = OverlayCompositor(coordinator: coord)
+        let ax = AXBridge(coordinator: coord, safetyGuard: guardObj, refStore: refStore, ocrBridge: ocr)
+        let ctx = DaemonContext(
+            socketPath: "/tmp/kp-test-batch.sock",
+            compositor: comp,
+            axBridge: ax,
+            coordinator: coord,
+            safetyGuard: guardObj,
+            refStore: refStore,
+            ocrBridge: ocr,
+            rssProvider: { 10.0 }
+        )
+        let router = RpcRouter.makeDefault(context: ctx)
+
+        let noAppReq = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"b1\",\"cmd\":\"batch\",\"actions\":[{\"action\":\"wait\",\"ms\":10}],\"afterSnapshot\":{\"mode\":\"auto\"}}".data(using: .utf8)!
+        )
+        let noAppResp = router.dispatch(noAppReq)
+        XCTAssertFalse(noAppResp.ok)
+        XCTAssertTrue((noAppResp.error ?? "").contains("afterSnapshot requires appName"))
+
+        coord.takeover.setPaused(true)
+        let pausedReq = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"b2\",\"cmd\":\"batch\",\"appName\":\"TextEdit\",\"actions\":[{\"action\":\"type\",\"text\":\"hi\"}],\"afterSnapshot\":{\"mode\":\"auto\"}}".data(using: .utf8)!
+        )
+        let pausedResp = router.dispatch(pausedReq)
+        XCTAssertTrue(pausedResp.ok)
+        XCTAssertNil(pausedResp.data?["afterSnapshot"])
+    }
 }

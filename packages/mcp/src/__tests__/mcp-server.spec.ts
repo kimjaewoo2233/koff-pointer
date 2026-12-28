@@ -190,6 +190,93 @@ describe('@koff-pointer/mcp server & halt contract', () => {
     assert.equal((messages.at(-1)?.result as { isError?: boolean }).isError, true);
   });
 
+  it('supports lock-atomic batch afterSnapshot (auto compact -> unchanged) and wait_for matchedRef', async () => {
+    const { messages, handleRequest } = makeHarness({
+      batch: async (params: { sessionId: string; appName?: string; windowId?: string; actions: Array<{ action: string }> }) => ({
+        sessionId: params.sessionId,
+        total: params.actions.length,
+        succeeded: params.actions.length,
+        failed: 0,
+        totalMs: 18,
+        results: [
+          {
+            index: 0,
+            action: 'wait_for',
+            ok: true,
+            detail: 'wait_for present in 50ms (1)',
+            matchedRef: '@e1',
+            matchedBounds: { x: 10, y: 10, width: 80, height: 30 },
+          },
+        ],
+        afterSnapshot: {
+          appName: params.appName ?? 'TextEdit',
+          windowId: params.windowId ?? 'w1',
+          windowBounds: { x: 0, y: 0, width: 600, height: 400 },
+          count: 1,
+          elements: [
+            { ref: '@e1', role: 'button', name: 'Save', value: '', enabled: true, bounds: { x: 10, y: 10, width: 80, height: 30 } },
+          ],
+        },
+      }),
+    });
+
+    // Rejects afterSnapshot without appName
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_batch',
+        arguments: {
+          actions: [{ action: 'wait_for', query: 'Save' }],
+          afterSnapshot: { mode: 'auto' },
+        },
+      },
+    });
+    assert.equal((messages[0]?.result as { isError?: boolean }).isError, true);
+
+    // First batch returns compact afterSnapshot + matchedRef
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_batch',
+        arguments: {
+          sessionId: 'alpha',
+          appName: 'TextEdit',
+          windowId: 'w1',
+          actions: [{ action: 'wait_for', query: 'Save' }],
+          afterSnapshot: { mode: 'auto' },
+        },
+      },
+    });
+    const b1 = JSON.parse(((messages[1]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(b1.results[0].matchedRef, '@e1');
+    assert.equal(b1.afterSnapshot.mode, 'compact');
+    assert.ok(b1.afterSnapshot.dsl.includes('Save'));
+
+    // Second batch returns =unchanged diff in 1 MCP call
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_batch',
+        arguments: {
+          sessionId: 'alpha',
+          appName: 'TextEdit',
+          windowId: 'w1',
+          actions: [{ action: 'wait_for', query: 'Save' }],
+          afterSnapshot: { mode: 'auto' },
+        },
+      },
+    });
+    const b2 = JSON.parse(((messages[2]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(b2.afterSnapshot.mode, 'unchanged');
+    assert.equal(b2.afterSnapshot.dsl, '=unchanged');
+  });
+
   it('detects all halt reasons in both non-throwing batch payloads and thrown errors', async () => {
     const haltTokens = [
       'paused-by-human',

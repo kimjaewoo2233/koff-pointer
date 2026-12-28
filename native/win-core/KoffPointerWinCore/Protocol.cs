@@ -164,6 +164,20 @@ public sealed record CursorSnapshotDTO(
     CursorSkin Skin
 );
 
+public sealed record AppWindowDTO(string WindowId, string Title, BoundsDTO Bounds);
+
+public sealed class AfterSnapshotRequestDTO
+{
+    public string? Mode { get; set; }
+    public string? Query { get; set; }
+    public int? TopK { get; set; }
+    public bool? InteractiveOnly { get; set; }
+    public int? MaxDepth { get; set; }
+    public int? MaxVisited { get; set; }
+    public bool? OcrFallback { get; set; }
+    public bool? ViewportOnly { get; set; }
+}
+
 public sealed record RunningAppDTO(string Name, string BundleId, int Pid, bool IsActive);
 
 public sealed record AxElementDTO(
@@ -260,6 +274,7 @@ public sealed class RpcRequest
     public List<BatchActionDTO>? Actions { get; set; }
     public bool? StopOnError { get; set; }
     public bool? Paused { get; set; }
+    public AfterSnapshotRequestDTO? AfterSnapshot { get; set; }
 }
 
 public sealed class RpcResponse

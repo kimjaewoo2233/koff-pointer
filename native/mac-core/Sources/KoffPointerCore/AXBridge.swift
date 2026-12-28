@@ -55,6 +55,36 @@ public struct WaitForOutcome {
     public let elapsedMs: Double
     public let matchedCount: Int
     public let reason: String?
+    public let matchedRef: String?
+    public let matchedBounds: BoundsDTO?
+
+    public init(
+        satisfied: Bool,
+        state: String,
+        elapsedMs: Double,
+        matchedCount: Int,
+        reason: String?,
+        matchedRef: String? = nil,
+        matchedBounds: BoundsDTO? = nil
+    ) {
+        self.satisfied = satisfied
+        self.state = state
+        self.elapsedMs = elapsedMs
+        self.matchedCount = matchedCount
+        self.reason = reason
+        self.matchedRef = matchedRef
+        self.matchedBounds = matchedBounds
+    }
+}
+
+public struct WindowMatchCandidate {
+    public let bounds: BoundsDTO?
+    public let title: String
+
+    public init(bounds: BoundsDTO?, title: String) {
+        self.bounds = bounds
+        self.title = title
+    }
 }
 
 protocol ClickStrategy {
@@ -392,12 +422,73 @@ public final class AXBridge {
         return NSWorkspace.shared.frontmostApplication
     }
 
-    /// Public API CGWindowID resolution matching owning PID, layer 0, and best bounds overlap.
-    private func resolvePublicWindowInfo(pid: pid_t, axBounds: BoundsDTO?) -> (windowId: CGWindowID?, bounds: BoundsDTO?) {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return (nil, axBounds)
+    /// Pure matcher selecting the AX window corresponding to a public CGWindowListCopyWindowInfo entry.
+    public static func selectMatchingAxWindowIndex(
+        targetBounds: BoundsDTO,
+        targetTitle: String?,
+        candidates: [WindowMatchCandidate]
+    ) -> Int? {
+        guard !candidates.isEmpty else { return nil }
+        let targetRect = CGRect(
+            x: targetBounds.x,
+            y: targetBounds.y,
+            width: targetBounds.width,
+            height: targetBounds.height
+        )
+        let normTargetTitle = (targetTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var bestIdx: Int? = nil
+        var bestScore: Double = 0.0
+
+        for (idx, cand) in candidates.enumerated() {
+            var score: Double = 0.0
+            let normCandTitle = cand.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+            if let b = cand.bounds {
+                let dx = abs(b.x - targetBounds.x)
+                let dy = abs(b.y - targetBounds.y)
+                let dw = abs(b.width - targetBounds.width)
+                let dh = abs(b.height - targetBounds.height)
+                if dx <= 4.0 && dy <= 4.0 && dw <= 4.0 && dh <= 4.0 {
+                    score = 100.0 - (dx + dy + dw + dh)
+                } else {
+                    let candRect = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+                    let inter = candRect.intersection(targetRect)
+                    if !inter.isNull {
+                        let interArea = Double(inter.width * inter.height)
+                        let unionArea = Double(candRect.width * candRect.height + targetRect.width * targetRect.height) - interArea
+                        if unionArea > 0 {
+                            let iou = interArea / unionArea
+                            if iou >= 0.5 {
+                                score = 50.0 * iou
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !normTargetTitle.isEmpty && !normCandTitle.isEmpty {
+                if normCandTitle == normTargetTitle {
+                    score += (score > 0 ? 25.0 : 40.0)
+                } else if normCandTitle.contains(normTargetTitle) || normTargetTitle.contains(normCandTitle) {
+                    score += (score > 0 ? 10.0 : 0.0)
+                }
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestIdx = idx
+            }
         }
-        let candidates = list.compactMap { entry -> (id: CGWindowID, rect: CGRect)? in
+
+        return bestIdx
+    }
+
+    private func publicWindows(for pid: pid_t) -> [(id: CGWindowID, title: String, bounds: BoundsDTO)] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { entry in
             guard let ownerPid = entry[kCGWindowOwnerPID as String] as? Int32, ownerPid == pid,
                   let layer = entry[kCGWindowLayer as String] as? Int, layer == 0,
                   let wid = entry[kCGWindowNumber as String] as? UInt32,
@@ -406,25 +497,71 @@ public final class AXBridge {
                   rect.width > 10, rect.height > 10 else {
                 return nil
             }
-            return (wid, rect)
+            let title = (entry[kCGWindowName as String] as? String) ?? ""
+            let bounds = BoundsDTO(
+                x: Double(rect.minX),
+                y: Double(rect.minY),
+                width: Double(rect.width),
+                height: Double(rect.height)
+            )
+            return (wid, title, bounds)
         }
+    }
+
+    private func appWindows(_ appEl: AXUIElement) -> [AXUIElement] {
+        var val: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &val) == .success,
+              let rawArray = val as? [AnyObject] else {
+            return []
+        }
+        return rawArray.compactMap { Self.castAXElement($0) }
+    }
+
+    public func listWindows(appName: String) -> (windows: [AppWindowDTO], error: String?) {
+        guard let target = resolveTargetApp(appName: appName) else {
+            return ([], "실행 중인 앱을 찾지 못했습니다: \(appName)")
+        }
+        let safety = safetyGuard.checkAppAllowed(AppIdentity.from(target), action: "list_windows")
+        if !safety.allowed {
+            return ([], safety.reason ?? "blocked-by-safety-guard")
+        }
+        let cgWins = publicWindows(for: target.processIdentifier)
+        let axWins = accessibilityGranted() ? appWindows(AXUIElementCreateApplication(target.processIdentifier)) : []
+        let candidates = axWins.map { WindowMatchCandidate(bounds: boundsAttr($0), title: stringAttr($0, kAXTitleAttribute)) }
+
+        let dtos: [AppWindowDTO] = cgWins.map { w in
+            var title = w.title
+            if title.isEmpty,
+               let idx = Self.selectMatchingAxWindowIndex(targetBounds: w.bounds, targetTitle: w.title, candidates: candidates) {
+                title = candidates[idx].title
+            }
+            return AppWindowDTO(windowId: String(w.id), title: title, bounds: w.bounds)
+        }
+        return (dtos, nil)
+    }
+
+    /// Public API CGWindowID resolution matching owning PID, layer 0, and best bounds overlap.
+    private func resolvePublicWindowInfo(pid: pid_t, axBounds: BoundsDTO?) -> (windowId: CGWindowID?, bounds: BoundsDTO?) {
+        let candidates = publicWindows(for: pid)
         guard !candidates.isEmpty else { return (nil, axBounds) }
 
         if let b = axBounds {
             let target = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
             let best = candidates.max { a, c in
-                let interA = a.rect.intersection(target)
-                let interC = c.rect.intersection(target)
+                let aRect = CGRect(x: a.bounds.x, y: a.bounds.y, width: a.bounds.width, height: a.bounds.height)
+                let cRect = CGRect(x: c.bounds.x, y: c.bounds.y, width: c.bounds.width, height: c.bounds.height)
+                let interA = aRect.intersection(target)
+                let interC = cRect.intersection(target)
                 let areaA = interA.isNull ? 0 : interA.width * interA.height
                 let areaC = interC.isNull ? 0 : interC.width * interC.height
                 return areaA < areaC
             }
             if let chosen = best {
-                return (chosen.id, BoundsDTO(x: Double(chosen.rect.minX), y: Double(chosen.rect.minY), width: Double(chosen.rect.width), height: Double(chosen.rect.height)))
+                return (chosen.id, chosen.bounds)
             }
         }
-        let largest = candidates.max { ($0.rect.width * $0.rect.height) < ($1.rect.width * $1.rect.height) }!
-        return (largest.id, BoundsDTO(x: Double(largest.rect.minX), y: Double(largest.rect.minY), width: Double(largest.rect.width), height: Double(largest.rect.height)))
+        let largest = candidates.max { ($0.bounds.width * $0.bounds.height) < ($1.bounds.width * $1.bounds.height) }!
+        return (largest.id, largest.bounds)
     }
 
     private func topmostWindowOwnerPid(at point: CGPoint) -> pid_t? {
@@ -500,20 +637,55 @@ public final class AXBridge {
         }
 
         let appEl = AXUIElementCreateApplication(target.processIdentifier)
-        var winRef: CFTypeRef?
         var rootEl: AXUIElement = appEl
-        if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-           let w = Self.castAXElement(winRef) {
-            rootEl = w
-        } else if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &winRef) == .success,
-                  let w = Self.castAXElement(winRef) {
-            rootEl = w
-        }
+        var resolvedWid: String? = nil
+        var viewportBounds: BoundsDTO? = nil
+        var resolvedWidNum: CGWindowID? = nil
+        let trimmedPref = preferredWindowId?.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let axWindowBounds = boundsAttr(rootEl)
-        let pubWin = resolvePublicWindowInfo(pid: target.processIdentifier, axBounds: axWindowBounds)
-        let resolvedWid = preferredWindowId ?? pubWin.windowId.map { String($0) }
-        let viewportBounds = pubWin.bounds ?? axWindowBounds
+        if let pref = trimmedPref, !pref.isEmpty {
+            guard let targetWid = CGWindowID(pref),
+                  let cgWin = publicWindows(for: target.processIdentifier).first(where: { $0.id == targetWid }) else {
+                return SnapshotOutcome(
+                    appName: appName, appPid: target.processIdentifier, windowId: nil, windowBounds: nil,
+                    elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                    error: "window-not-found: \(pref)"
+                )
+            }
+            let axWins = appWindows(appEl)
+            let candidates = axWins.map {
+                WindowMatchCandidate(bounds: boundsAttr($0), title: stringAttr($0, kAXTitleAttribute))
+            }
+            guard let matchedIdx = Self.selectMatchingAxWindowIndex(
+                targetBounds: cgWin.bounds,
+                targetTitle: cgWin.title,
+                candidates: candidates
+            ) else {
+                return SnapshotOutcome(
+                    appName: appName, appPid: target.processIdentifier, windowId: nil, windowBounds: nil,
+                    elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                    error: "window-not-found: \(pref)"
+                )
+            }
+            rootEl = axWins[matchedIdx]
+            resolvedWid = String(cgWin.id)
+            resolvedWidNum = cgWin.id
+            viewportBounds = cgWin.bounds
+        } else {
+            var winRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
+               let w = Self.castAXElement(winRef) {
+                rootEl = w
+            } else if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &winRef) == .success,
+                      let w = Self.castAXElement(winRef) {
+                rootEl = w
+            }
+            let axWindowBounds = boundsAttr(rootEl)
+            let pubWin = resolvePublicWindowInfo(pid: target.processIdentifier, axBounds: axWindowBounds)
+            resolvedWid = pubWin.windowId.map { String($0) }
+            resolvedWidNum = pubWin.windowId
+            viewportBounds = pubWin.bounds ?? axWindowBounds
+        }
 
         // Bounded BFS with cycle detection and wall-clock budget (2500ms)
         let visitCap = max(50, min(8000, maxVisited))
@@ -604,7 +776,7 @@ public final class AXBridge {
         var ocrError: String? = nil
 
         if ocrFallback && results.count < 5 {
-            let prefWidNum = preferredWindowId.flatMap { UInt32($0) } ?? pubWin.windowId
+            let prefWidNum = trimmedPref.flatMap { UInt32($0) } ?? resolvedWidNum
             let ocr = ocrBridge.extractTextElements(
                 targetPid: target.processIdentifier,
                 preferredWindowId: prefWidNum
@@ -1130,7 +1302,15 @@ public final class AXBridge {
             if desiredState == "present" && !matches.isEmpty {
                 let elapsed = round((CACurrentMediaTime() - startMono) * 1000.0)
                 safetyGuard.recordAudit(action: "wait_for", sessionId: sessionId, target: "\(activeTargetName):\(normQuery)", status: "present")
-                return WaitForOutcome(satisfied: true, state: "present", elapsedMs: elapsed, matchedCount: matches.count, reason: nil)
+                return WaitForOutcome(
+                    satisfied: true,
+                    state: "present",
+                    elapsedMs: elapsed,
+                    matchedCount: matches.count,
+                    reason: nil,
+                    matchedRef: matches[0].ref,
+                    matchedBounds: matches[0].bounds
+                )
             }
             if desiredState == "absent" && matches.isEmpty {
                 let elapsed = round((CACurrentMediaTime() - startMono) * 1000.0)
@@ -1147,7 +1327,15 @@ public final class AXBridge {
                     if sig != base {
                         let elapsed = round((CACurrentMediaTime() - startMono) * 1000.0)
                         safetyGuard.recordAudit(action: "wait_for", sessionId: sessionId, target: activeTargetName, status: "changed")
-                        return WaitForOutcome(satisfied: true, state: "changed", elapsedMs: elapsed, matchedCount: matches.count, reason: nil)
+                        return WaitForOutcome(
+                            satisfied: true,
+                            state: "changed",
+                            elapsedMs: elapsed,
+                            matchedCount: matches.count,
+                            reason: nil,
+                            matchedRef: matches.first?.ref,
+                            matchedBounds: matches.first?.bounds
+                        )
                     }
                 } else {
                     baselineSignature = sig

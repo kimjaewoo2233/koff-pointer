@@ -73,7 +73,11 @@ public sealed class RpcRouter
         return handler(req, sid, isCancelled ?? (() => false));
     }
 
-    public static double ComputeBatchTtlSec(IReadOnlyList<BatchActionDTO> actions)
+    public static double ComputeBatchTtlSec(
+        IReadOnlyList<BatchActionDTO> actions,
+        bool hasAfterSnapshot = false,
+        bool afterOcr = false
+    )
     {
         var sumWaitMs = 0.0;
         var sumWaitForMs = 0.0;
@@ -89,7 +93,35 @@ public sealed class RpcRouter
                 sumWaitForMs += Math.Max(100.0, Math.Min(15_000.0, s.TimeoutMs ?? 5000.0));
             }
         }
-        return Math.Max(15.0, actions.Count * 4.0 + sumWaitMs / 1000.0 + sumWaitForMs / 1000.0 + 5.0);
+        var afterBudget = hasAfterSnapshot ? (afterOcr ? 6.0 : 4.0) : 0.0;
+        return Math.Max(15.0, actions.Count * 4.0 + sumWaitMs / 1000.0 + sumWaitForMs / 1000.0 + afterBudget + 5.0);
+    }
+
+    private static bool IsSafetyOrHumanHalt(string detail) =>
+        detail == "paused-by-human" ||
+        detail == "yielded-to-human" ||
+        detail == "blocked-secure-field" ||
+        detail == "blocked-secure-event-input" ||
+        detail == "focus-locked-by-other-session" ||
+        detail.StartsWith("blocked-by-safety-guard", StringComparison.Ordinal);
+
+    private static Dictionary<string, object?> SnapshotPayload(string appName, string sid, SnapshotOutcome snap)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["appName"] = appName,
+            ["sessionId"] = sid,
+            ["count"] = snap.Elements.Count,
+            ["elements"] = snap.Elements,
+            ["ocrFallbackUsed"] = snap.OcrFallbackUsed,
+            ["ocrCount"] = snap.OcrCount,
+        };
+        if (snap.AppPid.HasValue) payload["appPid"] = snap.AppPid.Value;
+        if (snap.WindowId != null) payload["windowId"] = snap.WindowId;
+        if (snap.WindowBounds != null) payload["windowBounds"] = snap.WindowBounds;
+        if (snap.OcrError != null) payload["ocrError"] = snap.OcrError;
+        if (snap.Error != null) payload["error"] = snap.Error;
+        return payload;
     }
 
     private static void AnimateAndWait(
@@ -405,7 +437,7 @@ public sealed class RpcRouter
                 sid, req.AppName, req.Query, req.Role, req.State ?? "present",
                 req.TimeoutMs ?? 5000.0, req.PollMs ?? 150.0, req.MaxDepth ?? 16, isCancelled, req.WindowId
             );
-            return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+            var payload = new Dictionary<string, object?>
             {
                 ["sessionId"] = sid,
                 ["satisfied"] = res.Satisfied,
@@ -413,6 +445,21 @@ public sealed class RpcRouter
                 ["elapsedMs"] = res.ElapsedMs,
                 ["matchedCount"] = res.MatchedCount,
                 ["reason"] = res.Reason ?? "",
+            };
+            if (res.MatchedRef != null) payload["matchedRef"] = res.MatchedRef;
+            if (res.MatchedBounds != null) payload["matchedBounds"] = res.MatchedBounds;
+            return RpcResponse.Success(req.Id, payload);
+        });
+
+        router.Register("list_windows", (req, _, _) =>
+        {
+            if (string.IsNullOrWhiteSpace(req.AppName)) return RpcResponse.Failure(req.Id, "Missing appName");
+            var (windows, err) = ctx.UiaBridge.ListWindows(req.AppName);
+            if (err != null) return RpcResponse.Failure(req.Id, err);
+            return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+            {
+                ["appName"] = req.AppName,
+                ["windows"] = windows,
             });
         });
 
@@ -594,10 +641,18 @@ public sealed class RpcRouter
         {
             return RpcResponse.Failure(req.Id, "Missing or empty actions array");
         }
+        if (req.AfterSnapshot != null && string.IsNullOrWhiteSpace(req.AppName))
+        {
+            return RpcResponse.Failure(req.Id, "afterSnapshot requires appName");
+        }
 
         var stopOnError = req.StopOnError ?? true;
         var acquiredForBatch = false;
-        var dynamicTtl = ComputeBatchTtlSec(req.Actions);
+        var dynamicTtl = ComputeBatchTtlSec(
+            req.Actions,
+            req.AfterSnapshot != null,
+            req.AfterSnapshot?.OcrFallback == true
+        );
 
         if (!string.IsNullOrWhiteSpace(req.AppName))
         {
@@ -616,6 +671,7 @@ public sealed class RpcRouter
             var results = new List<Dictionary<string, object?>>();
             var succeeded = 0;
             var failed = 0;
+            var haltedForSafety = false;
 
             for (var i = 0; i < req.Actions.Count; i++)
             {
@@ -626,6 +682,8 @@ public sealed class RpcRouter
                 var wid = req.WindowId;
                 bool ok;
                 string detail;
+                string? matchedRef = null;
+                BoundsDTO? matchedBounds = null;
 
                 switch (kind)
                 {
@@ -808,6 +866,8 @@ public sealed class RpcRouter
                         );
                         ok = wf.Satisfied;
                         detail = wf.Satisfied ? $"wait_for {wf.State} in {(int)wf.ElapsedMs}ms ({wf.MatchedCount})" : (wf.Reason ?? "timeout");
+                        matchedRef = wf.MatchedRef;
+                        matchedBounds = wf.MatchedBounds;
                         break;
                     }
                     default:
@@ -816,18 +876,26 @@ public sealed class RpcRouter
                         break;
                 }
 
-                if (ok) succeeded++; else failed++;
-                results.Add(new Dictionary<string, object?>
+                if (ok) succeeded++;
+                else
+                {
+                    failed++;
+                    if (IsSafetyOrHumanHalt(detail)) haltedForSafety = true;
+                }
+                var row = new Dictionary<string, object?>
                 {
                     ["index"] = i,
                     ["action"] = kind,
                     ["ok"] = ok,
                     ["detail"] = detail,
-                });
+                };
+                if (matchedRef != null) row["matchedRef"] = matchedRef;
+                if (matchedBounds != null) row["matchedBounds"] = matchedBounds;
+                results.Add(row);
                 if (!ok && stopOnError) break;
             }
 
-            return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+            var responsePayload = new Dictionary<string, object?>
             {
                 ["sessionId"] = sid,
                 ["total"] = req.Actions.Count,
@@ -835,7 +903,24 @@ public sealed class RpcRouter
                 ["failed"] = failed,
                 ["totalMs"] = Math.Round(sw.Elapsed.TotalMilliseconds),
                 ["results"] = results,
-            });
+            };
+
+            if (req.AfterSnapshot != null && !string.IsNullOrWhiteSpace(req.AppName) && !haltedForSafety && !isCancelled())
+            {
+                var snap = ctx.UiaBridge.Snapshot(
+                    sid,
+                    req.AppName,
+                    req.AfterSnapshot.MaxDepth ?? 8,
+                    req.AfterSnapshot.MaxVisited ?? 2000,
+                    req.AfterSnapshot.InteractiveOnly ?? true,
+                    req.AfterSnapshot.OcrFallback ?? false,
+                    req.WindowId
+                );
+                responsePayload["afterSnapshot"] = SnapshotPayload(req.AppName, sid, snap);
+                responsePayload["totalMs"] = Math.Round(sw.Elapsed.TotalMilliseconds);
+            }
+
+            return RpcResponse.Success(req.Id, responsePayload);
         }
         finally
         {

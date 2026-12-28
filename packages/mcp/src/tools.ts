@@ -1,4 +1,5 @@
 import {
+  AfterSnapshotOptionsSchema,
   BatchActionSchema,
   resolveSkinPreset,
   SKIN_PRESETS,
@@ -400,6 +401,20 @@ export function createDefaultToolRegistry(): McpToolRegistry {
           default: true,
           description: 'Stop executing remaining steps immediately on first failure.',
         },
+        afterSnapshot: {
+          type: 'object',
+          description: 'Optional lock-atomic post-batch snapshot (requires appName).',
+          properties: {
+            mode: { type: 'string', enum: ['auto', 'compact', 'diff', 'topk', 'raw'] },
+            query: { type: 'string' },
+            topK: { type: 'integer' },
+            interactiveOnly: { type: 'boolean' },
+            maxDepth: { type: 'integer' },
+            ocrFallback: { type: 'boolean' },
+            viewportOnly: { type: 'boolean' },
+          },
+          additionalProperties: false,
+        },
         actions: {
           type: 'array',
           minItems: 1,
@@ -489,21 +504,83 @@ export function createDefaultToolRegistry(): McpToolRegistry {
       const windowId = typeof args.windowId === 'string' ? args.windowId : undefined;
       const waitMs = typeof args.waitMs === 'number' ? args.waitMs : undefined;
       const stopOnError = args.stopOnError !== false;
-      const res = await client.batch({ sessionId, appName, windowId, waitMs, actions, stopOnError });
+      const afterSnapshot =
+        args.afterSnapshot !== undefined
+          ? AfterSnapshotOptionsSchema.parse(args.afterSnapshot)
+          : undefined;
+      if (afterSnapshot && (!appName || !appName.trim())) {
+        throw new Error('afterSnapshot requires appName');
+      }
+
+      const res = await client.batch({
+        sessionId,
+        appName,
+        windowId,
+        waitMs,
+        actions,
+        stopOnError,
+        ...(afterSnapshot ? { afterSnapshot } : {}),
+      });
       const telemetry = optimizer.recordBatch(actions.length);
       const haltStep = Array.isArray(res.results)
         ? res.results.find((r) => !r.ok && isHaltDetail(r.detail))
         : undefined;
+
+      let optimizedAfter: Record<string, unknown> | undefined;
+      let latestTelemetry = telemetry;
+      if (afterSnapshot && res.afterSnapshot && !res.afterSnapshot.error) {
+        const aMode = (afterSnapshot.mode ?? 'auto') as SnapshotMode;
+        const aInteractiveOnly = afterSnapshot.interactiveOnly !== false;
+        const aMaxDepth = afterSnapshot.maxDepth ?? 8;
+        const aOcrFallback = Boolean(afterSnapshot.ocrFallback);
+        const aWindowId = windowId ?? res.afterSnapshot.windowId;
+        const aViewport =
+          afterSnapshot.viewportOnly && aInteractiveOnly && aMode !== 'topk'
+            ? res.afterSnapshot.windowBounds
+            : undefined;
+        const { optimization, telemetry: nextTelemetry } = optimizer.optimize({
+          sessionId,
+          appName: res.afterSnapshot.appName,
+          elements: res.afterSnapshot.elements,
+          mode: aMode,
+          query: afterSnapshot.query ?? '',
+          topK: afterSnapshot.topK ?? 8,
+          viewport: aViewport,
+          windowId: aWindowId,
+          interactiveOnly: aInteractiveOnly,
+          maxDepth: aMaxDepth,
+          ocrFallback: aOcrFallback,
+        });
+        latestTelemetry = nextTelemetry;
+        optimizedAfter = {
+          appName: res.afterSnapshot.appName,
+          ...(res.afterSnapshot.windowId ? { windowId: res.afterSnapshot.windowId } : {}),
+          mode: optimization.effectiveMode === 'diff' ? optimization.mode : optimization.effectiveMode,
+          count: optimization.keptCount,
+          dsl: optimization.dsl,
+          optimization: {
+            rawTokens: optimization.rawTokens,
+            optimizedTokens: optimization.optimizedTokens,
+            savedTokens: optimization.savedTokens,
+            savingsPct: optimization.savingsPct,
+          },
+        };
+      }
+
+      const payload: Record<string, unknown> = {
+        ...res,
+        ...(optimizedAfter ? { afterSnapshot: optimizedAfter } : {}),
+        telemetry: latestTelemetry,
+      };
       if (haltStep) {
         return {
-          ...res,
-          telemetry,
+          ...payload,
           halted: true,
           haltReason: haltStep.detail,
           retryable: false,
         };
       }
-      return { ...res, telemetry };
+      return payload;
     },
   });
 

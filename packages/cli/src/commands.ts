@@ -302,6 +302,11 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     printJson(await client.listApps());
     return true;
   }
+  if (sub === 'windows') {
+    if (!arg1) throw new Error('Usage: koff-pointer app windows <name>');
+    printJson(await client.listWindows(arg1));
+    return true;
+  }
   if (sub === 'launch') {
     if (!arg1) throw new Error('Usage: koff-pointer app launch <name>');
     printJson(await client.launchApp(arg1, true));

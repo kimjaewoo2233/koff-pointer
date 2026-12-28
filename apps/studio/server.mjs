@@ -388,16 +388,62 @@ export function createStudioServer(options = {}) {
         }
         if (pathname === '/api/batch' && req.method === 'POST') {
           const body = parseBody(StudioBatchRequestSchema, await readJsonBody(req));
+          const sessionId = body.sessionId ?? 'default';
           const data = await client.batch({
-            sessionId: body.sessionId ?? 'default',
+            sessionId,
             appName: body.appName,
             windowId: body.windowId,
             waitMs: body.waitMs,
             actions: body.actions,
             stopOnError: body.stopOnError !== false,
+            ...(body.afterSnapshot ? { afterSnapshot: body.afterSnapshot } : {}),
           });
-          const summary = optimizer.recordBatch(body.actions.length);
-          return sendJson(res, 200, { ok: true, ...data, telemetry: summary }, corsHeaders);
+          let summary = optimizer.recordBatch(body.actions.length);
+          let afterSnapshot;
+          if (body.afterSnapshot && data.afterSnapshot && !data.afterSnapshot.error) {
+            const aMode = body.afterSnapshot.mode ?? 'auto';
+            const aInteractiveOnly = body.afterSnapshot.interactiveOnly !== false;
+            const aMaxDepth = body.afterSnapshot.maxDepth ?? 8;
+            const aOcrFallback = Boolean(body.afterSnapshot.ocrFallback);
+            const aWindowId = body.windowId ?? data.afterSnapshot.windowId;
+            const aViewport =
+              body.afterSnapshot.viewportOnly && aInteractiveOnly && aMode !== 'topk'
+                ? data.afterSnapshot.windowBounds
+                : undefined;
+            const { optimization, telemetry } = optimizer.optimize({
+              sessionId,
+              appName: data.afterSnapshot.appName,
+              elements: data.afterSnapshot.elements,
+              mode: aMode,
+              query: body.afterSnapshot.query ?? '',
+              topK: body.afterSnapshot.topK ?? 8,
+              viewport: aViewport,
+              windowId: aWindowId,
+              interactiveOnly: aInteractiveOnly,
+              maxDepth: aMaxDepth,
+              ocrFallback: aOcrFallback,
+            });
+            summary = telemetry;
+            afterSnapshot = {
+              appName: data.afterSnapshot.appName,
+              ...(data.afterSnapshot.windowId ? { windowId: data.afterSnapshot.windowId } : {}),
+              mode: optimization.effectiveMode === 'diff' ? optimization.mode : optimization.effectiveMode,
+              count: optimization.keptCount,
+              dsl: optimization.dsl,
+              optimization: {
+                rawTokens: optimization.rawTokens,
+                optimizedTokens: optimization.optimizedTokens,
+                savedTokens: optimization.savedTokens,
+                savingsPct: optimization.savingsPct,
+              },
+            };
+          }
+          return sendJson(
+            res,
+            200,
+            { ok: true, ...data, ...(afterSnapshot ? { afterSnapshot } : {}), telemetry: summary },
+            corsHeaders,
+          );
         }
         if (pathname === '/api/telemetry' && req.method === 'GET') {
           return sendJson(res, 200, { ok: true, telemetry: optimizer.getTelemetry() }, corsHeaders);

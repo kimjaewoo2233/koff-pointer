@@ -27,7 +27,9 @@ public sealed record WaitForOutcome(
     string State,
     double ElapsedMs,
     int MatchedCount,
-    string? Reason
+    string? Reason,
+    string? MatchedRef = null,
+    BoundsDTO? MatchedBounds = null
 );
 
 public static class KeyboardKeyMap
@@ -131,6 +133,11 @@ public sealed class UiaBridge
         public IntPtr DwExtraInfo;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
@@ -138,6 +145,12 @@ public sealed class UiaBridge
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     private static readonly HashSet<string> InteractiveRoles = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -417,6 +430,81 @@ public sealed class UiaBridge
                  a.Y + a.Height < b.Y - 16 || a.Y > b.Y + b.Height + 16);
     }
 
+    public static bool TryParseWindowHandle(string? raw, out IntPtr hwnd)
+    {
+        hwnd = IntPtr.Zero;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        if (!long.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var val))
+        {
+            return false;
+        }
+        if (val <= 0) return false;
+        hwnd = new IntPtr(val);
+        return true;
+    }
+
+    private static List<int> ResolveMatchingPids(string appName)
+    {
+        var pids = new List<int>();
+        if (string.IsNullOrWhiteSpace(appName)) return pids;
+        var q = appName.Trim().ToLowerInvariant();
+        foreach (var p in Process.GetProcesses())
+        {
+            using (p)
+            {
+                try
+                {
+                    var pname = (p.ProcessName ?? string.Empty).ToLowerInvariant();
+                    var title = (p.MainWindowTitle ?? string.Empty).ToLowerInvariant();
+                    if (pname == q || title == q || pname.Contains(q) || title.Contains(q))
+                    {
+                        pids.Add(p.Id);
+                    }
+                }
+                catch { }
+            }
+        }
+        return pids;
+    }
+
+    public (List<AppWindowDTO> Windows, string? Error) ListWindows(string appName)
+    {
+        using var proc = ResolveTargetProcess(appName);
+        if (proc == null)
+        {
+            return (new List<AppWindowDTO>(), $"Running app not found: {appName}");
+        }
+        var safety = _safetyGuard.CheckAppAllowed(AppIdentity.FromProcess(proc), "list_windows");
+        if (!safety.Allowed)
+        {
+            return (new List<AppWindowDTO>(), safety.Reason ?? "blocked-by-safety-guard");
+        }
+        var pidSet = new HashSet<int>(ResolveMatchingPids(appName)) { proc.Id };
+        var windows = new List<AppWindowDTO>();
+
+        EnumWindows((hwnd, _) =>
+        {
+            if (!IsWindowVisible(hwnd)) return true;
+            GetWindowThreadProcessId(hwnd, out var pid);
+            if (!pidSet.Contains((int)pid)) return true;
+            if (!GetWindowRect(hwnd, out var rect)) return true;
+            var w = rect.Right - rect.Left;
+            var h = rect.Bottom - rect.Top;
+            if (w <= 10 || h <= 10) return true;
+            var len = GetWindowTextLength(hwnd);
+            var sb = new System.Text.StringBuilder(Math.Max(1, len + 1));
+            if (len > 0) GetWindowText(hwnd, sb, sb.Capacity);
+            windows.Add(new AppWindowDTO(
+                hwnd.ToInt64().ToString(),
+                sb.ToString(),
+                new BoundsDTO(rect.Left, rect.Top, w, h)
+            ));
+            return true;
+        }, IntPtr.Zero);
+
+        return (windows, null);
+    }
+
     public SnapshotOutcome Snapshot(
         string sessionId,
         string appName,
@@ -428,38 +516,86 @@ public sealed class UiaBridge
         bool updateLatestApp = true
     )
     {
-        using var proc = ResolveTargetProcess(appName);
-        if (proc == null)
-        {
-            return new SnapshotOutcome(
-                appName, null, null, null, new List<AxElementDTO>(),
-                false, 0, null, $"Running app not found: {appName}"
-            );
-        }
+        var trimmedPref = preferredWindowId?.Trim();
+        IntPtr targetHwnd = IntPtr.Zero;
+        int resolvedPid = 0;
 
-        var safety = _safetyGuard.CheckAppAllowed(AppIdentity.FromProcess(proc), "snapshot");
-        if (!safety.Allowed)
+        if (!string.IsNullOrEmpty(trimmedPref))
         {
-            return new SnapshotOutcome(
-                appName, proc.Id, null, null, new List<AxElementDTO>(),
-                false, 0, null, safety.Reason ?? "blocked-by-safety-guard"
-            );
+            if (!TryParseWindowHandle(trimmedPref, out var parsedHwnd) || !IsWindow(parsedHwnd))
+            {
+                return new SnapshotOutcome(
+                    appName, null, null, null, new List<AxElementDTO>(),
+                    false, 0, null, $"window-not-found: {trimmedPref}"
+                );
+            }
+            GetWindowThreadProcessId(parsedHwnd, out var ownerPid);
+            if (ownerPid == 0)
+            {
+                return new SnapshotOutcome(
+                    appName, null, null, null, new List<AxElementDTO>(),
+                    false, 0, null, $"window-not-found: {trimmedPref}"
+                );
+            }
+            if (!string.IsNullOrWhiteSpace(appName))
+            {
+                var matchingPids = new HashSet<int>(ResolveMatchingPids(appName));
+                if (!matchingPids.Contains((int)ownerPid))
+                {
+                    return new SnapshotOutcome(
+                        appName, null, null, null, new List<AxElementDTO>(),
+                        false, 0, null, $"window-not-found: {trimmedPref}"
+                    );
+                }
+            }
+            var pidSafety = _safetyGuard.CheckPidAllowed((int)ownerPid, "snapshot");
+            if (!pidSafety.Allowed)
+            {
+                return new SnapshotOutcome(
+                    appName, (int)ownerPid, null, null, new List<AxElementDTO>(),
+                    false, 0, null, pidSafety.Reason ?? "blocked-by-safety-guard"
+                );
+            }
+            targetHwnd = parsedHwnd;
+            resolvedPid = (int)ownerPid;
+        }
+        else
+        {
+            using var proc = ResolveTargetProcess(appName);
+            if (proc == null)
+            {
+                return new SnapshotOutcome(
+                    appName, null, null, null, new List<AxElementDTO>(),
+                    false, 0, null, $"Running app not found: {appName}"
+                );
+            }
+
+            var safety = _safetyGuard.CheckAppAllowed(AppIdentity.FromProcess(proc), "snapshot");
+            if (!safety.Allowed)
+            {
+                return new SnapshotOutcome(
+                    appName, proc.Id, null, null, new List<AxElementDTO>(),
+                    false, 0, null, safety.Reason ?? "blocked-by-safety-guard"
+                );
+            }
+            targetHwnd = proc.MainWindowHandle;
+            resolvedPid = proc.Id;
         }
 
         AutomationElement? root = null;
         try
         {
-            root = AutomationElement.FromHandle(proc.MainWindowHandle);
+            root = AutomationElement.FromHandle(targetHwnd);
         }
         catch (Exception ex)
         {
             return new SnapshotOutcome(
-                appName, proc.Id, null, null, new List<AxElementDTO>(),
+                appName, resolvedPid, null, null, new List<AxElementDTO>(),
                 false, 0, null, $"Failed to read UIA root: {ex.Message}"
             );
         }
 
-        var windowId = preferredWindowId ?? proc.MainWindowHandle.ToInt64().ToString();
+        var windowId = targetHwnd.ToInt64().ToString();
         var viewportBounds = BoundsOf(root);
         var visitCap = Math.Max(50, Math.Min(8000, maxVisited));
         var depthCap = Math.Max(1, Math.Min(24, maxDepth));
@@ -557,7 +693,7 @@ public sealed class UiaBridge
         string? ocrError = null;
         if (ocrFallback && results.Count < 5)
         {
-            var ocr = _ocrBridge.ExtractTextElements(proc.Id, windowId);
+            var ocr = _ocrBridge.ExtractTextElements(resolvedPid, windowId);
             if (ocr.Error != null)
             {
                 ocrError = ocr.Error;
@@ -572,7 +708,7 @@ public sealed class UiaBridge
         }
 
         return new SnapshotOutcome(
-            appName, proc.Id, windowId, viewportBounds, results,
+            appName, resolvedPid, windowId, viewportBounds, results,
             ocrUsed, ocrCount, ocrError, null
         );
     }
@@ -1056,7 +1192,10 @@ public sealed class UiaBridge
 
                 if (desired == "present" && matches.Count > 0)
                 {
-                    return new WaitForOutcome(true, "present", Math.Round(sw.Elapsed.TotalMilliseconds), matches.Count, null);
+                    return new WaitForOutcome(
+                        true, "present", Math.Round(sw.Elapsed.TotalMilliseconds),
+                        matches.Count, null, matches[0].Ref, matches[0].Bounds
+                    );
                 }
                 if (desired == "absent" && matches.Count == 0)
                 {
@@ -1072,7 +1211,11 @@ public sealed class UiaBridge
                     }));
                     if (baseline != null && sig != baseline)
                     {
-                        return new WaitForOutcome(true, "changed", Math.Round(sw.Elapsed.TotalMilliseconds), matches.Count, null);
+                        var first = matches.FirstOrDefault();
+                        return new WaitForOutcome(
+                            true, "changed", Math.Round(sw.Elapsed.TotalMilliseconds),
+                            matches.Count, null, first?.Ref, first?.Bounds
+                        );
                     }
                     baseline ??= sig;
                 }

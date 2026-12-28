@@ -175,9 +175,36 @@ private func preflightTargetAllowed(
     return ctx.axBridge.checkPointAllowed(x: Double(point.x), y: Double(point.y), action: action)
 }
 
+private func isSafetyOrHumanHalt(_ detail: String) -> Bool {
+    detail == "paused-by-human" ||
+    detail == "yielded-to-human" ||
+    detail == "blocked-secure-field" ||
+    detail == "blocked-secure-event-input" ||
+    detail == "focus-locked-by-other-session" ||
+    detail.hasPrefix("blocked-by-safety-guard")
+}
+
+private func snapshotPayload(appName: String, sessionId: String, snap: SnapshotOutcome) -> [String: Any] {
+    var payload: [String: Any] = [
+        "appName": appName,
+        "sessionId": sessionId,
+        "count": snap.elements.count,
+        "elements": snap.elements.map { jsonDict($0) },
+        "ocrFallbackUsed": snap.ocrFallbackUsed,
+        "ocrCount": snap.ocrCount
+    ]
+    if let pid = snap.appPid { payload["appPid"] = Int(pid) }
+    if let wid = snap.windowId { payload["windowId"] = wid }
+    if let wb = snap.windowBounds { payload["windowBounds"] = jsonDict(wb) }
+    if let oerr = snap.ocrError { payload["ocrError"] = oerr }
+    if let err = snap.error { payload["error"] = err }
+    return payload
+}
+
 /// Command Registry for atomic multi-step batch actions.
 final class BatchActionRegistry {
-    typealias ActionHandler = (BatchActionDTO, String, String?, String?, DaemonContext, @escaping () -> Bool) -> (ok: Bool, detail: String)
+    typealias StepOutcome = (ok: Bool, detail: String, extra: [String: Any]?)
+    typealias ActionHandler = (BatchActionDTO, String, String?, String?, DaemonContext, @escaping () -> Bool) -> StepOutcome
 
     private var handlers: [String: ActionHandler] = [:]
 
@@ -189,7 +216,7 @@ final class BatchActionRegistry {
         let registry = BatchActionRegistry()
 
         registry.register("move") { step, sid, _, _, ctx, _ in
-            guard let x = step.x, let y = step.y else { return (false, "missing x/y") }
+            guard let x = step.x, let y = step.y else { return (false, "missing x/y", nil) }
             animateAndWait(
                 compositor: ctx.compositor,
                 sessionId: sid,
@@ -198,7 +225,7 @@ final class BatchActionRegistry {
                 preset: step.preset,
                 label: step.label
             )
-            return (true, "moved (\(Int(x)),\(Int(y)))")
+            return (true, "moved (\(Int(x)),\(Int(y)))", nil)
         }
 
         registry.register("hover") { step, sid, batchApp, batchWindowId, ctx, _ in
@@ -212,7 +239,7 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref")
+                return (false, "missing coords/ref", nil)
             }
             animateAndWait(
                 compositor: ctx.compositor,
@@ -223,7 +250,7 @@ final class BatchActionRegistry {
                 label: step.label ?? step.ref ?? "hover"
             )
             ctx.compositor.triggerHighlight(sessionId: sid, bounds: resolved.bounds)
-            return (true, "hovered (\(Int(resolved.point.x)),\(Int(resolved.point.y)))")
+            return (true, "hovered (\(Int(resolved.point.x)),\(Int(resolved.point.y)))", nil)
         }
 
         registry.register("click") { step, sid, batchApp, batchWindowId, ctx, _ in
@@ -237,11 +264,11 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref")
+                return (false, "missing coords/ref", nil)
             }
             let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "click")
             if !guardRes.allowed {
-                return (false, guardRes.reason ?? "blocked-by-safety-guard")
+                return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
             }
             animateAndWait(
                 compositor: ctx.compositor,
@@ -262,7 +289,7 @@ final class BatchActionRegistry {
                 ref: step.ref,
                 mode: step.mode
             )
-            return (clickRes.clicked, clickRes.method)
+            return (clickRes.clicked, clickRes.method, nil)
         }
 
         registry.register("double_click") { step, sid, batchApp, batchWindowId, ctx, _ in
@@ -276,11 +303,11 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref")
+                return (false, "missing coords/ref", nil)
             }
             let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "double_click")
             if !guardRes.allowed {
-                return (false, guardRes.reason ?? "blocked-by-safety-guard")
+                return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
             }
             animateAndWait(
                 compositor: ctx.compositor,
@@ -301,7 +328,7 @@ final class BatchActionRegistry {
                 ref: step.ref,
                 mode: step.mode
             )
-            return (res.clicked, res.method)
+            return (res.clicked, res.method, nil)
         }
 
         registry.register("right_click") { step, sid, batchApp, batchWindowId, ctx, _ in
@@ -315,11 +342,11 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref")
+                return (false, "missing coords/ref", nil)
             }
             let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "right_click")
             if !guardRes.allowed {
-                return (false, guardRes.reason ?? "blocked-by-safety-guard")
+                return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
             }
             animateAndWait(
                 compositor: ctx.compositor,
@@ -340,7 +367,7 @@ final class BatchActionRegistry {
                 ref: step.ref,
                 mode: step.mode
             )
-            return (res.clicked, res.method)
+            return (res.clicked, res.method, nil)
         }
 
         registry.register("scroll") { step, sid, batchApp, batchWindowId, ctx, _ in
@@ -348,7 +375,7 @@ final class BatchActionRegistry {
             let dx = step.dx ?? 0.0
             let dy = step.dy ?? 0.0
             if dx == 0.0 && dy == 0.0 {
-                return (false, "missing dx/dy")
+                return (false, "missing dx/dy", nil)
             }
             var sx: Double? = step.x
             var sy: Double? = step.y
@@ -357,7 +384,7 @@ final class BatchActionRegistry {
                 sy = Double(resolved.point.y)
                 let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "scroll")
                 if !guardRes.allowed {
-                    return (false, guardRes.reason ?? "blocked-by-safety-guard")
+                    return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
                 }
                 animateAndWait(
                     compositor: ctx.compositor,
@@ -369,7 +396,7 @@ final class BatchActionRegistry {
                 )
                 ctx.compositor.triggerHighlight(sessionId: sid, bounds: resolved.bounds)
             }
-            return ctx.axBridge.performScroll(
+            let res = ctx.axBridge.performScroll(
                 sessionId: sid,
                 appName: app,
                 windowId: batchWindowId,
@@ -381,18 +408,19 @@ final class BatchActionRegistry {
                 steps: step.steps ?? 6,
                 mode: step.mode
             )
+            return (res.ok, res.detail, nil)
         }
 
         registry.register("drag") { step, sid, batchApp, batchWindowId, ctx, _ in
             let app = step.appName ?? batchApp
             guard let from = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.fromX, y: step.fromY, ref: step.fromRef),
                   let to = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.toX, y: step.toY, ref: step.toRef) else {
-                return (false, "missing drag from/to")
+                return (false, "missing drag from/to", nil)
             }
             let g1 = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.fromRef, point: from.point, action: "drag-start")
-            if !g1.allowed { return (false, g1.reason ?? "blocked-by-safety-guard") }
+            if !g1.allowed { return (false, g1.reason ?? "blocked-by-safety-guard", nil) }
             let g2 = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.toRef, point: to.point, action: "drag-end")
-            if !g2.allowed { return (false, g2.reason ?? "blocked-by-safety-guard") }
+            if !g2.allowed { return (false, g2.reason ?? "blocked-by-safety-guard", nil) }
 
             animateAndWait(compositor: ctx.compositor, sessionId: sid, target: from.point, targetWidth: from.width, preset: step.preset, label: step.label ?? "드래그")
             ctx.compositor.triggerHighlight(sessionId: sid, bounds: from.bounds)
@@ -401,25 +429,25 @@ final class BatchActionRegistry {
                 animateAndWait(compositor: ctx.compositor, sessionId: sid, target: to.point, targetWidth: to.width, preset: .instant, label: step.label ?? "드롭")
                 ctx.compositor.triggerHighlight(sessionId: sid, bounds: to.bounds)
             }
-            return res
+            return (res.ok, res.detail, nil)
         }
 
         registry.register("type") { step, sid, batchApp, batchWindowId, ctx, _ in
-            guard let text = step.text else { return (false, "missing text") }
+            guard let text = step.text else { return (false, "missing text", nil) }
             let res = ctx.axBridge.typeText(sessionId: sid, ref: step.ref, text: text, appName: step.appName ?? batchApp, windowId: batchWindowId)
-            return (res.typed, res.typed ? "typed \(text.count) chars" : (res.reason ?? "type failed"))
+            return (res.typed, res.typed ? "typed \(text.count) chars" : (res.reason ?? "type failed"), nil)
         }
 
         registry.register("key") { step, sid, _, _, ctx, _ in
-            guard let key = step.key else { return (false, "missing key") }
+            guard let key = step.key else { return (false, "missing key", nil) }
             let res = ctx.axBridge.pressKey(key: key, modifiers: step.modifiers ?? [], sessionId: sid)
-            return (res.pressed, res.pressed ? "key \(key)" : (res.reason ?? "key failed"))
+            return (res.pressed, res.pressed ? "key \(key)" : (res.reason ?? "key failed"), nil)
         }
 
         registry.register("wait") { step, _, _, _, _, _ in
             let clampedMs = max(0.0, min(5000.0, step.ms ?? 100.0))
             usleep(useconds_t(clampedMs * 1000.0))
-            return (true, "waited \(Int(clampedMs))ms")
+            return (true, "waited \(Int(clampedMs))ms", nil)
         }
 
         registry.register("wait_for") { step, sid, batchApp, batchWindowId, ctx, isCancelled in
@@ -436,9 +464,12 @@ final class BatchActionRegistry {
                 isCancelled: isCancelled
             )
             if outcome.satisfied {
-                return (true, "wait_for \(outcome.state) in \(Int(outcome.elapsedMs))ms (\(outcome.matchedCount))")
+                var extra: [String: Any] = [:]
+                if let mref = outcome.matchedRef { extra["matchedRef"] = mref }
+                if let mb = outcome.matchedBounds { extra["matchedBounds"] = jsonDict(mb) }
+                return (true, "wait_for \(outcome.state) in \(Int(outcome.elapsedMs))ms (\(outcome.matchedCount))", extra.isEmpty ? nil : extra)
             }
-            return (false, outcome.reason ?? "timeout")
+            return (false, outcome.reason ?? "timeout", nil)
         }
 
         return registry
@@ -447,6 +478,9 @@ final class BatchActionRegistry {
     func executeBatch(req: RpcRequest, sessionId sid: String, context: DaemonContext, isCancelled: @escaping () -> Bool) -> RpcResponse {
         guard let actions = req.actions, !actions.isEmpty else {
             return .failure(id: req.id, "Missing or empty actions array")
+        }
+        if req.afterSnapshot != nil && (req.appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            return .failure(id: req.id, "afterSnapshot requires appName")
         }
 
         let stopOnError = req.stopOnError ?? true
@@ -458,7 +492,8 @@ final class BatchActionRegistry {
         let sumWaitForMs = actions.reduce(0.0) { acc, s in
             acc + (s.action.lowercased() == "wait_for" ? max(100.0, min(15_000.0, s.timeoutMs ?? 5000.0)) : 0.0)
         }
-        let dynamicTtl = max(15.0, Double(actions.count) * 4.0 + sumWaitMs / 1000.0 + sumWaitForMs / 1000.0 + 5.0)
+        let afterBudgetSec = req.afterSnapshot.map { ($0.ocrFallback == true) ? 6.0 : 4.0 } ?? 0.0
+        let dynamicTtl = max(15.0, Double(actions.count) * 4.0 + sumWaitMs / 1000.0 + sumWaitForMs / 1000.0 + afterBudgetSec + 5.0)
 
         if let appName = req.appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let lockRes = context.coordinator.locks.acquire(
@@ -489,36 +524,69 @@ final class BatchActionRegistry {
         var results: [[String: Any]] = []
         var succeeded = 0
         var failed = 0
+        var haltedForSafety = false
 
         for (index, step) in actions.enumerated() {
             if isCancelled() { break }
             let kind = step.action.lowercased()
-            let outcome: (ok: Bool, detail: String)
+            let outcome: StepOutcome
             if let handler = handlers[kind] {
                 outcome = handler(step, sid, req.appName, req.windowId, context, isCancelled)
             } else {
-                outcome = (false, "unknown action: \(kind)")
+                outcome = (false, "unknown action: \(kind)", nil)
             }
 
-            if outcome.ok { succeeded += 1 } else { failed += 1 }
-            results.append([
+            if outcome.ok {
+                succeeded += 1
+            } else {
+                failed += 1
+                if isSafetyOrHumanHalt(outcome.detail) {
+                    haltedForSafety = true
+                }
+            }
+            var row: [String: Any] = [
                 "index": index,
                 "action": kind,
                 "ok": outcome.ok,
                 "detail": outcome.detail
-            ])
+            ]
+            if let extra = outcome.extra {
+                for (k, v) in extra {
+                    row[k] = v
+                }
+            }
+            results.append(row)
             if !outcome.ok && stopOnError { break }
         }
 
-        let totalMs = round((CACurrentMediaTime() - started) * 1000.0)
-        return .success(id: req.id, [
+        var responsePayload: [String: Any] = [
             "sessionId": sid,
             "total": actions.count,
             "succeeded": succeeded,
             "failed": failed,
-            "totalMs": totalMs,
+            "totalMs": round((CACurrentMediaTime() - started) * 1000.0),
             "results": results
-        ])
+        ]
+
+        // Lock-atomic afterSnapshot (executed BEFORE defer releases lock; skipped on safety/human halt)
+        if let afterSpec = req.afterSnapshot,
+           let appName = req.appName,
+           !haltedForSafety,
+           !isCancelled() {
+            let snap = context.axBridge.snapshot(
+                sessionId: sid,
+                appName: appName,
+                maxDepth: afterSpec.maxDepth ?? 8,
+                maxVisited: afterSpec.maxVisited ?? 2000,
+                interactiveOnly: afterSpec.interactiveOnly ?? true,
+                ocrFallback: afterSpec.ocrFallback ?? false,
+                preferredWindowId: req.windowId
+            )
+            responsePayload["afterSnapshot"] = snapshotPayload(appName: appName, sessionId: sid, snap: snap)
+        }
+
+        responsePayload["totalMs"] = round((CACurrentMediaTime() - started) * 1000.0)
+        return .success(id: req.id, responsePayload)
     }
 }
 
@@ -758,13 +826,30 @@ public final class RpcRouter {
                 maxDepth: req.maxDepth ?? 16,
                 isCancelled: isCancelled
             )
-            return .success(id: req.id, [
+            var payload: [String: Any] = [
                 "sessionId": sid,
                 "satisfied": outcome.satisfied,
                 "state": outcome.state,
                 "elapsedMs": outcome.elapsedMs,
                 "matchedCount": outcome.matchedCount,
                 "reason": outcome.reason ?? ""
+            ]
+            if let mref = outcome.matchedRef { payload["matchedRef"] = mref }
+            if let mb = outcome.matchedBounds { payload["matchedBounds"] = jsonDict(mb) }
+            return .success(id: req.id, payload)
+        }
+
+        router.register("list_windows") { req, _, ctx, _ in
+            guard let name = req.appName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(id: req.id, "Missing appName")
+            }
+            let res = ctx.axBridge.listWindows(appName: name)
+            if let err = res.error {
+                return .failure(id: req.id, err)
+            }
+            return .success(id: req.id, [
+                "appName": name,
+                "windows": res.windows.map { jsonDict($0) }
             ])
         }
 

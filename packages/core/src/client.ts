@@ -5,7 +5,9 @@ import {
   type EnsureDaemonResult,
 } from './daemon-launcher.js';
 import {
+  type AfterSnapshotOptions,
   type AgentPauseState,
+  type AppWindowInfo,
   type BatchAction,
   type BatchResult,
   type CursorSkin,
@@ -18,6 +20,31 @@ import {
   type WaitForResult,
   type WindowLock,
 } from './schema.js';
+
+export function computeBatchTimeoutMs(params: {
+  actions: BatchAction[];
+  waitMs?: number;
+  afterSnapshot?: AfterSnapshotOptions;
+}): number {
+  const sumWaitMs = params.actions.reduce(
+    (acc, a) => acc + (a.action === 'wait' ? (a.ms ?? 100) : 0),
+    0,
+  );
+  const sumWaitForMs = params.actions.reduce(
+    (acc, a) => acc + (a.action === 'wait_for' ? (a.timeoutMs ?? 5000) : 0),
+    0,
+  );
+  const lockWaitMs = params.waitMs ?? 0;
+  const afterBudgetMs = params.afterSnapshot
+    ? params.afterSnapshot.ocrFallback
+      ? 4000
+      : 3000
+    : 0;
+  return Math.max(
+    12_000,
+    params.actions.length * 4000 + sumWaitMs + sumWaitForMs + lockWaitMs + afterBudgetMs + 3000,
+  );
+}
 
 interface RpcEnvelope<T> {
   id?: string;
@@ -173,6 +200,7 @@ export class KoffPointerClient {
   hover(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     x?: number;
     y?: number;
     ref?: string;
@@ -186,6 +214,7 @@ export class KoffPointerClient {
   click(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     x?: number;
     y?: number;
     ref?: string;
@@ -200,6 +229,7 @@ export class KoffPointerClient {
   doubleClick(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     x?: number;
     y?: number;
     ref?: string;
@@ -213,6 +243,7 @@ export class KoffPointerClient {
   rightClick(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     x?: number;
     y?: number;
     ref?: string;
@@ -226,6 +257,7 @@ export class KoffPointerClient {
   scroll(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     x?: number;
     y?: number;
     ref?: string;
@@ -242,6 +274,7 @@ export class KoffPointerClient {
   drag(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     fromX?: number;
     fromY?: number;
     fromRef?: string;
@@ -259,6 +292,7 @@ export class KoffPointerClient {
   waitFor(params: {
     sessionId?: string;
     appName?: string;
+    windowId?: string;
     query?: string;
     role?: string;
     state?: 'present' | 'absent' | 'changed';
@@ -279,6 +313,13 @@ export class KoffPointerClient {
 
   listApps(): Promise<{ apps: RunningApp[] }> {
     return this.call<{ apps: RunningApp[] }>({ cmd: 'list_apps' }, 4000);
+  }
+
+  listWindows(appName: string): Promise<{ appName: string; windows: AppWindowInfo[] }> {
+    return this.call<{ appName: string; windows: AppWindowInfo[] }>(
+      { cmd: 'list_windows', appName },
+      4000,
+    );
   }
 
   launchApp(appName: string, activate = true): Promise<{ launched: boolean; appName: string }> {
@@ -303,8 +344,14 @@ export class KoffPointerClient {
     );
   }
 
-  typeText(text: string, ref?: string, sessionId = 'default', appName?: string): Promise<{ typed: boolean; reason?: string }> {
-    return this.call({ cmd: 'type_text', text, ref, sessionId, appName });
+  typeText(
+    text: string,
+    ref?: string,
+    sessionId = 'default',
+    appName?: string,
+    windowId?: string,
+  ): Promise<{ typed: boolean; reason?: string }> {
+    return this.call({ cmd: 'type_text', text, ref, sessionId, appName, windowId });
   }
 
   pressKey(key: string, modifiers: string[] = [], sessionId = 'default'): Promise<{ pressed: boolean; reason?: string }> {
@@ -351,20 +398,9 @@ export class KoffPointerClient {
     waitMs?: number;
     actions: BatchAction[];
     stopOnError?: boolean;
+    afterSnapshot?: AfterSnapshotOptions;
   }): Promise<BatchResult> {
-    const sumWaitMs = params.actions.reduce(
-      (acc, a) => acc + (a.action === 'wait' ? (a.ms ?? 100) : 0),
-      0,
-    );
-    const sumWaitForMs = params.actions.reduce(
-      (acc, a) => acc + (a.action === 'wait_for' ? (a.timeoutMs ?? 5000) : 0),
-      0,
-    );
-    const lockWaitMs = params.waitMs ?? 0;
-    const timeoutMs = Math.max(
-      12_000,
-      params.actions.length * 4000 + sumWaitMs + sumWaitForMs + lockWaitMs + 3000,
-    );
+    const timeoutMs = computeBatchTimeoutMs(params);
     return this.call<BatchResult>({ cmd: 'batch', ...params }, timeoutMs);
   }
 }

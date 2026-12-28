@@ -154,6 +154,29 @@ public struct CursorSnapshotDTO: Codable {
     public let skin: CursorSkin
 }
 
+public struct AppWindowDTO: Codable {
+    public let windowId: String
+    public let title: String
+    public let bounds: BoundsDTO
+
+    public init(windowId: String, title: String, bounds: BoundsDTO) {
+        self.windowId = windowId
+        self.title = title
+        self.bounds = bounds
+    }
+}
+
+public struct AfterSnapshotRequestDTO: Decodable {
+    public let mode: String?
+    public let query: String?
+    public let topK: Int?
+    public let interactiveOnly: Bool?
+    public let maxDepth: Int?
+    public let maxVisited: Int?
+    public let ocrFallback: Bool?
+    public let viewportOnly: Bool?
+}
+
 public struct RunningAppDTO: Codable {
     public let name: String
     public let bundleId: String
@@ -252,6 +275,7 @@ public struct RpcRequest: Decodable {
     public let actions: [BatchActionDTO]?
     public let stopOnError: Bool?
     public let paused: Bool?
+    public let afterSnapshot: AfterSnapshotRequestDTO?
 }
 
 public struct RpcResponse: Encodable {

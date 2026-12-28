@@ -104,13 +104,16 @@ internal static class Program
         scheduler.Release("Edge", null, "s1", exactScopeOnly: true);
         AssertTrue(scheduler.ListLocks().Exists(l => l.AppKey == "edge#w1"), "edge#w1 preserved");
 
-        // Dynamic batch TTL sums wait + wait_for
+        // Dynamic batch TTL sums wait + wait_for + afterSnapshot budget
         var ttl = RpcRouter.ComputeBatchTtlSec(new[]
         {
             new BatchActionDTO { Action = "wait", Ms = 3000 },
             new BatchActionDTO { Action = "wait_for", TimeoutMs = 10000 },
         });
         AssertTrue(ttl >= 26.0, $"dynamic TTL includes wait/wait_for: {ttl}");
+        var ttlAfter = RpcRouter.ComputeBatchTtlSec(new[] { new BatchActionDTO { Action = "wait", Ms = 100 } }, hasAfterSnapshot: true, afterOcr: false);
+        var ttlAfterOcr = RpcRouter.ComputeBatchTtlSec(new[] { new BatchActionDTO { Action = "wait", Ms = 100 } }, hasAfterSnapshot: true, afterOcr: true);
+        AssertTrue(ttlAfter >= 15.0 && ttlAfterOcr >= ttlAfter, "afterSnapshot TTL budget monotonic");
     }
 
     private static void TestHumanTakeoverRefCount()
@@ -199,6 +202,36 @@ internal static class Program
         var resp = router.Dispatch(req);
         AssertTrue(resp.Ok, "preflight returns structured ok");
         AssertEqual(comp.ListCursors()[0].X, startX, "cursor did not move on blocked target");
+
+        // Fail-closed windowId parsing and snapshot rejection
+        AssertTrue(!UiaBridge.TryParseWindowHandle("not-a-handle", out _), "reject non-numeric hwnd");
+        AssertTrue(!UiaBridge.TryParseWindowHandle("0", out _), "reject zero hwnd");
+        AssertTrue(!UiaBridge.TryParseWindowHandle("-5", out _), "reject negative hwnd");
+        AssertTrue(UiaBridge.TryParseWindowHandle("123456", out var parsedHwnd) && parsedHwnd == new IntPtr(123456), "parse valid hwnd");
+        var missingWin = uia.Snapshot("s1", "notepad", preferredWindowId: "999999999");
+        AssertTrue(missingWin.Error != null && missingWin.Error.Contains("window-not-found"), $"fail-closed window-not-found: {missingWin.Error}");
+
+        // Batch rejects afterSnapshot without appName and omits afterSnapshot when paused
+        var noAppBatch = router.Dispatch(new RpcRequest
+        {
+            Id = "ab1",
+            Cmd = "batch",
+            Actions = new List<BatchActionDTO> { new() { Action = "wait", Ms = 10 } },
+            AfterSnapshot = new AfterSnapshotRequestDTO { Mode = "auto" },
+        });
+        AssertTrue(!noAppBatch.Ok && (noAppBatch.Error ?? "").Contains("afterSnapshot requires appName"), "afterSnapshot requires appName");
+
+        coord.Takeover.SetPaused(true);
+        var pausedBatch = router.Dispatch(new RpcRequest
+        {
+            Id = "ab2",
+            Cmd = "batch",
+            AppName = "notepad",
+            Actions = new List<BatchActionDTO> { new() { Action = "type", Text = "hi" } },
+            AfterSnapshot = new AfterSnapshotRequestDTO { Mode = "auto" },
+        });
+        AssertTrue(pausedBatch.Ok && (pausedBatch.Data == null || !pausedBatch.Data.ContainsKey("afterSnapshot")), "afterSnapshot omitted on paused halt");
+        coord.Takeover.SetPaused(false);
     }
 
     private static void TestCursorRendererSvgAndOverlayEviction()

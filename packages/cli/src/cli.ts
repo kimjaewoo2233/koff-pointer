@@ -22,6 +22,7 @@ Commands:
   session pause
   session resume
   app list
+  app windows <name>
   app launch <name>
   app snapshot <name> [--session <id>] [--all] [--ocr] [--window-id <wid>] [--depth <N>] [--max-visited <N>] [--format <json|auto|compact|diff|topk|raw>] [--query <q>] [--k <N>]
   app click <name> <@eN|@vN> [--session <id>]

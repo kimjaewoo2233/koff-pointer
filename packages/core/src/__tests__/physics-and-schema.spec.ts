@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   BatchActionSchema,
+  computeBatchTimeoutMs,
   computeFittsDurationMs,
   CursorSkinSchema,
   generateHumanPath,
@@ -89,6 +90,33 @@ describe('koff-pointer physics, skin presets & v0.4 schemas', () => {
     expect(() =>
       StudioBatchRequestSchema.parse({ actions: [{ action: 'wait_for', maxDepth: 30 }] }),
     ).toThrow();
+    expect(() =>
+      StudioBatchRequestSchema.parse({
+        actions: [{ action: 'wait', ms: 10 }],
+        afterSnapshot: { mode: 'auto' },
+      }),
+    ).toThrow(/afterSnapshot requires appName/i);
+    expect(
+      StudioBatchRequestSchema.parse({
+        appName: 'TextEdit',
+        actions: [{ action: 'wait', ms: 10 }],
+        afterSnapshot: { mode: 'auto' },
+      }).afterSnapshot?.mode,
+    ).toBe('auto');
+
+    const baseTimeout = computeBatchTimeoutMs({
+      actions: [{ action: 'wait', ms: 100 }, { action: 'wait', ms: 100 }, { action: 'wait', ms: 100 }],
+    });
+    const afterTimeout = computeBatchTimeoutMs({
+      actions: [{ action: 'wait', ms: 100 }, { action: 'wait', ms: 100 }, { action: 'wait', ms: 100 }],
+      afterSnapshot: { mode: 'auto' },
+    });
+    const ocrAfterTimeout = computeBatchTimeoutMs({
+      actions: [{ action: 'wait', ms: 100 }, { action: 'wait', ms: 100 }, { action: 'wait', ms: 100 }],
+      afterSnapshot: { mode: 'auto', ocrFallback: true },
+    });
+    expect(afterTimeout - baseTimeout).toBe(3000);
+    expect(ocrAfterTimeout - baseTimeout).toBe(4000);
   });
 
   it('keeps all package versions aligned to 0.5.1', () => {

@@ -386,6 +386,27 @@ export interface BatchStepResult {
   action: string;
   ok: boolean;
   detail: string;
+  matchedRef?: string;
+  matchedBounds?: AxBounds;
+}
+
+export const AfterSnapshotOptionsSchema = z.object({
+  mode: z.enum(['auto', 'compact', 'diff', 'topk', 'raw']).optional(),
+  query: z.string().optional(),
+  topK: z.number().int().min(1).max(50).optional(),
+  interactiveOnly: z.boolean().optional(),
+  maxDepth: z.number().int().min(1).max(24).optional(),
+  maxVisited: z.number().int().min(50).max(8000).optional(),
+  ocrFallback: z.boolean().optional(),
+  viewportOnly: z.boolean().optional(),
+});
+export type AfterSnapshotOptions = z.infer<typeof AfterSnapshotOptionsSchema>;
+
+export interface AppWindowInfo {
+  windowId: string;
+  title: string;
+  bounds: AxBounds;
+  isFocused?: boolean;
 }
 
 export interface BatchResult {
@@ -395,6 +416,7 @@ export interface BatchResult {
   failed: number;
   totalMs: number;
   results: BatchStepResult[];
+  afterSnapshot?: SnapshotResult & { error?: string };
 }
 
 export interface DaemonStatus {
@@ -457,6 +479,8 @@ export interface WaitForResult {
   elapsedMs: number;
   matchedCount: number;
   reason: string;
+  matchedRef?: string;
+  matchedBounds?: AxBounds;
 }
 
 // Studio HTTP request validation schemas (browser-safe, shared with apps/studio/server.mjs)
@@ -538,11 +562,21 @@ export const StudioLockReleaseRequestSchema = z.object({
   windowId: z.string().optional(),
 });
 
-export const StudioBatchRequestSchema = z.object({
-  sessionId: z.string().max(64).optional(),
-  appName: z.string().optional(),
-  windowId: z.string().optional(),
-  waitMs: z.number().finite().min(0).max(10000).optional(),
-  stopOnError: z.boolean().optional(),
-  actions: z.array(BatchActionSchema).min(1),
-});
+export const StudioBatchRequestSchema = z
+  .object({
+    sessionId: z.string().max(64).optional(),
+    appName: z.string().optional(),
+    windowId: z.string().optional(),
+    waitMs: z.number().finite().min(0).max(10000).optional(),
+    stopOnError: z.boolean().optional(),
+    actions: z.array(BatchActionSchema).min(1),
+    afterSnapshot: AfterSnapshotOptionsSchema.optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.afterSnapshot && (!val.appName || !val.appName.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'afterSnapshot requires appName',
+      });
+    }
+  });
