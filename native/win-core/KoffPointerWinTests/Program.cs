@@ -110,6 +110,14 @@ internal static class Program
             g.FlushAudit();
             var content = File.ReadAllText(logFile);
             AssertTrue(content.Contains("[REDACTED:12 chars]"), "audit redacted");
+
+            for (var i = 0; i < 25; i++)
+            {
+                g.RecordAudit("click", "s1", $"@e{i}", "ok");
+            }
+            g.FlushAudit();
+            var lines = File.ReadAllLines(logFile);
+            AssertEqual(lines.Length, 26, "all burst audit entries flushed deterministically");
         }
         finally
         {

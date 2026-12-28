@@ -49,12 +49,14 @@ public sealed class SafetyGuard
         "credentialuibroker",
     ];
 
+    private readonly record struct AuditWorkItem(string? Line, ManualResetEventSlim? FlushBarrier);
+
     private const long MaxAuditBytes = 10L * 1024L * 1024L;
     private readonly string[] _denyRules;
     private readonly string? _auditLogPath;
     private readonly bool _allowSecureInput;
     private readonly object _auditWriteLock = new();
-    private readonly BlockingCollection<string> _auditQueue = new();
+    private readonly BlockingCollection<AuditWorkItem> _auditQueue = new();
     private readonly Thread? _auditThread;
 
     public bool AllowSecureInput => _allowSecureInput;
@@ -241,7 +243,7 @@ public sealed class SafetyGuard
         var line = JsonSerializer.Serialize(entry, WireJson.Options) + "\n";
         try
         {
-            _auditQueue.TryAdd(line);
+            _auditQueue.TryAdd(new AuditWorkItem(line, null));
         }
         catch
         {
@@ -252,9 +254,46 @@ public sealed class SafetyGuard
     public void FlushAudit()
     {
         if (_auditLogPath == null) return;
-        while (_auditQueue.TryTake(out var line))
+
+        if (_auditThread != null && _auditThread.IsAlive && !_auditQueue.IsAddingCompleted)
         {
-            AppendSecurely(_auditLogPath, line);
+            using var barrier = new ManualResetEventSlim(false);
+            try
+            {
+                if (_auditQueue.TryAdd(new AuditWorkItem(null, barrier)) && barrier.Wait(5000))
+                {
+                    return;
+                }
+            }
+            catch
+            {
+                // fall back to synchronous lock-protected drain below
+            }
+        }
+
+        lock (_auditWriteLock)
+        {
+            while (_auditQueue.TryTake(out var item))
+            {
+                if (item.Line != null)
+                {
+                    AppendSecurely(_auditLogPath, item.Line);
+                }
+                SignalBarrier(item.FlushBarrier);
+            }
+        }
+    }
+
+    private static void SignalBarrier(ManualResetEventSlim? barrier)
+    {
+        if (barrier == null) return;
+        try
+        {
+            barrier.Set();
+        }
+        catch (ObjectDisposedException)
+        {
+            // waiter already timed out and disposed the barrier
         }
     }
 
@@ -262,12 +301,13 @@ public sealed class SafetyGuard
     {
         try
         {
-            foreach (var line in _auditQueue.GetConsumingEnumerable())
+            foreach (var item in _auditQueue.GetConsumingEnumerable())
             {
-                if (_auditLogPath != null)
+                if (item.Line != null && _auditLogPath != null)
                 {
-                    AppendSecurely(_auditLogPath, line);
+                    AppendSecurely(_auditLogPath, item.Line);
                 }
+                SignalBarrier(item.FlushBarrier);
             }
         }
         catch
@@ -302,7 +342,7 @@ public sealed class SafetyGuard
                 }
 
                 var isNew = !File.Exists(full);
-                using (var fs = new FileStream(full, FileMode.Append, FileAccess.Write, FileShare.Read))
+                using (var fs = new FileStream(full, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
                 {
                     var bytes = Encoding.UTF8.GetBytes(line);
                     fs.Write(bytes, 0, bytes.Length);
