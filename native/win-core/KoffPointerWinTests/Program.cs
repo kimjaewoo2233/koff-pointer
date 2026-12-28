@@ -126,15 +126,16 @@ internal static class Program
         mon.EndSyntheticInput();
         AssertTrue(!mon.IsSyntheticInputActive(), "depth 0");
 
-        mon.RecordSample(100, 100, 10.0);
-        mon.RecordSample(115, 100, 10.1);
-        AssertTrue(!mon.State(1.25, 10.2).HumanActive, "15px < 24px");
-        mon.RecordSample(130, 100, 10.3);
-        var active = mon.State(1.25, 10.4);
+        var mon2 = new HumanTakeoverMonitor(new Dictionary<string, string?>());
+        mon2.RecordSample(100, 100, 10.0);
+        mon2.RecordSample(115, 100, 10.1);
+        AssertTrue(!mon2.State(1.25, 10.2).HumanActive, "15px < 24px");
+        mon2.RecordSample(130, 100, 10.3);
+        var active = mon2.State(1.25, 10.4);
         AssertTrue(!active.Paused && active.HumanActive, "independent humanActive");
-        AssertTrue(mon.ShouldBlockAgentInput(1.25, 10.4), "shouldBlockAgentInput true");
-        mon.SetPaused(true);
-        var paused = mon.State(1.25, 20.0);
+        AssertTrue(mon2.ShouldBlockAgentInput(1.25, 10.4), "shouldBlockAgentInput true");
+        mon2.SetPaused(true);
+        var paused = mon2.State(1.25, 20.0);
         AssertTrue(paused.Paused && !paused.HumanActive, "independent paused after hold");
 
         var custom = new HumanTakeoverMonitor(new Dictionary<string, string?> { ["KOFF_POINTER_TAKEOVER_PX"] = "50" });
