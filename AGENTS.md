@@ -1,6 +1,6 @@
 # AGENTS.md — `koff-pointer` Domain & Agent Onboarding Guide
 
-`koff-pointer` (`v0.5.0`) is a **cross-platform (macOS 14+ & Windows 10/11)** desktop agent runtime featuring **120Hz human-like virtual cursors**, **zero-physical-cursor Accessibility/UI Automation control**, **window-scoped multi-session locks**, and **~20× fewer LLM tokens** (`95.1%` reduction vs. tuned `agent-desktop v1.4.1` on the 3-app benchmark; see [docs/BENCHMARK.md](./docs/BENCHMARK.md)).
+`koff-pointer` (`v0.5.1`) is a **cross-platform (macOS 14+ & Windows 10/11)** desktop agent runtime featuring **120Hz human-like virtual cursors**, **zero-physical-cursor Accessibility/UI Automation control**, **window-scoped multi-session locks**, and **~20× fewer LLM tokens** (`95.1%` reduction vs. tuned `agent-desktop v1.4.1` on the 3-app benchmark; see [docs/BENCHMARK.md](./docs/BENCHMARK.md)).
 
 This file is structured for autonomous AI coding agents (**Codex**, **Antigravity**, **Cursor**, **Claude Code**) to understand the repository, install the runtime, register MCP + `SKILL.md`, and operate desktop apps safely with minimal tokens.
 

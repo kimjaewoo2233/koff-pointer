@@ -1,0 +1,273 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import * as path from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { estimateTokens, SnapshotOptimizer, type KoffPointerClient } from '@koff-pointer/core';
+import { createMcpHandler, PROTOCOL_VERSION, SERVER_INFO } from '../server.js';
+import { createDefaultToolRegistry, extractHaltReasonFromError, isHaltDetail } from '../tools.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SERVER_ENTRY = path.resolve(__dirname, '../server.js');
+
+function createMockClient(overrides: Partial<Record<string, unknown>> = {}): KoffPointerClient {
+  const base = {
+    status: async () => ({
+      daemonVersion: '0.5.1',
+      socketPath: '/tmp/mock.sock',
+      refreshRateHz: 120,
+      accessibilityGranted: true,
+      inputMonitoringGranted: true,
+      screenRecordingGranted: true,
+      rssMb: 20,
+      screenWidth: 1440,
+      screenHeight: 900,
+      activeCursorCount: 1,
+      locks: [],
+      paused: false,
+      humanActive: false,
+      cursors: [],
+    }),
+    setSkin: async (sessionId: string, skin: unknown) => ({ cursor: { sessionId, skin } }),
+    snapshot: async (appName: string, opts: { windowId?: string } = {}) => ({
+      appName,
+      windowId: opts.windowId ?? 'w1',
+      windowBounds: { x: 0, y: 0, width: 1000, height: 700 },
+      count: 3,
+      elements: [
+        { ref: '@e1', role: 'button', name: 'Save', value: '', enabled: true, bounds: { x: 20, y: 20, width: 80, height: 32 } },
+        { ref: '@e2', role: 'menuitem', name: 'Popup Menu', value: '', enabled: true, bounds: { x: 2400, y: 1800, width: 120, height: 28 } },
+        { ref: '@e3', role: 'button', name: 'Offscreen', value: '', enabled: true, bounds: { x: 3000, y: 2000, width: 80, height: 32 } },
+      ],
+      ocrFallbackUsed: false,
+      ocrCount: 0,
+    }),
+    batch: async (params: { sessionId: string; actions: Array<{ action: string }> }) => ({
+      sessionId: params.sessionId,
+      total: params.actions.length,
+      succeeded: params.actions.length,
+      failed: 0,
+      totalMs: 12,
+      results: params.actions.map((a, index) => ({ index, action: a.action, ok: true, detail: 'ok' })),
+    }),
+    lockApp: async (appName: string, sessionId: string) => ({
+      acquired: true,
+      appKey: appName.toLowerCase(),
+      holder: sessionId,
+      expiresAt: 100,
+      renewed: false,
+    }),
+    unlockApp: async (appName?: string, sessionId = 'default', windowId = '') => ({
+      releasedCount: 1,
+      sessionId,
+      appName: appName ?? '',
+      windowId,
+    }),
+    listLocks: async () => ({ locks: [] }),
+    demoTour: async (params: { sessionId: string; multi: boolean }) => ({
+      completed: true,
+      multi: params.multi,
+      sessions: [],
+    }),
+    ...overrides,
+  };
+  return base as unknown as KoffPointerClient;
+}
+
+function makeHarness(clientOverrides: Partial<Record<string, unknown>> = {}) {
+  const messages: Array<Record<string, unknown>> = [];
+  const context = {
+    client: createMockClient(clientOverrides),
+    optimizer: new SnapshotOptimizer(),
+  };
+  const registry = createDefaultToolRegistry();
+  const { handleRequest } = createMcpHandler(context, registry, (msg) => {
+    messages.push(msg);
+  });
+  return { messages, handleRequest, context };
+}
+
+describe('@koff-pointer/mcp server & halt contract', () => {
+  it('handles initialize, ping, and tools/list within 6-tool / 2500-token schema budget', async () => {
+    const { messages, handleRequest } = makeHarness();
+    await handleRequest({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    await handleRequest({ jsonrpc: '2.0', id: 2, method: 'ping' });
+    await handleRequest({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+
+    const initResult = messages[0]?.result as Record<string, unknown>;
+    assert.equal(initResult.protocolVersion, PROTOCOL_VERSION);
+    assert.deepEqual(initResult.serverInfo, SERVER_INFO);
+    assert.ok(typeof initResult.instructions === 'string' && initResult.instructions.includes('mode="auto"'));
+
+    const toolsResult = messages[2]?.result as { tools: Array<{ name: string; annotations?: Record<string, unknown> }> };
+    assert.equal(toolsResult.tools.length, 6);
+    for (const tool of toolsResult.tools) {
+      assert.ok(tool.annotations?.title, `Missing annotations.title on ${tool.name}`);
+    }
+    const schemaTokens = estimateTokens(JSON.stringify(toolsResult.tools));
+    assert.ok(schemaTokens <= 4500, `Annotated tools/list tokens exceeded budget: ${schemaTokens}`);
+
+    // Structural schema budget (excluding Glama annotations & per-property prose) matches v0.4.0 baseline (<= 2,500 tok)
+    const structuralTools = toolsResult.tools.map((tool) => {
+      const clean = JSON.parse(JSON.stringify(tool)) as Record<string, unknown>;
+      delete clean.annotations;
+      const stripNestedDesc = (obj: unknown) => {
+        if (obj && typeof obj === 'object') {
+          const rec = obj as Record<string, unknown>;
+          for (const k of Object.keys(rec)) {
+            if (k === 'description' && rec !== clean) delete rec[k];
+            else stripNestedDesc(rec[k]);
+          }
+        }
+      };
+      stripNestedDesc(clean);
+      return clean;
+    });
+    const structuralTokens = estimateTokens(JSON.stringify(structuralTools));
+    assert.ok(structuralTokens <= 2500, `Structural schema tokens exceeded budget: ${structuralTokens}`);
+  });
+
+  it('pointer_snapshot defaults to auto (compact -> unchanged) with 6-tuple isolation & viewportOnly exemption', async () => {
+    const { messages, handleRequest } = makeHarness();
+
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'pointer_snapshot', arguments: { appName: 'Chrome', windowId: 'w1', viewportOnly: true } },
+    });
+    const first = JSON.parse(((messages[0]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(first.mode, 'compact');
+    assert.ok(first.dsl.includes('Save'));
+    assert.ok(first.dsl.includes('Popup Menu'));
+    assert.ok(!first.dsl.includes('Offscreen'));
+
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'pointer_snapshot', arguments: { appName: 'Chrome', windowId: 'w1', viewportOnly: true } },
+    });
+    const second = JSON.parse(((messages[1]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(second.mode, 'unchanged');
+    assert.equal(second.dsl, '=unchanged');
+
+    // Different windowId starts a fresh compact baseline
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'pointer_snapshot', arguments: { appName: 'Chrome', windowId: 'w2' } },
+    });
+    const third = JSON.parse(((messages[2]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(third.mode, 'compact');
+  });
+
+  it('executes pointer_status, pointer_skin, pointer_lock, pointer_demo, and pointer_batch cleanly', async () => {
+    const { messages, handleRequest } = makeHarness();
+    const calls = [
+      { name: 'pointer_status', arguments: {} },
+      { name: 'pointer_skin', arguments: { sessionId: 'coder', presetSkin: 'mint-coder' } },
+      { name: 'pointer_lock', arguments: { op: 'acquire', appName: 'Chrome', windowId: 'w1' } },
+      { name: 'pointer_lock', arguments: { op: 'release', appName: 'Chrome', windowId: 'w1' } },
+      { name: 'pointer_lock', arguments: { op: 'list' } },
+      { name: 'pointer_demo', arguments: { sessionId: 'default', multi: true } },
+      { name: 'pointer_batch', arguments: { appName: 'Chrome', actions: [{ action: 'wait', ms: 10 }] } },
+    ];
+    for (let i = 0; i < calls.length; i++) {
+      await handleRequest({ jsonrpc: '2.0', id: i + 10, method: 'tools/call', params: calls[i] });
+      const res = messages[i]?.result as { isError?: boolean };
+      assert.equal(res.isError, undefined, `Call ${calls[i]!.name} unexpectedly errored`);
+    }
+
+    // Invalid skin preset returns isError
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'pointer_skin', arguments: { presetSkin: 'nonexistent' } },
+    });
+    assert.equal((messages.at(-1)?.result as { isError?: boolean }).isError, true);
+  });
+
+  it('detects all halt reasons in both non-throwing batch payloads and thrown errors', async () => {
+    const haltTokens = [
+      'paused-by-human',
+      'yielded-to-human',
+      'blocked-secure-field',
+      'blocked-secure-event-input',
+      'blocked-by-safety-guard:1password',
+    ];
+    for (const token of haltTokens) {
+      assert.equal(isHaltDetail(token), true, `Expected halt detail: ${token}`);
+      assert.equal(extractHaltReasonFromError(`RPC failed: ${token}`), token);
+
+      const { messages, handleRequest } = makeHarness({
+        batch: async () => ({
+          sessionId: 's1',
+          total: 2,
+          succeeded: 1,
+          failed: 1,
+          totalMs: 5,
+          results: [
+            { index: 0, action: 'wait', ok: true, detail: 'waited 10ms' },
+            { index: 1, action: 'click', ok: false, detail: token },
+          ],
+        }),
+      });
+      await handleRequest({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'pointer_batch', arguments: { actions: [{ action: 'wait', ms: 10 }, { action: 'click', ref: '@e1' }] } },
+      });
+      const res = messages[0]?.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.equal(res.isError, true, `Batch halt should set isError for ${token}`);
+      const body = JSON.parse(res.content[0]!.text);
+      assert.equal(body.halted, true);
+      assert.equal(body.haltReason, token);
+      assert.equal(body.retryable, false);
+      assert.equal(body.results.length, 2, 'Preserve successful step logs');
+    }
+
+    const thrownHarness = makeHarness({
+      snapshot: async () => {
+        throw new Error('denied: blocked-by-safety-guard:keychain');
+      },
+    });
+    await thrownHarness.handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'pointer_snapshot', arguments: { appName: 'Keychain Access' } },
+    });
+    const errRes = thrownHarness.messages[0]?.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(errRes.isError, true);
+    const errBody = JSON.parse(errRes.content[0]!.text);
+    assert.equal(errBody.halted, true);
+    assert.equal(errBody.haltReason, 'blocked-by-safety-guard:keychain');
+    assert.equal(errBody.retryable, false);
+  });
+
+  it('responds cleanly over live stdio child process pipe', async () => {
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, [SERVER_ENTRY], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let buf = '';
+      child.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code !== 0) reject(new Error(`MCP exited with code ${code}`));
+        else resolve(buf);
+      });
+      child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+      child.stdin.write('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n');
+      child.stdin.end();
+    });
+    const lines = stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0].result.serverInfo.version, '0.5.1');
+    assert.equal(lines[1].result.tools.length, 6);
+  });
+});

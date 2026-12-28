@@ -39,6 +39,8 @@ Headless desktop agents click invisibly, steal your physical cursor, and dump ra
 
 ## Live Token-Reduction Benchmark
 
+> **Baseline note**: The 3-app and micro-benchmark tables below were measured on `koff-pointer v0.4.0` (macOS `arm64`). In `v0.5.1`, the same 4-layer Optimizer v2 pipeline is preserved with **`mode: "auto"` as the new default** and 6-tuple (`sessionId`, `appName`, `windowId`, `interactiveOnly`, `maxDepth`, `ocrFallback`) baseline isolation.
+
 ### 1. 4-Layer Micro-Benchmark (`Calculator` / `계산기`)
 
 Measured on macOS (`Calculator` / `계산기`, 25 interactive elements, query `"7"`):

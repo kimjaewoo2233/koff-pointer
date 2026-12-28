@@ -21,11 +21,11 @@ public static class MotionPhysics
 {
     public static PresetParams ParamsFor(MotionPreset preset) => preset switch
     {
-        MotionPreset.Human => new PresetParams(120, 140, 160, 760, 0.16, 3.5, 1.15),
-        MotionPreset.Precise => new PresetParams(160, 170, 220, 920, 0.08, 0.0, 0.35),
-        MotionPreset.Swift => new PresetParams(70, 80, 90, 380, 0.10, 1.0, 0.25),
+        MotionPreset.Human => new PresetParams(115, 105, 170, 680, 0.16, 3.5, 1.15),
+        MotionPreset.Precise => new PresetParams(135, 120, 220, 760, 0.08, 0.0, 0.35),
+        MotionPreset.Swift => new PresetParams(65, 58, 95, 320, 0.11, 1.0, 0.25),
         MotionPreset.Instant => new PresetParams(0, 0, 0, 0, 0, 0, 0),
-        _ => new PresetParams(120, 140, 160, 760, 0.16, 3.5, 1.15),
+        _ => new PresetParams(115, 105, 170, 680, 0.16, 3.5, 1.15),
     };
 
     public static double MinimumJerk(double t)

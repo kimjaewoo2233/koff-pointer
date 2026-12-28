@@ -38,6 +38,9 @@ internal static class Program
     {
         AssertEqual(MotionPhysics.MinimumJerk(0), 0.0, "mj(0)");
         AssertEqual(MotionPhysics.MinimumJerk(1), 1.0, "mj(1)");
+        AssertEqual(MotionPhysics.ParamsFor(MotionPreset.Human).MaxMs, 680.0, "human maxMs aligned");
+        AssertEqual(MotionPhysics.ParamsFor(MotionPreset.Precise).MaxMs, 760.0, "precise maxMs aligned");
+        AssertEqual(MotionPhysics.ParamsFor(MotionPreset.Swift).MaxMs, 320.0, "swift maxMs aligned");
         AssertTrue(MotionPhysics.ComputeDurationMs(900, 40, MotionPreset.Human) > MotionPhysics.ComputeDurationMs(120, 40, MotionPreset.Human), "Fitts monotonic");
         var pts = MotionPhysics.GeneratePath(new PointD(100, 200), new PointD(700, 200), MotionPreset.Human, 44, 120, 1.0, 0.0);
         AssertTrue(pts.Count > 20, "curved path count");
@@ -48,14 +51,28 @@ internal static class Program
 
     private static void TestRefStore()
     {
-        var store = new RefStore();
-        store.MergeOcrEntries("s1", "Blender", new Dictionary<string, BoundsDTO> { ["@v1"] = new(10, 20, 100, 40) });
-        store.MergeOcrEntries("s1", "Chrome", new Dictionary<string, BoundsDTO> { ["@v1"] = new(300, 400, 80, 30) });
-        var b = store.GetTarget("@v1", "s1", "Blender") as CachedTarget.Ocr;
-        var c = store.GetTarget("@v1", "s1", "Chrome") as CachedTarget.Ocr;
-        AssertTrue(b != null && b.Bounds.X == 10, "Blender OCR ref");
+        var store = new RefStore(ttlSec: 10.0, maxSessions: 2);
+        store.MergeOcrEntries("s1", "Blender", new Dictionary<string, BoundsDTO> { ["@v1"] = new(10, 20, 100, 40) }, windowId: "w1", nowMono: 100);
+        store.MergeOcrEntries("s1", "Blender", new Dictionary<string, BoundsDTO> { ["@v1"] = new(50, 60, 100, 40) }, windowId: "w2", nowMono: 100);
+        store.MergeOcrEntries("s1", "Chrome", new Dictionary<string, BoundsDTO> { ["@v1"] = new(300, 400, 80, 30) }, nowMono: 100);
+        var b1 = store.GetTarget("@v1", "s1", "Blender", windowId: "w1", nowMono: 100) as CachedTarget.Ocr;
+        var b2 = store.GetTarget("@v1", "s1", "Blender", windowId: "w2", nowMono: 100) as CachedTarget.Ocr;
+        var c = store.GetTarget("@v1", "s1", "Chrome", nowMono: 100) as CachedTarget.Ocr;
+        AssertTrue(b1 != null && b1.Bounds.X == 10, "Blender w1 OCR ref");
+        AssertTrue(b2 != null && b2.Bounds.X == 50, "Blender w2 OCR ref");
         AssertTrue(c != null && c.Bounds.X == 300, "Chrome OCR ref");
-        AssertTrue(store.GetTarget("@v1", "s2", "Blender") == null, "cross-session isolation");
+        AssertTrue(store.GetTarget("@v1", "s2", "Blender", nowMono: 100) == null, "cross-session isolation");
+        AssertTrue(store.GetTarget("@v1", "s1", "Notepad", nowMono: 100) == null, "no cross-app fallback");
+
+        // LRU eviction (>2 non-default sessions)
+        store.MergeOcrEntries("s2", "App", new Dictionary<string, BoundsDTO> { ["@v1"] = new(1, 2, 3, 4) }, nowMono: 101);
+        store.MergeOcrEntries("s3", "App", new Dictionary<string, BoundsDTO> { ["@v1"] = new(5, 6, 7, 8) }, nowMono: 102);
+        AssertTrue(store.GetTarget("@v1", "s1", "Chrome", nowMono: 102) == null, "LRU evicted s1");
+        AssertTrue(store.GetTarget("@v1", "s3", "App", nowMono: 102) != null, "s3 kept");
+
+        // TTL eviction
+        store.EvictExpired(nowMono: 120);
+        AssertEqual(store.ScopeCount(), 0, "TTL evicted all");
     }
 
     private static void TestWindowLockScheduler()
@@ -79,11 +96,27 @@ internal static class Program
         Thread.Sleep(120);
         scheduler.Release("Chrome", "101", "s1");
         AssertTrue(done.Wait(1500) && woke, "waiter wakes on release");
+
+        // Exact scope release preserves window lock
+        scheduler.Acquire("Edge", "s1", 10, "w1");
+        var appWide = scheduler.Acquire("Edge", "s1", 10, null);
+        AssertTrue(appWide.Acquired && !appWide.Renewed, "edge app-wide acquired");
+        scheduler.Release("Edge", null, "s1", exactScopeOnly: true);
+        AssertTrue(scheduler.ListLocks().Exists(l => l.AppKey == "edge#w1"), "edge#w1 preserved");
+
+        // Dynamic batch TTL sums wait + wait_for
+        var ttl = RpcRouter.ComputeBatchTtlSec(new[]
+        {
+            new BatchActionDTO { Action = "wait", Ms = 3000 },
+            new BatchActionDTO { Action = "wait_for", TimeoutMs = 10000 },
+        });
+        AssertTrue(ttl >= 26.0, $"dynamic TTL includes wait/wait_for: {ttl}");
     }
 
     private static void TestHumanTakeoverRefCount()
     {
-        var mon = new HumanTakeoverMonitor();
+        var mon = new HumanTakeoverMonitor(new Dictionary<string, string?>());
+        AssertEqual(mon.MoveThresholdPx, 24.0, "default 24px threshold");
         AssertTrue(!mon.IsSyntheticInputActive(), "initially inactive");
         mon.BeginSyntheticInput();
         mon.BeginSyntheticInput();
@@ -92,6 +125,123 @@ internal static class Program
         AssertTrue(mon.IsSyntheticInputActive(), "depth 1");
         mon.EndSyntheticInput();
         AssertTrue(!mon.IsSyntheticInputActive(), "depth 0");
+
+        mon.RecordSample(100, 100, 10.0);
+        mon.RecordSample(115, 100, 10.1);
+        AssertTrue(!mon.State(1.25, 10.2).HumanActive, "15px < 24px");
+        mon.RecordSample(130, 100, 10.3);
+        var active = mon.State(1.25, 10.4);
+        AssertTrue(!active.Paused && active.HumanActive, "independent humanActive");
+        AssertTrue(mon.ShouldBlockAgentInput(1.25, 10.4), "shouldBlockAgentInput true");
+        mon.SetPaused(true);
+        var paused = mon.State(1.25, 20.0);
+        AssertTrue(paused.Paused && !paused.HumanActive, "independent paused after hold");
+
+        var custom = new HumanTakeoverMonitor(new Dictionary<string, string?> { ["KOFF_POINTER_TAKEOVER_PX"] = "50" });
+        AssertEqual(custom.MoveThresholdPx, 50.0, "env threshold override");
+
+        var fg = new ForegroundFocusGuard();
+        AssertTrue(fg.TryEnter("a"), "enter a");
+        AssertTrue(fg.TryEnter("a"), "reenter a");
+        AssertTrue(!fg.TryEnter("b"), "block b");
+        fg.Exit("a");
+        AssertTrue(!fg.TryEnter("b"), "still blocked b");
+        fg.Exit("a");
+        AssertTrue(fg.TryEnter("b"), "enter b after exit");
+    }
+
+    private static void TestUiaBridgeParityHelpersAndSecurity()
+    {
+        // Cycle dedup helper
+        var unique = UiaBridge.FilterUniqueVisitKeys(new[] { "rid:1,2", "rid:3,4", "rid:1,2", "rid:5" });
+        AssertEqual(unique.Count, 3, "unique visit keys");
+
+        // Normalized virtual desktop coords
+        var (ax0, ay0) = UiaBridge.ToVirtualAbsoluteCoords(0, 0, 0, 0, 1920, 1080);
+        var (ax1, ay1) = UiaBridge.ToVirtualAbsoluteCoords(1919, 1079, 0, 0, 1920, 1080);
+        AssertEqual(ax0, 0, "origin abs x");
+        AssertEqual(ay0, 0, "origin abs y");
+        AssertEqual(ax1, 65535, "max abs x");
+        AssertEqual(ay1, 65535, "max abs y");
+
+        // Cumulative WHEEL_DELTA scaling (120 / 40px = 3x), dx > 0 right, dy < 0 down
+        var deltas = UiaBridge.ComputeWheelStepDeltas(40, -80, 4);
+        var sumX = 0;
+        var sumY = 0;
+        foreach (var (sx, sy) in deltas) { sumX += sx; sumY += sy; }
+        AssertEqual(sumX, 120, "horizontal WHEEL_DELTA sum");
+        AssertEqual(sumY, -240, "vertical WHEEL_DELTA sum");
+
+        // Password focus guard blocks ref-less TypeText and PressKey
+        var coord = new SessionCoordinator();
+        var guardObj = new SafetyGuard(new Dictionary<string, string?>());
+        var uia = new UiaBridge(coord, guardObj, new RefStore(), new WindowsOcrBridge(), focusedPasswordProbe: () => true);
+        var tRes = uia.TypeText("s1", null, "secret123");
+        AssertTrue(!tRes.Typed && tRes.Reason == "blocked-secure-field", $"TypeText password blocked: {tRes.Reason}");
+        var kRes = uia.PressKey("a", Array.Empty<string>(), "s1");
+        AssertTrue(!kRes.Pressed && kRes.Reason == "blocked-secure-field", $"PressKey password blocked: {kRes.Reason}");
+
+        // Preflight blocks denied app BEFORE moving cursor
+        using var comp = new OverlayCompositor(coord, headless: true);
+        var startX = comp.ListCursors()[0].X;
+        var ctx = new DaemonContext(@"\\.\pipe\kp-pre-test", comp, uia, coord, guardObj, new RefStore(), new WindowsOcrBridge(), () => 1.0);
+        var router = RpcRouter.MakeDefault(ctx);
+        var req = new RpcRequest
+        {
+            Id = "pre1",
+            Cmd = "click",
+            SessionId = "default",
+            AppName = "1Password",
+            X = 50,
+            Y = 60,
+        };
+        var resp = router.Dispatch(req);
+        AssertTrue(resp.Ok, "preflight returns structured ok");
+        AssertEqual(comp.ListCursors()[0].X, startX, "cursor did not move on blocked target");
+    }
+
+    private static void TestCursorRendererSvgAndOverlayEviction()
+    {
+        var relSvg = "M 4 4 l 10 0 l 0 10 q 0 6 -6 6 c -4 0 -4 -6 -4 -10 z";
+        using var p1 = CursorRenderer.ParseSvgPathForTesting(relSvg);
+        AssertTrue(p1 != null && p1.PointCount > 4, "relative SVG parsed");
+        var countBefore = CursorRenderer.SvgCacheCountForTesting();
+        using var p2 = CursorRenderer.ParseSvgPathForTesting(relSvg);
+        AssertTrue(p2 != null, "cached SVG returned");
+        AssertEqual(CursorRenderer.SvgCacheCountForTesting(), countBefore, "SVG cache hit did not grow count");
+
+        using var comp = new OverlayCompositor(new SessionCoordinator(), headless: true);
+        var callbackRan = false;
+        comp.AnimateMove("s1", new PointD(900, 500), 40, MotionPreset.Human, "mv", () => callbackRan = true);
+        comp.HideCursor("s1"); // must invoke callback outside lock without deadlock
+        AssertTrue(callbackRan, "HideCursor invoked completion outside lock");
+
+        comp.ShowCursor("temp", new PointD(10, 10), "t", pinned: false);
+        comp.HideCursor("temp");
+        comp.ShowCursor("pin", new PointD(20, 20), "p", pinned: true);
+        comp.EvictIdleSessions(nowMono: ((double)System.Diagnostics.Stopwatch.GetTimestamp() / System.Diagnostics.Stopwatch.Frequency) + 400.0);
+        AssertEqual(comp.SessionCount(), 2, "default and pin preserved while temp and s1 evicted");
+
+        var dirty = OverlayCompositor.ComputeDirtyBounds(
+            Array.Empty<TargetHighlight>(),
+            new List<(PointD, CursorSkin, double, double, string, List<PointD>, List<ClickRipple>)>
+            {
+                (new PointD(200, 300), CursorSkin.Default(), 1.0, 1.0, "hi", new List<PointD>(), new List<ClickRipple>())
+            },
+            new System.Drawing.Rectangle(0, 0, 1920, 1080)
+        );
+        AssertTrue(dirty.HasValue && dirty.Value.Width > 0 && dirty.Value.Width < 1920, "dirty bounds tightly scoped");
+
+        // demo_tour multi creates second concurrent session
+        var coord2 = new SessionCoordinator();
+        using var comp2 = new OverlayCompositor(coord2, headless: true);
+        var guard2 = new SafetyGuard(new Dictionary<string, string?>());
+        var uia2 = new UiaBridge(coord2, guard2, new RefStore(), new WindowsOcrBridge());
+        var ctx2 = new DaemonContext(@"\\.\pipe\kp-demo-test", comp2, uia2, coord2, guard2, new RefStore(), new WindowsOcrBridge(), () => 1.0);
+        var router2 = RpcRouter.MakeDefault(ctx2);
+        var demoResp = router2.Dispatch(new RpcRequest { Id = "d1", Cmd = "demo_tour", SessionId = "default", Multi = true });
+        AssertTrue(demoResp.Ok, "demo_tour multi ok");
+        AssertTrue(comp2.ListCursors().Exists(c => c.SessionId == "coder"), "demo_tour multi created coder session");
     }
 
     private static void TestSafetyGuard()
@@ -260,6 +410,8 @@ internal static class Program
         Run("RefStore", TestRefStore);
         Run("WindowLockScheduler", TestWindowLockScheduler);
         Run("HumanTakeoverRefCount", TestHumanTakeoverRefCount);
+        Run("UiaBridgeParityHelpersAndSecurity", TestUiaBridgeParityHelpersAndSecurity);
+        Run("CursorRendererSvgAndOverlayEviction", TestCursorRendererSvgAndOverlayEviction);
         Run("SafetyGuard", TestSafetyGuard);
         Run("KeyboardKeyMap", TestKeyboardKeyMap);
         Run("NamedPipeServerAndRouter", TestNamedPipeServerAndRouter);

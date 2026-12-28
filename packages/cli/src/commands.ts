@@ -348,15 +348,24 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
       maxDepth,
       ocrFallback,
     };
+    const cacheContext = {
+      windowId: cacheKey.windowId,
+      interactiveOnly,
+      maxDepth,
+      ocrFallback,
+    };
+    const daemonVersion =
+      mode === 'auto' || mode === 'diff' || mode === 'compact'
+        ? (await client.status().catch(() => null))?.daemonVersion ?? '0.5.1'
+        : '0.5.1';
 
     if (mode === 'auto' || mode === 'diff') {
-      const daemonVersion = (await client.status().catch(() => null))?.daemonVersion ?? '0.5.0';
       const cached = loadCachedSnapshot(cacheKey, {
         daemonVersion,
         appPid: snap.appPid,
       });
       if (cached) {
-        optimizer.seedPrevSnapshot(sessionId, snap.appName, cached);
+        optimizer.seedPrevSnapshot(sessionId, snap.appName, cached, cacheContext);
       }
 
       const kStr = args.flag('--k');
@@ -367,6 +376,7 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
         mode,
         query: args.flag('--query') ?? '',
         topK: kStr ? Number(kStr) : 8,
+        ...cacheContext,
       });
 
       if (optimization.snapshot) {
@@ -396,10 +406,11 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
       mode,
       query: args.flag('--query') ?? '',
       topK: kStr ? Number(kStr) : 8,
+      ...cacheContext,
     });
     if (mode === 'compact' && optimization.snapshot) {
       saveCachedSnapshot(cacheKey, optimization.snapshot, {
-        daemonVersion: '0.5.0',
+        daemonVersion,
         appPid: snap.appPid,
       });
     }

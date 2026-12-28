@@ -2,6 +2,8 @@
 
 This report documents a live, multi-app, multi-session macOS desktop benchmark comparing **`koff-pointer v0.4.0`** against **`agent-desktop v1.4.1`** (both **Default** mode and **Tuned `-i --compact` + `find`** mode) across three architecturally distinct applications:
 
+> **Version note (`v0.5.1`)**: Measurements below were captured on `v0.4.0` (`arm64` macOS). Optimizer v2 compression behavior is unchanged in `v0.5.1`; `pointer_snapshot` and Studio now default to `mode: "auto"` with 6-tuple cache isolation.
+
 1. **Deep Web DOM** (`Google Chrome` — GitHub Trending TypeScript, scroll diff, targeted control lookup, repo drill-down & back)
 2. **Compound Native App + Concurrent Locks** (`Calculator` / `계산기` — dual-session lock contention check, 13-step single-batch arithmetic `(128 × 45) + 360 = 6,120`, incremental `=unchanged` polling)
 3. **Custom-Rendered Metal 3D UI** (`Blender 5.2.2 LTS` — pure AX perception vs. on-device `ScreenCaptureKit` + Apple `Vision` OCR hybrid `@vN` tab navigation)

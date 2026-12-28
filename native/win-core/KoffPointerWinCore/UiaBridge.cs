@@ -75,14 +75,23 @@ public sealed class UiaBridge
 {
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
+    private const uint MOUSEEVENTF_MOVE = 0x0001;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
     private const uint MOUSEEVENTF_HWHEEL = 0x1000;
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
+    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
     private const uint KEYEVENTF_KEYUP = 0x0002;
     private const uint KEYEVENTF_UNICODE = 0x0004;
+    private const int SM_XVIRTUALSCREEN = 76;
+    private const int SM_YVIRTUALSCREEN = 77;
+    private const int SM_CXVIRTUALSCREEN = 78;
+    private const int SM_CYVIRTUALSCREEN = 79;
+    private const double WheelDeltaPerStep = 120.0;
+    private const double PixelsPerWheelNotch = 40.0;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
@@ -125,6 +134,7 @@ public sealed class UiaBridge
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -145,19 +155,106 @@ public sealed class UiaBridge
     private readonly SafetyGuard _safetyGuard;
     private readonly RefStore _refStore;
     private readonly WindowsOcrBridge _ocrBridge;
+    private readonly Func<bool> _focusedPasswordProbe;
     private readonly SemaphoreSlim _waitForSemaphore = new(8, 8);
 
     public UiaBridge(
         SessionCoordinator? coordinator = null,
         SafetyGuard? safetyGuard = null,
         RefStore? refStore = null,
-        WindowsOcrBridge? ocrBridge = null
+        WindowsOcrBridge? ocrBridge = null,
+        Func<bool>? focusedPasswordProbe = null
     )
     {
         _coordinator = coordinator ?? SessionCoordinator.Shared;
         _safetyGuard = safetyGuard ?? new SafetyGuard();
         _refStore = refStore ?? new RefStore();
         _ocrBridge = ocrBridge ?? new WindowsOcrBridge();
+        _focusedPasswordProbe = focusedPasswordProbe ?? DefaultFocusedPasswordProbe;
+    }
+
+    private static bool DefaultFocusedPasswordProbe()
+    {
+        try
+        {
+            var focused = AutomationElement.FocusedElement;
+            return focused != null && focused.Current.IsPassword;
+        }
+        catch
+        {
+            // Transient UIA failure: treat as non-password only when element cannot be resolved
+            return false;
+        }
+    }
+
+    public static (int AbsX, int AbsY) ToVirtualAbsoluteCoords(double x, double y, int vx, int vy, int vw, int vh)
+    {
+        var width = Math.Max(2, vw);
+        var height = Math.Max(2, vh);
+        var normX = (x - vx) * 65535.0 / (width - 1);
+        var normY = (y - vy) * 65535.0 / (height - 1);
+        var absX = (int)Math.Max(0, Math.Min(65535, Math.Round(normX)));
+        var absY = (int)Math.Max(0, Math.Min(65535, Math.Round(normY)));
+        return (absX, absY);
+    }
+
+    /// <summary>
+    /// Converts pixel scroll deltas (dx > 0 right, dy < 0 down) into cumulative Win32 WHEEL_DELTA steps.
+    /// </summary>
+    public static List<(int StepX, int StepY)> ComputeWheelStepDeltas(double dx, double dy, int totalSteps)
+    {
+        var steps = Math.Max(1, Math.Min(20, totalSteps));
+        var scale = WheelDeltaPerStep / PixelsPerWheelNotch;
+        var targetX = (int)Math.Round(dx * scale);
+        var targetY = (int)Math.Round(dy * scale);
+        var sentX = 0;
+        var sentY = 0;
+        var result = new List<(int StepX, int StepY)>(steps);
+        for (var i = 1; i <= steps; i++)
+        {
+            var cumX = (int)Math.Round((double)targetX * i / steps);
+            var cumY = (int)Math.Round((double)targetY * i / steps);
+            result.Add((cumX - sentX, cumY - sentY));
+            sentX = cumX;
+            sentY = cumY;
+        }
+        return result;
+    }
+
+    public static List<string> FilterUniqueVisitKeys(IEnumerable<string> keys)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var kept = new List<string>();
+        foreach (var k in keys)
+        {
+            if (seen.Add(k)) kept.Add(k);
+        }
+        return kept;
+    }
+
+    private static string BuildElementVisitKey(AutomationElement el)
+    {
+        try
+        {
+            var rid = el.GetRuntimeId();
+            if (rid != null && rid.Length > 0)
+            {
+                return $"rid:{string.Join(",", rid)}";
+            }
+        }
+        catch { }
+
+        try
+        {
+            var hwnd = el.Current.NativeWindowHandle;
+            var r = el.Current.BoundingRectangle;
+            var ct = el.Current.ControlType?.ProgrammaticName ?? "";
+            return $"fb:{hwnd}:{ct}:{(int)r.X},{(int)r.Y},{(int)r.Width},{(int)r.Height}";
+        }
+        catch
+        {
+            return $"obj:{el.GetHashCode()}";
+        }
     }
 
     public bool AccessibilityGranted() => true;
@@ -178,7 +275,7 @@ public sealed class UiaBridge
                 try
                 {
                     if (proc.MainWindowHandle == IntPtr.Zero) continue;
-                    var name = string.IsNullOrWhiteSpace(proc.MainWindowTitle) ? proc.ProcessName : proc.ProcessName;
+                    var name = proc.ProcessName;
                     apps.Add(new RunningAppDTO(
                         name,
                         proc.ProcessName,
@@ -371,6 +468,8 @@ public sealed class UiaBridge
 
         var walker = TreeWalker.ControlViewWalker;
         var queue = new Queue<(AutomationElement El, int Depth)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        seen.Add(BuildElementVisitKey(root));
         queue.Enqueue((root, 0));
         var visited = 0;
 
@@ -425,7 +524,11 @@ public sealed class UiaBridge
                     var child = walker.GetFirstChild(el);
                     while (child != null)
                     {
-                        queue.Enqueue((child, depth + 1));
+                        var visitKey = BuildElementVisitKey(child);
+                        if (seen.Add(visitKey))
+                        {
+                            queue.Enqueue((child, depth + 1));
+                        }
                         child = walker.GetNextSibling(child);
                     }
                 }
@@ -447,7 +550,7 @@ public sealed class UiaBridge
             results.Add(dto with { Ref = r });
         }
 
-        _refStore.ReplaceScope(sessionId, appName, entries, updateLatestApp);
+        _refStore.ReplaceScope(sessionId, appName, entries, updateLatestApp, windowId);
 
         var ocrUsed = false;
         var ocrCount = 0;
@@ -464,7 +567,7 @@ public sealed class UiaBridge
                 ocrUsed = true;
                 ocrCount = ocr.Elements.Count;
                 results.AddRange(ocr.Elements);
-                _refStore.MergeOcrEntries(sessionId, appName, ocr.BoundsByRef, updateLatestApp);
+                _refStore.MergeOcrEntries(sessionId, appName, ocr.BoundsByRef, updateLatestApp, windowId);
             }
         }
 
@@ -474,15 +577,39 @@ public sealed class UiaBridge
         );
     }
 
-    public BoundsDTO? BoundsForRef(string reference, string sessionId, string? appName = null)
+    public BoundsDTO? BoundsForRef(string reference, string sessionId, string? appName = null, string? windowId = null)
     {
-        var target = _refStore.GetTarget(reference, sessionId, appName);
+        var target = _refStore.GetTarget(reference, sessionId, appName, windowId);
         return target switch
         {
             CachedTarget.Uia u => BoundsOf(u.Element),
             CachedTarget.Ocr o => o.Bounds,
             _ => null,
         };
+    }
+
+    public SafetyCheckResult PreflightTargetAllowed(
+        string sessionId,
+        string? appName,
+        string? reference,
+        string? windowId,
+        double x,
+        double y,
+        string action
+    )
+    {
+        if (!string.IsNullOrWhiteSpace(appName))
+        {
+            var appCheck = _safetyGuard.CheckAppQueryAllowed(appName, action);
+            if (!appCheck.Allowed) return appCheck;
+        }
+        if (!string.IsNullOrWhiteSpace(reference) &&
+            _refStore.GetTarget(reference, sessionId, appName, windowId) is CachedTarget.Uia uiaTarget)
+        {
+            var elCheck = _safetyGuard.CheckElementAllowed(uiaTarget.Element, action);
+            if (!elCheck.Allowed) return elCheck;
+        }
+        return CheckPointAllowed(x, y, action);
     }
 
     private SafetyCheckResult CheckPointAllowed(double x, double y, string action)
@@ -547,7 +674,8 @@ public sealed class UiaBridge
         double x,
         double y,
         string? reference,
-        string? mode
+        string? mode,
+        string? windowId = null
     )
     {
         if (_coordinator.Takeover.State().Paused)
@@ -560,7 +688,7 @@ public sealed class UiaBridge
             if (!s.Allowed) return new ClickExecutionOutcome(false, s.Reason ?? "blocked-by-safety-guard");
         }
 
-        if (reference != null && _refStore.GetTarget(reference, sessionId, appName) is CachedTarget.Uia uiaTarget)
+        if (reference != null && _refStore.GetTarget(reference, sessionId, appName, windowId) is CachedTarget.Uia uiaTarget)
         {
             var s = _safetyGuard.CheckElementAllowed(uiaTarget.Element, "click");
             if (!s.Allowed) return new ClickExecutionOutcome(false, s.Reason ?? "blocked-by-safety-guard");
@@ -607,30 +735,20 @@ public sealed class UiaBridge
         return SendMouseClick((int)Math.Round(x), (int)Math.Round(y), rightButton: false, doubleClick: false, mode == "physical", sessionId, reference);
     }
 
-    public ClickExecutionOutcome PerformDoubleClick(string sessionId, string? appName, double x, double y, string? reference, string? mode)
+    public ClickExecutionOutcome PerformDoubleClick(string sessionId, string? appName, double x, double y, string? reference, string? mode, string? windowId = null)
     {
         if (_coordinator.Takeover.State().Paused) return new ClickExecutionOutcome(false, "paused-by-human");
-        if (!string.IsNullOrWhiteSpace(appName))
-        {
-            var s = _safetyGuard.CheckAppQueryAllowed(appName, "double_click");
-            if (!s.Allowed) return new ClickExecutionOutcome(false, s.Reason ?? "blocked-by-safety-guard");
-        }
-        var ptRes = CheckPointAllowed(x, y, "double_click");
-        if (!ptRes.Allowed) return new ClickExecutionOutcome(false, ptRes.Reason ?? "blocked-by-safety-guard");
+        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, x, y, "double_click");
+        if (!pre.Allowed) return new ClickExecutionOutcome(false, pre.Reason ?? "blocked-by-safety-guard");
         if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return new ClickExecutionOutcome(false, "yielded-to-human");
         return SendMouseClick((int)Math.Round(x), (int)Math.Round(y), rightButton: false, doubleClick: true, mode == "physical", sessionId, reference);
     }
 
-    public ClickExecutionOutcome PerformRightClick(string sessionId, string? appName, double x, double y, string? reference, string? mode)
+    public ClickExecutionOutcome PerformRightClick(string sessionId, string? appName, double x, double y, string? reference, string? mode, string? windowId = null)
     {
         if (_coordinator.Takeover.State().Paused) return new ClickExecutionOutcome(false, "paused-by-human");
-        if (!string.IsNullOrWhiteSpace(appName))
-        {
-            var s = _safetyGuard.CheckAppQueryAllowed(appName, "right_click");
-            if (!s.Allowed) return new ClickExecutionOutcome(false, s.Reason ?? "blocked-by-safety-guard");
-        }
-        var ptRes = CheckPointAllowed(x, y, "right_click");
-        if (!ptRes.Allowed) return new ClickExecutionOutcome(false, ptRes.Reason ?? "blocked-by-safety-guard");
+        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, x, y, "right_click");
+        if (!pre.Allowed) return new ClickExecutionOutcome(false, pre.Reason ?? "blocked-by-safety-guard");
         if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return new ClickExecutionOutcome(false, "yielded-to-human");
         return SendMouseClick((int)Math.Round(x), (int)Math.Round(y), rightButton: true, doubleClick: false, mode == "physical", sessionId, reference);
     }
@@ -645,6 +763,10 @@ public sealed class UiaBridge
         string? reference
     )
     {
+        if (!_coordinator.FocusGuard.TryEnter(sessionId))
+        {
+            return new ClickExecutionOutcome(false, "focus-locked-by-other-session");
+        }
         GetCursorPos(out var saved);
         _coordinator.Takeover.BeginSyntheticInput();
         try
@@ -672,6 +794,7 @@ public sealed class UiaBridge
         finally
         {
             _coordinator.Takeover.EndSyntheticInput();
+            _coordinator.FocusGuard.Exit(sessionId);
         }
 
         var method = physical ? "physical" : "sendinput-restored";
@@ -693,7 +816,8 @@ public sealed class UiaBridge
         double dx,
         double dy,
         int steps = 6,
-        string? mode = null
+        string? mode = null,
+        string? windowId = null
     )
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
@@ -708,9 +832,16 @@ public sealed class UiaBridge
         var movedCursor = x.HasValue && y.HasValue;
         var tx = movedCursor ? (int)Math.Round(x!.Value) : saved.X;
         var ty = movedCursor ? (int)Math.Round(y!.Value) : saved.Y;
-        var totalSteps = Math.Max(1, Math.Min(20, steps));
-        var targetX = (int)Math.Round(dx);
-        var targetY = (int)Math.Round(dy);
+        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, tx, ty, "scroll");
+        if (!pre.Allowed) return (false, pre.Reason ?? "blocked-by-safety-guard");
+
+        if (!_coordinator.FocusGuard.TryEnter(sessionId))
+        {
+            return (false, "focus-locked-by-other-session");
+        }
+
+        var stepDeltas = ComputeWheelStepDeltas(dx, dy, steps);
+        var totalSteps = stepDeltas.Count;
 
         _coordinator.Takeover.BeginSyntheticInput();
         try
@@ -721,17 +852,10 @@ public sealed class UiaBridge
                 Thread.Sleep(6);
             }
 
-            var sentX = 0;
-            var sentY = 0;
-            for (var i = 1; i <= totalSteps; i++)
+            for (var i = 0; i < totalSteps; i++)
             {
                 if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-                var cumX = (int)Math.Round((double)targetX * i / totalSteps);
-                var cumY = (int)Math.Round((double)targetY * i / totalSteps);
-                var stepX = cumX - sentX;
-                var stepY = cumY - sentY;
-                sentX = cumX;
-                sentY = cumY;
+                var (stepX, stepY) = stepDeltas[i];
 
                 if (stepY != 0)
                 {
@@ -749,7 +873,7 @@ public sealed class UiaBridge
                     };
                     SendInput(1, inp, Marshal.SizeOf<INPUT>());
                 }
-                if (i < totalSteps) Thread.Sleep(12);
+                if (i + 1 < totalSteps) Thread.Sleep(12);
             }
 
             if (movedCursor && mode != "physical")
@@ -761,10 +885,11 @@ public sealed class UiaBridge
         finally
         {
             _coordinator.Takeover.EndSyntheticInput();
+            _coordinator.FocusGuard.Exit(sessionId);
         }
 
         _safetyGuard.RecordAudit("scroll", sessionId, reference ?? $"({tx},{ty})", "ok");
-        return (true, $"scrolled ({targetX},{targetY}) in {totalSteps} steps");
+        return (true, $"scrolled ({(int)Math.Round(dx)},{(int)Math.Round(dy)}) in {totalSteps} steps");
     }
 
     public (bool Ok, string Detail) PerformDrag(
@@ -773,7 +898,8 @@ public sealed class UiaBridge
         PointD fromPt,
         PointD toPt,
         int steps = 18,
-        string? mode = null
+        string? mode = null,
+        string? windowId = null
     )
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
@@ -788,14 +914,45 @@ public sealed class UiaBridge
         if (!g2.Allowed) return (false, g2.Reason ?? "blocked-by-safety-guard");
         if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return (false, "yielded-to-human");
 
+        if (!_coordinator.FocusGuard.TryEnter(sessionId))
+        {
+            return (false, "focus-locked-by-other-session");
+        }
+
         GetCursorPos(out var saved);
+        var vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        var vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        var vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        var vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
         var totalSteps = Math.Max(6, Math.Min(40, steps));
         var downSent = false;
+
+        void SendAbsoluteMove(double px, double py)
+        {
+            var (ax, ay) = ToVirtualAbsoluteCoords(px, py, vx, vy, vw, vh);
+            var move = new[]
+            {
+                new INPUT
+                {
+                    Type = INPUT_MOUSE,
+                    U = new InputUnion
+                    {
+                        Mi = new MOUSEINPUT
+                        {
+                            Dx = ax,
+                            Dy = ay,
+                            DwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                        }
+                    }
+                }
+            };
+            SendInput(1, move, Marshal.SizeOf<INPUT>());
+        }
 
         _coordinator.Takeover.BeginSyntheticInput();
         try
         {
-            SetCursorPos((int)Math.Round(fromPt.X), (int)Math.Round(fromPt.Y));
+            SendAbsoluteMove(fromPt.X, fromPt.Y);
             var down = new[] { new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = MOUSEEVENTF_LEFTDOWN } } } };
             SendInput(1, down, Marshal.SizeOf<INPUT>());
             downSent = true;
@@ -809,7 +966,7 @@ public sealed class UiaBridge
                 var cy = fromPt.Y + (toPt.Y - fromPt.Y) * t;
                 var mid = CheckPointAllowed(cx, cy, "drag-mid");
                 if (!mid.Allowed) return (false, mid.Reason ?? "blocked-by-safety-guard");
-                SetCursorPos((int)Math.Round(cx), (int)Math.Round(cy));
+                SendAbsoluteMove(cx, cy);
                 Thread.Sleep(8);
             }
         }
@@ -826,6 +983,7 @@ public sealed class UiaBridge
                 SetCursorPos(saved.X, saved.Y);
             }
             _coordinator.Takeover.EndSyntheticInput();
+            _coordinator.FocusGuard.Exit(sessionId);
         }
 
         _safetyGuard.RecordAudit("drag", sessionId, $"({(int)fromPt.X},{(int)fromPt.Y})->({(int)toPt.X},{(int)toPt.Y})", "ok");
@@ -841,7 +999,8 @@ public sealed class UiaBridge
         double timeoutMs,
         double pollMs,
         int maxDepth = 16,
-        Func<bool>? isCancelled = null
+        Func<bool>? isCancelled = null,
+        string? windowId = null
     )
     {
         var clampedTimeoutMs = Math.Max(100.0, Math.Min(15_000.0, double.IsFinite(timeoutMs) ? timeoutMs : 5000.0));
@@ -878,6 +1037,7 @@ public sealed class UiaBridge
                     maxVisited: 2000,
                     interactiveOnly: true,
                     ocrFallback: false,
+                    preferredWindowId: windowId,
                     updateLatestApp: true
                 );
                 if (snap.Error != null)
@@ -931,7 +1091,7 @@ public sealed class UiaBridge
         }
     }
 
-    public (bool Typed, string? Reason) TypeText(string sessionId, string? reference, string text, string? appName = null)
+    public (bool Typed, string? Reason) TypeText(string sessionId, string? reference, string text, string? appName = null, string? windowId = null)
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
         if (!string.IsNullOrWhiteSpace(appName))
@@ -940,7 +1100,7 @@ public sealed class UiaBridge
             if (!s.Allowed) return (false, s.Reason);
         }
 
-        if (reference != null && _refStore.GetTarget(reference, sessionId, appName) is CachedTarget.Uia uiaTarget)
+        if (reference != null && _refStore.GetTarget(reference, sessionId, appName, windowId) is CachedTarget.Uia uiaTarget)
         {
             var appCheck = _safetyGuard.CheckElementAllowed(uiaTarget.Element, "type_text");
             if (!appCheck.Allowed) return (false, appCheck.Reason);
@@ -973,17 +1133,31 @@ public sealed class UiaBridge
                     if (!fgCheck.Allowed) return (false, fgCheck.Reason);
                 }
             }
+            var focusedPwd = _focusedPasswordProbe();
+            var sec = _safetyGuard.CheckSecureInputAllowed(focusedPwd, "type_text", sessionId);
+            if (!sec.Allowed) return (false, sec.Reason ?? "blocked-secure-field");
         }
 
-        foreach (var ch in text)
+        if (!_coordinator.FocusGuard.TryEnter(sessionId))
         {
-            if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-            var inputs = new[]
+            return (false, "focus-locked-by-other-session");
+        }
+        try
+        {
+            foreach (var ch in text)
             {
-                new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = 0, WScan = ch, DwFlags = KEYEVENTF_UNICODE } } },
-                new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = 0, WScan = ch, DwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
-            };
-            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+                var inputs = new[]
+                {
+                    new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = 0, WScan = ch, DwFlags = KEYEVENTF_UNICODE } } },
+                    new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = 0, WScan = ch, DwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
+                };
+                SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            }
+        }
+        finally
+        {
+            _coordinator.FocusGuard.Exit(sessionId);
         }
 
         _safetyGuard.RecordAudit("type_text", sessionId, reference ?? "focused", "ok", text.Length);
@@ -1003,50 +1177,64 @@ public sealed class UiaBridge
                 if (!fgCheck.Allowed) return (false, fgCheck.Reason);
             }
         }
+        var focusedPwd = _focusedPasswordProbe();
+        var sec = _safetyGuard.CheckSecureInputAllowed(focusedPwd, "press_key", sessionId);
+        if (!sec.Allowed) return (false, sec.Reason ?? "blocked-secure-field");
 
         if (!KeyboardKeyMap.KeyCodes.TryGetValue(key, out var vk))
         {
             return (false, $"unknown-key:{key}");
         }
 
-        var modVks = new List<ushort>();
-        foreach (var m in modifiers)
+        if (!_coordinator.FocusGuard.TryEnter(sessionId))
         {
-            switch (m.Trim().ToLowerInvariant())
+            return (false, "focus-locked-by-other-session");
+        }
+        try
+        {
+            var modVks = new List<ushort>();
+            foreach (var m in modifiers)
             {
-                case "ctrl":
-                case "control":
-                    modVks.Add(0x11);
-                    break;
-                case "shift":
-                    modVks.Add(0x10);
-                    break;
-                case "alt":
-                case "option":
-                    modVks.Add(0x12);
-                    break;
-                case "win":
-                case "meta":
-                case "cmd":
-                case "command":
-                    modVks.Add(0x5B);
-                    break;
+                switch (m.Trim().ToLowerInvariant())
+                {
+                    case "ctrl":
+                    case "control":
+                        modVks.Add(0x11);
+                        break;
+                    case "shift":
+                        modVks.Add(0x10);
+                        break;
+                    case "alt":
+                    case "option":
+                        modVks.Add(0x12);
+                        break;
+                    case "win":
+                    case "meta":
+                    case "cmd":
+                    case "command":
+                        modVks.Add(0x5B);
+                        break;
+                }
             }
-        }
 
-        var inputs = new List<INPUT>();
-        foreach (var mv in modVks)
-        {
-            inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = mv } } });
-        }
-        inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = vk } } });
-        inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = vk, DwFlags = KEYEVENTF_KEYUP } } });
-        for (var i = modVks.Count - 1; i >= 0; i--)
-        {
-            inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = modVks[i], DwFlags = KEYEVENTF_KEYUP } } });
-        }
+            var inputs = new List<INPUT>();
+            foreach (var mv in modVks)
+            {
+                inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = mv } } });
+            }
+            inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = vk } } });
+            inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = vk, DwFlags = KEYEVENTF_KEYUP } } });
+            for (var i = modVks.Count - 1; i >= 0; i--)
+            {
+                inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = modVks[i], DwFlags = KEYEVENTF_KEYUP } } });
+            }
 
-        SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>());
+            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>());
+        }
+        finally
+        {
+            _coordinator.FocusGuard.Exit(sessionId);
+        }
         _safetyGuard.RecordAudit("press_key", sessionId, "", "ok", key: key, modifiers: modifiers);
         return (true, null);
     }

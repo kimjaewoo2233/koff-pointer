@@ -133,7 +133,7 @@ public sealed class WindowLockScheduler
         }
     }
 
-    public int Release(string? appName, string? windowId, string sessionId)
+    public int Release(string? appName, string? windowId, string sessionId, bool exactScopeOnly = false)
     {
         lock (_lock)
         {
@@ -143,7 +143,7 @@ public sealed class WindowLockScheduler
             {
                 var baseApp = NormalizeKey(appName);
                 var normWid = NormalizeWindowId(windowId);
-                if (normWid != null)
+                if (exactScopeOnly || normWid != null)
                 {
                     var key = ComposeKey(baseApp, normWid);
                     if (_activeLocks.TryGetValue(key, out var e) && e.SessionId == sessionId)
@@ -186,6 +186,15 @@ public sealed class WindowLockScheduler
         }
     }
 
+    public int ActiveLockCount()
+    {
+        lock (_lock)
+        {
+            PurgeExpiredLocked(MonoNow());
+            return _activeLocks.Count;
+        }
+    }
+
     public List<WindowLockDTO> ListLocks()
     {
         lock (_lock)
@@ -204,6 +213,9 @@ public sealed class WindowLockScheduler
 /// </summary>
 public sealed class HumanTakeoverMonitor
 {
+    public const double DefaultMoveThresholdPx = 24.0;
+    public const double DefaultHoldSec = 1.25;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
 
@@ -211,11 +223,37 @@ public sealed class HumanTakeoverMonitor
     private static extern bool GetCursorPos(out POINT lpPoint);
 
     private readonly object _lock = new();
+    private readonly double _moveThresholdPx;
     private bool _paused;
     private int _syntheticInputDepth;
     private double _lastHumanMoveMono;
     private POINT? _lastSample;
-    private const double HumanHoldSec = 1.25;
+
+    public double MoveThresholdPx => _moveThresholdPx;
+
+    public HumanTakeoverMonitor(IReadOnlyDictionary<string, string?>? env = null)
+    {
+        string? raw = null;
+        if (env != null)
+        {
+            env.TryGetValue("KOFF_POINTER_TAKEOVER_PX", out raw);
+        }
+        else
+        {
+            raw = Environment.GetEnvironmentVariable("KOFF_POINTER_TAKEOVER_PX");
+        }
+
+        if (!string.IsNullOrWhiteSpace(raw) &&
+            double.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var parsed) &&
+            double.IsFinite(parsed))
+        {
+            _moveThresholdPx = Math.Max(4.0, Math.Min(200.0, parsed));
+        }
+        else
+        {
+            _moveThresholdPx = DefaultMoveThresholdPx;
+        }
+    }
 
     private static double MonoNow() => (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
 
@@ -254,9 +292,10 @@ public sealed class HumanTakeoverMonitor
         }
     }
 
-    public void SamplePointer()
+    public void RecordSample(int x, int y, double? nowMono = null)
     {
-        if (!GetCursorPos(out var pt)) return;
+        var pt = new POINT { X = x, Y = y };
+        var now = nowMono ?? MonoNow();
         lock (_lock)
         {
             if (_syntheticInputDepth > 0)
@@ -268,22 +307,78 @@ public sealed class HumanTakeoverMonitor
             {
                 var dx = pt.X - prev.X;
                 var dy = pt.Y - prev.Y;
-                if (dx * dx + dy * dy >= 64)
+                if (Math.Sqrt((double)dx * dx + (double)dy * dy) >= _moveThresholdPx)
                 {
-                    _lastHumanMoveMono = MonoNow();
+                    _lastHumanMoveMono = now;
+                    _lastSample = pt;
                 }
             }
-            _lastSample = pt;
+            else
+            {
+                _lastSample = pt;
+            }
         }
     }
 
-    public (bool Paused, bool HumanActive) State()
+    public void SamplePointer()
+    {
+        if (!GetCursorPos(out var pt)) return;
+        RecordSample(pt.X, pt.Y, MonoNow());
+    }
+
+    public (bool Paused, bool HumanActive) State(double withinSec = DefaultHoldSec, double? nowMono = null)
+    {
+        var now = nowMono ?? MonoNow();
+        lock (_lock)
+        {
+            var humanActive = _lastHumanMoveMono > 0 && (now - _lastHumanMoveMono) < withinSec;
+            return (_paused, humanActive);
+        }
+    }
+
+    public bool ShouldBlockAgentInput(double withinSec = DefaultHoldSec, double? nowMono = null)
+    {
+        var (paused, humanActive) = State(withinSec, nowMono);
+        return paused || humanActive;
+    }
+}
+
+/// <summary>
+/// Guards Tier 2 physical input fallbacks against cross-session foreground focus stealing.
+/// </summary>
+public sealed class ForegroundFocusGuard
+{
+    private readonly object _lock = new();
+    private string? _holderSessionId;
+    private int _depth;
+
+    public bool TryEnter(string sessionId)
     {
         lock (_lock)
         {
-            var humanActive = _lastHumanMoveMono > 0 && (MonoNow() - _lastHumanMoveMono) < HumanHoldSec;
-            return (_paused, humanActive);
+            if (_holderSessionId == null || _holderSessionId == sessionId)
+            {
+                _holderSessionId = sessionId;
+                _depth++;
+                return true;
+            }
+            return false;
         }
+    }
+
+    public void Exit(string sessionId)
+    {
+        lock (_lock)
+        {
+            if (_holderSessionId != sessionId) return;
+            if (_depth > 0) _depth--;
+            if (_depth == 0) _holderSessionId = null;
+        }
+    }
+
+    public string? ActiveSession()
+    {
+        lock (_lock) return _holderSessionId;
     }
 }
 
@@ -293,4 +388,5 @@ public sealed class SessionCoordinator
 
     public WindowLockScheduler Locks { get; } = new();
     public HumanTakeoverMonitor Takeover { get; } = new();
+    public ForegroundFocusGuard FocusGuard { get; } = new();
 }

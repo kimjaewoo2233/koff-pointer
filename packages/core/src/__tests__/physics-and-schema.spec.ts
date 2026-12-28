@@ -91,7 +91,7 @@ describe('koff-pointer physics, skin presets & v0.4 schemas', () => {
     ).toThrow();
   });
 
-  it('keeps all package versions aligned to 0.5.0', () => {
+  it('keeps all package versions aligned to 0.5.1', () => {
     const pkgPaths = [
       'package.json',
       'packages/core/package.json',
@@ -101,10 +101,10 @@ describe('koff-pointer physics, skin presets & v0.4 schemas', () => {
     ];
     for (const rel of pkgPaths) {
       const parsed = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, rel), 'utf8')) as { version: string };
-      expect(parsed.version).toBe('0.5.0');
+      expect(parsed.version).toBe('0.5.1');
     }
     const mcpServer = fs.readFileSync(path.join(ROOT_DIR, 'packages/mcp/src/server.ts'), 'utf8');
-    expect(mcpServer).toContain("version: '0.5.0'");
+    expect(mcpServer).toContain("version: '0.5.1'");
     const cli = fs.readFileSync(path.join(ROOT_DIR, 'packages/cli/src/cli.ts'), 'utf8');
     expect(cli).toContain('koff-pointer v0.5');
   });

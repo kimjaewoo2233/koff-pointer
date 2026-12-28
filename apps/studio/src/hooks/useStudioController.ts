@@ -49,7 +49,7 @@ export function useStudioController() {
   const [selectedApp, setSelectedApp] = useState<string>('');
   const [elements, setElements] = useState<AxElement[]>([]);
   const [axLoading, setAxLoading] = useState<boolean>(false);
-  const [optMode, setOptMode] = useState<SnapshotMode>('compact');
+  const [optMode, setOptMode] = useState<SnapshotMode>('auto');
   const [optQuery, setOptQuery] = useState<string>('');
   const [optResult, setOptResult] = useState<SnapshotOptimization | null>(null);
   const [axView, setAxView] = useState<'elements' | 'dsl'>('elements');

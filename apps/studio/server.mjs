@@ -262,18 +262,27 @@ export function createStudioServer(options = {}) {
         if (pathname === '/api/apps/snapshot' && req.method === 'POST') {
           const body = parseBody(StudioSnapshotRequestSchema, await readJsonBody(req));
           const sessionId = body.sessionId ?? 'default';
-          const mode = body.mode ?? 'compact';
+          const mode = body.mode ?? 'auto';
+          const interactiveOnly = body.interactiveOnly !== false;
+          const maxDepth = body.maxDepth ?? 8;
+          const ocrFallback = Boolean(body.ocrFallback);
           const query = body.query ?? '';
           const topK = body.topK ?? 8;
 
           const data = await client.snapshot(body.appName, {
             sessionId,
-            interactiveOnly: body.interactiveOnly !== false,
-            maxDepth: body.maxDepth ?? 8,
+            interactiveOnly,
+            maxDepth,
             maxVisited: body.maxVisited,
-            ocrFallback: Boolean(body.ocrFallback),
+            ocrFallback,
             windowId: body.windowId,
           });
+
+          const resolvedWindowId = body.windowId ?? data.windowId;
+          const viewport =
+            body.viewportOnly && interactiveOnly && mode !== 'topk'
+              ? data.windowBounds
+              : undefined;
 
           const { optimization: rawOpt, telemetry: summary } = optimizer.optimize({
             sessionId,
@@ -282,6 +291,11 @@ export function createStudioServer(options = {}) {
             mode,
             query,
             topK,
+            viewport,
+            windowId: resolvedWindowId,
+            interactiveOnly,
+            maxDepth,
+            ocrFallback,
           });
 
           const optimization =

@@ -79,8 +79,11 @@ public final class OverlayCompositor {
     private var sessions: [String: SessionCursorState] = [:]
     private var highlights: [TargetHighlight] = []
     private var timer: DispatchSourceTimer?
+    private var idleTakeoverTimer: DispatchSourceTimer?
     private var timerRunning = false
     private let fadeIdleSec: Double = 5.0
+    private let sessionEvictTtlSec: Double = 300.0
+    private let maxSessions: Int = 64
     private var overlays: [DisplayOverlay] = []
     private var screenObserverInstalled = false
 
@@ -186,6 +189,9 @@ public final class OverlayCompositor {
     }
 
     private func ensureTimerRunning() {
+        lock.lock()
+        stopIdleTakeoverTimer()
+        lock.unlock()
         DispatchQueue.main.async { [weak self] in
             guard let self = self, !self.timerRunning else { return }
             self.coordinator.takeover.resetSampleBaseline()
@@ -205,10 +211,93 @@ public final class OverlayCompositor {
         timer?.cancel()
         timer = nil
         timerRunning = false
+        ensureIdleTakeoverWatcherIfNeeded()
+    }
+
+    private func stopIdleTakeoverTimer() {
+        idleTakeoverTimer?.cancel()
+        idleTakeoverTimer = nil
+    }
+
+    private func ensureIdleTakeoverWatcherIfNeeded() {
+        lock.lock()
+        let activeLocks = coordinator.locks.activeLockCount()
+        let shouldWatch = !timerRunning && activeLocks > 0
+        if !shouldWatch {
+            stopIdleTakeoverTimer()
+            lock.unlock()
+            return
+        }
+        if idleTakeoverTimer != nil {
+            lock.unlock()
+            return
+        }
+        coordinator.takeover.resetSampleBaseline()
+        let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        t.schedule(deadline: .now() + .milliseconds(125), repeating: .milliseconds(125), leeway: .milliseconds(15))
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            if self.coordinator.locks.activeLockCount() == 0 {
+                self.lock.lock()
+                self.stopIdleTakeoverTimer()
+                self.lock.unlock()
+                return
+            }
+            self.coordinator.takeover.samplePhysicalMouse()
+        }
+        idleTakeoverTimer = t
+        lock.unlock()
+        t.resume()
+    }
+
+    public func notifyLockActivity() {
+        ensureIdleTakeoverWatcherIfNeeded()
+    }
+
+    private func evictIdleSessionsLocked(now: Double) {
+        let expired = sessions.compactMap { (sid, st) -> String? in
+            guard sid != "default",
+                  !st.pinned,
+                  !st.visible,
+                  st.opacity <= 0.01,
+                  st.path.isEmpty,
+                  st.ripples.isEmpty,
+                  (now - st.lastActivityAt) > sessionEvictTtlSec else {
+                return nil
+            }
+            return sid
+        }
+        for sid in expired {
+            sessions.removeValue(forKey: sid)
+        }
+
+        if sessions.count > maxSessions {
+            let candidates = sessions.values
+                .filter { $0.sessionId != "default" && !$0.pinned && $0.path.isEmpty && $0.ripples.isEmpty }
+                .sorted { $0.lastActivityAt < $1.lastActivityAt }
+            var excess = sessions.count - maxSessions
+            for st in candidates where excess > 0 {
+                sessions.removeValue(forKey: st.sessionId)
+                excess -= 1
+            }
+        }
+    }
+
+    public func evictIdleSessions(now: Double = CACurrentMediaTime()) {
+        lock.lock()
+        evictIdleSessionsLocked(now: now)
+        lock.unlock()
+    }
+
+    public func sessionCount() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count
     }
 
     private func getOrCreateSession(_ sessionId: String) -> SessionCursorState {
         let now = CACurrentMediaTime()
+        evictIdleSessionsLocked(now: now)
         if let existing = sessions[sessionId] {
             return existing
         }
@@ -491,6 +580,7 @@ public final class OverlayCompositor {
                 }
             }
         }
+        evictIdleSessionsLocked(now: now)
         lock.unlock()
 
         for ov in overlays {

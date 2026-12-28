@@ -9,7 +9,7 @@ namespace KoffPointerWinCore;
 
 public sealed class DaemonContext
 {
-    public const string DaemonVersion = "0.5.0";
+    public const string DaemonVersion = "0.5.1";
 
     public string SocketPath { get; }
     public OverlayCompositor Compositor { get; }
@@ -73,6 +73,25 @@ public sealed class RpcRouter
         return handler(req, sid, isCancelled ?? (() => false));
     }
 
+    public static double ComputeBatchTtlSec(IReadOnlyList<BatchActionDTO> actions)
+    {
+        var sumWaitMs = 0.0;
+        var sumWaitForMs = 0.0;
+        foreach (var s in actions)
+        {
+            var kind = (s.Action ?? "").Trim().ToLowerInvariant();
+            if (kind == "wait")
+            {
+                sumWaitMs += Math.Max(0.0, Math.Min(5000.0, s.Ms ?? 100.0));
+            }
+            else if (kind == "wait_for")
+            {
+                sumWaitForMs += Math.Max(100.0, Math.Min(15_000.0, s.TimeoutMs ?? 5000.0));
+            }
+        }
+        return Math.Max(15.0, actions.Count * 4.0 + sumWaitMs / 1000.0 + sumWaitForMs / 1000.0 + 5.0);
+    }
+
     private static void AnimateAndWait(
         OverlayCompositor compositor,
         string sessionId,
@@ -87,10 +106,33 @@ public sealed class RpcRouter
         done.Wait(2500);
     }
 
+    private static Task RunTourStopsAsync(
+        OverlayCompositor compositor,
+        string sessionId,
+        IReadOnlyList<(PointD Point, string Label)> stops
+    ) => Task.Run(() =>
+    {
+        for (var i = 0; i < stops.Count; i++)
+        {
+            var (pt, lbl) = stops[i];
+            AnimateAndWait(compositor, sessionId, pt, 48, null, lbl);
+            if (i == 2 || i == 4)
+            {
+                compositor.TriggerClickEffect(sessionId, pt);
+                Thread.Sleep(180);
+            }
+            else
+            {
+                Thread.Sleep(90);
+            }
+        }
+    });
+
     private static (PointD Point, double Width, BoundsDTO? Bounds)? ResolveTarget(
         UiaBridge bridge,
         string sessionId,
         string? appName,
+        string? windowId,
         double? x,
         double? y,
         string? reference,
@@ -99,7 +141,7 @@ public sealed class RpcRouter
     {
         if (!string.IsNullOrWhiteSpace(reference))
         {
-            var b = bridge.BoundsForRef(reference, sessionId, appName);
+            var b = bridge.BoundsForRef(reference, sessionId, appName, windowId);
             if (b != null)
             {
                 return (new PointD(b.X + b.Width / 2.0, b.Y + b.Height / 2.0), b.Width, b);
@@ -189,7 +231,7 @@ public sealed class RpcRouter
 
         router.Register("hover", (req, sid, _) =>
         {
-            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.X, req.Y, req.Ref, req.TargetWidth ?? 44.0);
+            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref, req.TargetWidth ?? 44.0);
             if (resolved == null) return RpcResponse.Failure(req.Id, "Missing hover coordinates or valid ref");
             AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? req.Ref ?? "hover");
             ctx.Compositor.TriggerHighlight(sid, resolved.Value.Bounds);
@@ -204,12 +246,24 @@ public sealed class RpcRouter
 
         router.Register("click", (req, sid, _) =>
         {
-            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.X, req.Y, req.Ref, req.TargetWidth ?? 44.0);
+            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref, req.TargetWidth ?? 44.0);
             if (resolved == null) return RpcResponse.Failure(req.Id, "Missing click coordinates or valid ref");
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "click");
+            if (!pre.Allowed)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid,
+                    ["x"] = resolved.Value.Point.X,
+                    ["y"] = resolved.Value.Point.Y,
+                    ["clicked"] = false,
+                    ["method"] = pre.Reason ?? "blocked-by-safety-guard",
+                });
+            }
             AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? req.Ref ?? "click");
             ctx.Compositor.TriggerHighlight(sid, resolved.Value.Bounds);
             ctx.Compositor.TriggerClickEffect(sid, resolved.Value.Point);
-            var outcome = ctx.UiaBridge.PerformClick(sid, req.AppName, resolved.Value.Point.X, resolved.Value.Point.Y, req.Ref, req.Mode);
+            var outcome = ctx.UiaBridge.PerformClick(sid, req.AppName, resolved.Value.Point.X, resolved.Value.Point.Y, req.Ref, req.Mode, req.WindowId);
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["sessionId"] = sid,
@@ -222,12 +276,24 @@ public sealed class RpcRouter
 
         router.Register("double_click", (req, sid, _) =>
         {
-            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.X, req.Y, req.Ref);
+            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref);
             if (resolved == null) return RpcResponse.Failure(req.Id, "Missing double_click coordinates or valid ref");
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "double_click");
+            if (!pre.Allowed)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid,
+                    ["x"] = resolved.Value.Point.X,
+                    ["y"] = resolved.Value.Point.Y,
+                    ["clicked"] = false,
+                    ["method"] = pre.Reason ?? "blocked-by-safety-guard",
+                });
+            }
             AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? "double_click");
             ctx.Compositor.TriggerHighlight(sid, resolved.Value.Bounds);
             ctx.Compositor.TriggerClickEffect(sid, resolved.Value.Point);
-            var outcome = ctx.UiaBridge.PerformDoubleClick(sid, req.AppName, resolved.Value.Point.X, resolved.Value.Point.Y, req.Ref, req.Mode);
+            var outcome = ctx.UiaBridge.PerformDoubleClick(sid, req.AppName, resolved.Value.Point.X, resolved.Value.Point.Y, req.Ref, req.Mode, req.WindowId);
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["sessionId"] = sid,
@@ -240,12 +306,24 @@ public sealed class RpcRouter
 
         router.Register("right_click", (req, sid, _) =>
         {
-            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.X, req.Y, req.Ref);
+            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref);
             if (resolved == null) return RpcResponse.Failure(req.Id, "Missing right_click coordinates or valid ref");
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "right_click");
+            if (!pre.Allowed)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid,
+                    ["x"] = resolved.Value.Point.X,
+                    ["y"] = resolved.Value.Point.Y,
+                    ["clicked"] = false,
+                    ["method"] = pre.Reason ?? "blocked-by-safety-guard",
+                });
+            }
             AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? "right_click");
             ctx.Compositor.TriggerHighlight(sid, resolved.Value.Bounds);
             ctx.Compositor.TriggerClickEffect(sid, resolved.Value.Point);
-            var outcome = ctx.UiaBridge.PerformRightClick(sid, req.AppName, resolved.Value.Point.X, resolved.Value.Point.Y, req.Ref, req.Mode);
+            var outcome = ctx.UiaBridge.PerformRightClick(sid, req.AppName, resolved.Value.Point.X, resolved.Value.Point.Y, req.Ref, req.Mode, req.WindowId);
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["sessionId"] = sid,
@@ -263,15 +341,25 @@ public sealed class RpcRouter
             if (dx == 0 && dy == 0) return RpcResponse.Failure(req.Id, "Missing non-zero dx/dy");
             double? sx = req.X;
             double? sy = req.Y;
-            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.X, req.Y, req.Ref);
+            var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref);
             if (resolved != null)
             {
+                var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "scroll");
+                if (!pre.Allowed)
+                {
+                    return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                    {
+                        ["sessionId"] = sid,
+                        ["scrolled"] = false,
+                        ["detail"] = pre.Reason ?? "blocked-by-safety-guard",
+                    });
+                }
                 sx = resolved.Value.Point.X;
                 sy = resolved.Value.Point.Y;
                 AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? "scroll");
                 ctx.Compositor.TriggerHighlight(sid, resolved.Value.Bounds);
             }
-            var res = ctx.UiaBridge.PerformScroll(sid, req.AppName, sx, sy, req.Ref, dx, dy, req.Steps ?? 6, req.Mode);
+            var res = ctx.UiaBridge.PerformScroll(sid, req.AppName, sx, sy, req.Ref, dx, dy, req.Steps ?? 6, req.Mode, req.WindowId);
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["sessionId"] = sid,
@@ -282,14 +370,26 @@ public sealed class RpcRouter
 
         router.Register("drag", (req, sid, _) =>
         {
-            var from = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.FromX, req.FromY, req.FromRef);
-            var to = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.ToX, req.ToY, req.ToRef);
+            var from = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.FromX, req.FromY, req.FromRef);
+            var to = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.ToX, req.ToY, req.ToRef);
             if (from == null || to == null) return RpcResponse.Failure(req.Id, "Missing drag from/to coordinates or refs");
+            var g1 = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.FromRef, req.WindowId, from.Value.Point.X, from.Value.Point.Y, "drag-start");
+            if (!g1.Allowed)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["sessionId"] = sid, ["dragged"] = false, ["detail"] = g1.Reason ?? "blocked-by-safety-guard" });
+            }
+            var g2 = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.ToRef, req.WindowId, to.Value.Point.X, to.Value.Point.Y, "drag-end");
+            if (!g2.Allowed)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["sessionId"] = sid, ["dragged"] = false, ["detail"] = g2.Reason ?? "blocked-by-safety-guard" });
+            }
             AnimateAndWait(ctx.Compositor, sid, from.Value.Point, from.Value.Width, req.Preset, req.Label ?? "drag");
-            var res = ctx.UiaBridge.PerformDrag(sid, req.AppName, from.Value.Point, to.Value.Point, req.Steps ?? 18, req.Mode);
+            ctx.Compositor.TriggerHighlight(sid, from.Value.Bounds);
+            var res = ctx.UiaBridge.PerformDrag(sid, req.AppName, from.Value.Point, to.Value.Point, req.Steps ?? 18, req.Mode, req.WindowId);
             if (res.Ok)
             {
                 AnimateAndWait(ctx.Compositor, sid, to.Value.Point, to.Value.Width, MotionPreset.Instant, req.Label ?? "drop");
+                ctx.Compositor.TriggerHighlight(sid, to.Value.Bounds);
             }
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
@@ -303,7 +403,7 @@ public sealed class RpcRouter
         {
             var res = ctx.UiaBridge.WaitForCondition(
                 sid, req.AppName, req.Query, req.Role, req.State ?? "present",
-                req.TimeoutMs ?? 5000.0, req.PollMs ?? 150.0, req.MaxDepth ?? 16, isCancelled
+                req.TimeoutMs ?? 5000.0, req.PollMs ?? 150.0, req.MaxDepth ?? 16, isCancelled, req.WindowId
             );
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
@@ -323,7 +423,9 @@ public sealed class RpcRouter
             var cy = sh * 0.48;
             var rx = Math.Min(280.0, sw * 0.22);
             var ry = Math.Min(155.0, sh * 0.19);
-            var stops = new[]
+            var multi = req.Multi ?? false;
+
+            var stopsA = new[]
             {
                 (new PointD(cx - rx, cy - ry * 0.5), $"{sid} · ready"),
                 (new PointD(cx, cy - ry), $"{sid} · move"),
@@ -331,18 +433,29 @@ public sealed class RpcRouter
                 (new PointD(cx + rx * 0.4, cy + ry), $"{sid} · verify"),
                 (new PointD(cx - rx * 0.6, cy + ry * 0.6), $"{sid} · done"),
             };
-            foreach (var (pt, lbl) in stops)
+
+            var tasks = new List<Task> { RunTourStopsAsync(ctx.Compositor, sid, stopsA) };
+
+            if (multi)
             {
-                AnimateAndWait(ctx.Compositor, sid, pt, 48, null, lbl);
-                if (lbl.EndsWith("click") || lbl.EndsWith("done"))
+                var secondId = sid == "coder" ? "researcher" : "coder";
+                ctx.Compositor.SetSkin(secondId, CursorSkin.Secondary());
+                var stopsB = new[]
                 {
-                    ctx.Compositor.TriggerClickEffect(sid, pt);
-                }
+                    (new PointD(cx + rx, cy + ry * 0.5), $"{secondId} · scan"),
+                    (new PointD(cx, cy + ry), $"{secondId} · analyze"),
+                    (new PointD(cx - rx, cy + ry * 0.3), $"{secondId} · click"),
+                    (new PointD(cx - rx * 0.2, cy - ry * 0.8), $"{secondId} · summary"),
+                    (new PointD(cx + rx * 0.65, cy - ry * 0.5), $"{secondId} · done"),
+                };
+                tasks.Add(RunTourStopsAsync(ctx.Compositor, secondId, stopsB));
             }
+
+            Task.WaitAll(tasks.ToArray(), TimeSpan.FromSeconds(8));
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["completed"] = true,
-                ["multi"] = req.Multi ?? false,
+                ["multi"] = multi,
                 ["sessions"] = ctx.Compositor.ListCursors(),
             });
         });
@@ -389,7 +502,7 @@ public sealed class RpcRouter
         router.Register("type_text", (req, sid, _) =>
         {
             if (req.Text == null) return RpcResponse.Failure(req.Id, "Missing text");
-            var res = ctx.UiaBridge.TypeText(sid, req.Ref, req.Text, req.AppName);
+            var res = ctx.UiaBridge.TypeText(sid, req.Ref, req.Text, req.AppName, req.WindowId);
             var payload = new Dictionary<string, object?> { ["typed"] = res.Typed };
             if (res.Reason != null) payload["reason"] = res.Reason;
             return RpcResponse.Success(req.Id, payload);
@@ -408,6 +521,7 @@ public sealed class RpcRouter
         {
             if (string.IsNullOrWhiteSpace(req.AppName)) return RpcResponse.Failure(req.Id, "Missing appName");
             var res = ctx.Coordinator.Locks.Acquire(req.AppName, sid, req.TtlSec ?? 15.0, req.WindowId, req.WaitMs ?? 0.0);
+            if (res.Acquired) ctx.Compositor.NotifyLockActivity();
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["acquired"] = res.Acquired,
@@ -421,6 +535,7 @@ public sealed class RpcRouter
         router.Register("unlock_app", (req, sid, _) =>
         {
             var count = ctx.Coordinator.Locks.Release(req.AppName, req.WindowId, sid);
+            ctx.Compositor.NotifyLockActivity();
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["releasedCount"] = count,
@@ -482,7 +597,7 @@ public sealed class RpcRouter
 
         var stopOnError = req.StopOnError ?? true;
         var acquiredForBatch = false;
-        var dynamicTtl = Math.Max(15.0, req.Actions.Count * 4.0 + 10.0);
+        var dynamicTtl = ComputeBatchTtlSec(req.Actions);
 
         if (!string.IsNullOrWhiteSpace(req.AppName))
         {
@@ -492,6 +607,7 @@ public sealed class RpcRouter
                 return RpcResponse.Failure(req.Id, $"Window locked by session '{lockRes.Holder}' for app '{lockRes.AppKey}'");
             }
             acquiredForBatch = !lockRes.Renewed;
+            ctx.Compositor.NotifyLockActivity();
         }
 
         try
@@ -507,6 +623,7 @@ public sealed class RpcRouter
                 var step = req.Actions[i];
                 var kind = (step.Action ?? "").Trim().ToLowerInvariant();
                 var app = step.AppName ?? req.AppName;
+                var wid = req.WindowId;
                 bool ok;
                 string detail;
 
@@ -523,7 +640,7 @@ public sealed class RpcRouter
                         break;
                     case "hover":
                     {
-                        var r = ResolveTarget(ctx.UiaBridge, sid, app, step.X, step.Y, step.Ref);
+                        var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
                             AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? step.Ref ?? "hover");
@@ -536,41 +653,72 @@ public sealed class RpcRouter
                     }
                     case "click":
                     {
-                        var r = ResolveTarget(ctx.UiaBridge, sid, app, step.X, step.Y, step.Ref);
+                        var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
-                            AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? step.Ref ?? "click");
-                            ctx.Compositor.TriggerHighlight(sid, r.Value.Bounds);
-                            ctx.Compositor.TriggerClickEffect(sid, r.Value.Point);
-                            var c = ctx.UiaBridge.PerformClick(sid, app, r.Value.Point.X, r.Value.Point.Y, step.Ref, step.Mode);
-                            ok = c.Clicked;
-                            detail = c.Method;
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "click");
+                            if (!pre.Allowed)
+                            {
+                                ok = false;
+                                detail = pre.Reason ?? "blocked-by-safety-guard";
+                            }
+                            else
+                            {
+                                AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? step.Ref ?? "click");
+                                ctx.Compositor.TriggerHighlight(sid, r.Value.Bounds);
+                                ctx.Compositor.TriggerClickEffect(sid, r.Value.Point);
+                                var c = ctx.UiaBridge.PerformClick(sid, app, r.Value.Point.X, r.Value.Point.Y, step.Ref, step.Mode, wid);
+                                ok = c.Clicked;
+                                detail = c.Method;
+                            }
                         }
                         else { ok = false; detail = "missing coords/ref"; }
                         break;
                     }
                     case "double_click":
                     {
-                        var r = ResolveTarget(ctx.UiaBridge, sid, app, step.X, step.Y, step.Ref);
+                        var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
-                            AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? "double_click");
-                            var c = ctx.UiaBridge.PerformDoubleClick(sid, app, r.Value.Point.X, r.Value.Point.Y, step.Ref, step.Mode);
-                            ok = c.Clicked;
-                            detail = c.Method;
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "double_click");
+                            if (!pre.Allowed)
+                            {
+                                ok = false;
+                                detail = pre.Reason ?? "blocked-by-safety-guard";
+                            }
+                            else
+                            {
+                                AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? "double_click");
+                                ctx.Compositor.TriggerHighlight(sid, r.Value.Bounds);
+                                ctx.Compositor.TriggerClickEffect(sid, r.Value.Point);
+                                var c = ctx.UiaBridge.PerformDoubleClick(sid, app, r.Value.Point.X, r.Value.Point.Y, step.Ref, step.Mode, wid);
+                                ok = c.Clicked;
+                                detail = c.Method;
+                            }
                         }
                         else { ok = false; detail = "missing coords/ref"; }
                         break;
                     }
                     case "right_click":
                     {
-                        var r = ResolveTarget(ctx.UiaBridge, sid, app, step.X, step.Y, step.Ref);
+                        var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
-                            AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? "right_click");
-                            var c = ctx.UiaBridge.PerformRightClick(sid, app, r.Value.Point.X, r.Value.Point.Y, step.Ref, step.Mode);
-                            ok = c.Clicked;
-                            detail = c.Method;
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "right_click");
+                            if (!pre.Allowed)
+                            {
+                                ok = false;
+                                detail = pre.Reason ?? "blocked-by-safety-guard";
+                            }
+                            else
+                            {
+                                AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? "right_click");
+                                ctx.Compositor.TriggerHighlight(sid, r.Value.Bounds);
+                                ctx.Compositor.TriggerClickEffect(sid, r.Value.Point);
+                                var c = ctx.UiaBridge.PerformRightClick(sid, app, r.Value.Point.X, r.Value.Point.Y, step.Ref, step.Mode, wid);
+                                ok = c.Clicked;
+                                detail = c.Method;
+                            }
                         }
                         else { ok = false; detail = "missing coords/ref"; }
                         break;
@@ -580,18 +728,46 @@ public sealed class RpcRouter
                         var dx = step.Dx ?? 0;
                         var dy = step.Dy ?? 0;
                         if (dx == 0 && dy == 0) { ok = false; detail = "missing dx/dy"; break; }
-                        var res = ctx.UiaBridge.PerformScroll(sid, app, step.X, step.Y, step.Ref, dx, dy, step.Steps ?? 6, step.Mode);
+                        double? sx = step.X;
+                        double? sy = step.Y;
+                        var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
+                        if (r != null)
+                        {
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "scroll");
+                            if (!pre.Allowed)
+                            {
+                                ok = false;
+                                detail = pre.Reason ?? "blocked-by-safety-guard";
+                                break;
+                            }
+                            sx = r.Value.Point.X;
+                            sy = r.Value.Point.Y;
+                            AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? "scroll");
+                            ctx.Compositor.TriggerHighlight(sid, r.Value.Bounds);
+                        }
+                        var res = ctx.UiaBridge.PerformScroll(sid, app, sx, sy, step.Ref, dx, dy, step.Steps ?? 6, step.Mode, wid);
                         ok = res.Ok;
                         detail = res.Detail;
                         break;
                     }
                     case "drag":
                     {
-                        var from = ResolveTarget(ctx.UiaBridge, sid, app, step.FromX, step.FromY, step.FromRef);
-                        var to = ResolveTarget(ctx.UiaBridge, sid, app, step.ToX, step.ToY, step.ToRef);
+                        var from = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.FromX, step.FromY, step.FromRef);
+                        var to = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.ToX, step.ToY, step.ToRef);
                         if (from != null && to != null)
                         {
-                            var res = ctx.UiaBridge.PerformDrag(sid, app, from.Value.Point, to.Value.Point, step.Steps ?? 18, step.Mode);
+                            var g1 = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.FromRef, wid, from.Value.Point.X, from.Value.Point.Y, "drag-start");
+                            if (!g1.Allowed) { ok = false; detail = g1.Reason ?? "blocked-by-safety-guard"; break; }
+                            var g2 = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.ToRef, wid, to.Value.Point.X, to.Value.Point.Y, "drag-end");
+                            if (!g2.Allowed) { ok = false; detail = g2.Reason ?? "blocked-by-safety-guard"; break; }
+                            AnimateAndWait(ctx.Compositor, sid, from.Value.Point, from.Value.Width, step.Preset, step.Label ?? "drag");
+                            ctx.Compositor.TriggerHighlight(sid, from.Value.Bounds);
+                            var res = ctx.UiaBridge.PerformDrag(sid, app, from.Value.Point, to.Value.Point, step.Steps ?? 18, step.Mode, wid);
+                            if (res.Ok)
+                            {
+                                AnimateAndWait(ctx.Compositor, sid, to.Value.Point, to.Value.Width, MotionPreset.Instant, step.Label ?? "drop");
+                                ctx.Compositor.TriggerHighlight(sid, to.Value.Bounds);
+                            }
                             ok = res.Ok;
                             detail = res.Detail;
                         }
@@ -601,7 +777,7 @@ public sealed class RpcRouter
                     case "type":
                         if (step.Text != null)
                         {
-                            var t = ctx.UiaBridge.TypeText(sid, step.Ref, step.Text, app);
+                            var t = ctx.UiaBridge.TypeText(sid, step.Ref, step.Text, app, wid);
                             ok = t.Typed;
                             detail = t.Typed ? $"typed {step.Text.Length} chars" : (t.Reason ?? "type failed");
                         }
@@ -628,7 +804,7 @@ public sealed class RpcRouter
                     {
                         var wf = ctx.UiaBridge.WaitForCondition(
                             sid, app, step.Query, step.Role, step.State ?? "present",
-                            step.TimeoutMs ?? 5000.0, step.PollMs ?? 150.0, step.MaxDepth ?? 16, isCancelled
+                            step.TimeoutMs ?? 5000.0, step.PollMs ?? 150.0, step.MaxDepth ?? 16, isCancelled, wid
                         );
                         ok = wf.Satisfied;
                         detail = wf.Satisfied ? $"wait_for {wf.State} in {(int)wf.ElapsedMs}ms ({wf.MatchedCount})" : (wf.Reason ?? "timeout");
@@ -665,8 +841,9 @@ public sealed class RpcRouter
         {
             if (acquiredForBatch && !string.IsNullOrWhiteSpace(req.AppName))
             {
-                ctx.Coordinator.Locks.Release(req.AppName, req.WindowId, sid);
+                ctx.Coordinator.Locks.Release(req.AppName, req.WindowId, sid, exactScopeOnly: true);
             }
+            ctx.Compositor.NotifyLockActivity();
         }
     }
 }

@@ -53,13 +53,32 @@ export class McpToolRegistry {
   }
 }
 
+export function isHaltDetail(detail: unknown): detail is string {
+  if (typeof detail !== 'string') return false;
+  const d = detail.trim();
+  return (
+    d === 'paused-by-human' ||
+    d === 'yielded-to-human' ||
+    d === 'blocked-secure-field' ||
+    d === 'blocked-secure-event-input' ||
+    d.startsWith('blocked-by-safety-guard')
+  );
+}
+
+export function extractHaltReasonFromError(message: string): string | null {
+  const m = message.match(
+    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-by-safety-guard[^\s"']*)/,
+  );
+  return m ? m[1] : null;
+}
+
 export function createDefaultToolRegistry(): McpToolRegistry {
   const registry = new McpToolRegistry();
 
   registry.register({
     name: 'pointer_status',
     description:
-      'Return 120Hz daemon status (v0.5.0), active virtual cursors, window locks, pause state, OS permissions, and cumulative token telemetry.',
+      'Return 120Hz daemon status (v0.5.1), active virtual cursors, window locks, pause state, OS permissions, and cumulative token telemetry.',
     annotations: {
       title: 'Get Daemon & Cursor Status',
       readOnlyHint: true,
@@ -183,7 +202,7 @@ export function createDefaultToolRegistry(): McpToolRegistry {
         mode: {
           type: 'string',
           enum: ['auto', 'compact', 'diff', 'topk', 'raw'],
-          default: 'compact',
+          default: 'auto',
           description: 'Compression mode: auto (compact then diff), compact, diff, topk, or raw JSON.',
         },
         query: { type: 'string', description: 'Natural-language query for mode="topk".' },
@@ -222,6 +241,11 @@ export function createDefaultToolRegistry(): McpToolRegistry {
           type: 'string',
           description: 'Optional target windowId to scope inspection when an app has multiple windows.',
         },
+        viewportOnly: {
+          type: 'boolean',
+          default: false,
+          description: 'Opt-in clipping to windowBounds (menuitem, ocr_text, and popup roles remain exempt).',
+        },
       },
       required: ['appName'],
       additionalProperties: false,
@@ -229,12 +253,13 @@ export function createDefaultToolRegistry(): McpToolRegistry {
     execute: async (args, { client, optimizer }) => {
       const appName = String(args.appName ?? '');
       const sessionId = typeof args.sessionId === 'string' ? args.sessionId : 'default';
-      const mode = (typeof args.mode === 'string' ? args.mode : 'compact') as SnapshotMode;
+      const mode = (typeof args.mode === 'string' ? args.mode : 'auto') as SnapshotMode;
       const interactiveOnly = args.interactiveOnly !== false;
       const maxDepth = typeof args.maxDepth === 'number' ? args.maxDepth : 8;
       const maxVisited = typeof args.maxVisited === 'number' ? args.maxVisited : 2000;
       const ocrFallback = Boolean(args.ocrFallback);
       const windowId = typeof args.windowId === 'string' ? args.windowId : undefined;
+      const viewportOnly = Boolean(args.viewportOnly);
       const query = typeof args.query === 'string' ? args.query : '';
       const topK = typeof args.topK === 'number' ? args.topK : 8;
 
@@ -246,6 +271,9 @@ export function createDefaultToolRegistry(): McpToolRegistry {
         ocrFallback,
         windowId,
       });
+      const resolvedWindowId = windowId ?? snap.windowId;
+      const viewport =
+        viewportOnly && interactiveOnly && mode !== 'topk' ? snap.windowBounds : undefined;
       const { optimization, telemetry } = optimizer.optimize({
         sessionId,
         appName: snap.appName,
@@ -253,6 +281,11 @@ export function createDefaultToolRegistry(): McpToolRegistry {
         mode,
         query,
         topK,
+        viewport,
+        windowId: resolvedWindowId,
+        interactiveOnly,
+        maxDepth,
+        ocrFallback,
       });
 
       const stats = {
@@ -458,6 +491,18 @@ export function createDefaultToolRegistry(): McpToolRegistry {
       const stopOnError = args.stopOnError !== false;
       const res = await client.batch({ sessionId, appName, windowId, waitMs, actions, stopOnError });
       const telemetry = optimizer.recordBatch(actions.length);
+      const haltStep = Array.isArray(res.results)
+        ? res.results.find((r) => !r.ok && isHaltDetail(r.detail))
+        : undefined;
+      if (haltStep) {
+        return {
+          ...res,
+          telemetry,
+          halted: true,
+          haltReason: haltStep.detail,
+          retryable: false,
+        };
+      }
       return { ...res, telemetry };
     },
   });

@@ -306,4 +306,118 @@ describe('4-layer token optimizer', () => {
     expect(second.optimization.dsl).toBe('=unchanged');
     expect(second.telemetry.layers.diff.count).toBe(1);
   });
+
+  it('TOKEN-01: isolates 6-tuple diff baselines and exempts popup/menu/ocr roles from viewport clipping', () => {
+    const win1: AxElement[] = [
+      {
+        ref: '@e1',
+        role: 'button',
+        name: 'Save',
+        value: '',
+        enabled: true,
+        bounds: { x: 100, y: 100, width: 80, height: 32 },
+      },
+      {
+        ref: '@e2',
+        role: 'menuitem',
+        name: 'Popup Item Outside',
+        value: '',
+        enabled: true,
+        bounds: { x: 2500, y: 1800, width: 120, height: 28 },
+      },
+      {
+        ref: '@v1',
+        role: 'ocr_text',
+        name: 'Canvas Label',
+        value: '',
+        enabled: true,
+        bounds: { x: 3000, y: 2000, width: 100, height: 24 },
+      },
+      {
+        ref: '@e3',
+        role: 'button',
+        name: 'Far Offscreen Button',
+        value: '',
+        enabled: true,
+        bounds: { x: 3200, y: 2400, width: 80, height: 32 },
+      },
+    ];
+
+    const compressed = compressSnapshot(win1, {
+      viewport: { x: 0, y: 0, width: 1000, height: 700 },
+    });
+    expect(compressed.dsl).toContain('Save');
+    expect(compressed.dsl).toContain('Popup Item Outside');
+    expect(compressed.dsl).toContain('Canvas Label');
+    expect(compressed.dsl).not.toContain('Far Offscreen Button');
+
+    const opt = new SnapshotOptimizer();
+    // Default omitted mode MUST be 'auto'
+    const a1 = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrFallback: false,
+      elements: [win1[0]!],
+    });
+    expect(a1.optimization.effectiveMode).toBe('compact');
+
+    const a2 = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrFallback: false,
+      elements: [win1[0]!],
+    });
+    expect(a2.optimization.mode).toBe('unchanged');
+
+    // Different windowId, interactiveOnly, maxDepth, or ocrFallback MUST NOT hit w1 baseline
+    const otherWin = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w2',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrFallback: false,
+      elements: [win1[0]!],
+    });
+    expect(otherWin.optimization.effectiveMode).toBe('compact');
+
+    const allMode = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: false,
+      maxDepth: 8,
+      ocrFallback: false,
+      elements: [win1[0]!],
+    });
+    expect(allMode.optimization.effectiveMode).toBe('compact');
+
+    const deeper = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 16,
+      ocrFallback: false,
+      elements: [win1[0]!],
+    });
+    expect(deeper.optimization.effectiveMode).toBe('compact');
+
+    const ocrOn = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrFallback: true,
+      elements: [win1[0]!],
+    });
+    expect(ocrOn.optimization.effectiveMode).toBe('compact');
+  });
 });

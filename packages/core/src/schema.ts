@@ -514,6 +514,7 @@ export const StudioSnapshotRequestSchema = z.object({
   maxVisited: z.number().int().min(50).max(8000).optional(),
   ocrFallback: z.boolean().optional(),
   windowId: z.string().optional(),
+  viewportOnly: z.boolean().optional(),
 });
 
 export const StudioAppClickRequestSchema = z.object({

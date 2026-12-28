@@ -1,6 +1,8 @@
 # `koff-pointer` — Architecture & Product Specification
 
-> **Open-source macOS desktop agent runtime with 120Hz human-like virtual cursors, customizable multi-session skins, on-device Vision OCR fallback, and token-frugal AX perception.**
+> **Open-source cross-platform (macOS & Windows) desktop agent runtime with 120Hz human-like virtual cursors, customizable multi-session skins, on-device Vision OCR fallback, and token-frugal AX/UIA perception.**
+
+> See [docs/PRODUCT_EVOLUTION_SPEC.md](./docs/PRODUCT_EVOLUTION_SPEC.md) for the Candidate A product charter (`SAFE`, `CONC`, `TOKEN`, `OPS`) and `v0.5.1` → `v0.6.5` roadmap.
 
 ---
 
@@ -12,32 +14,32 @@
 
 ---
 
-## 2. Two-Layer Architecture (`v0.4.0`)
+## 2. Two-Layer Dual-OS Architecture (`v0.5.1`)
 
 ```text
-[AI Agents: Claude / Cursor / Antigravity / Custom]
+[AI Agents: Claude / Codex / Cursor / Antigravity / Custom]
           │  CLI (`@koff-pointer/cli`, `doctor`, `0600` cache) or stdio MCP
 ┌─────────▼────────────────────────────────────────────────────┐
 │  TypeScript Layer  (packages/core · cli · mcp · apps/studio) │
 │  ├─ Skin Registry (8 presets, resolveSkinPreset) & Physics   │
-│  ├─ Optimizer v2: auto · Prune · Fold · Diff · Top-K · Batch │
-│  ├─ TokenTelemetryTracker (session/app stateful diff cache)  │
-│  ├─ Stdio MCP Server (6 tools, JSON-RPC 2.0, 2024-11-05)     │
+│  ├─ Optimizer v2: auto default · 6-tuple cache · viewportOnly│
+│  ├─ TokenTelemetryTracker (session/app/window/opts isolated) │
+│  ├─ Stdio MCP Server (6 tools, JSON-RPC 2.0, halt contract)  │
 │  └─ Pointer Studio UI (http://127.0.0.1:4173)                │
-└─────────────────────────────┬────────────────────────────────┘
-                              │ AF_UNIX NDJSON (`/tmp/koff-pointer.sock`, 0600)
-┌─────────────────────────────▼────────────────────────────────┐
-│  Swift Native macOS Core  (native/mac-core, 0 external deps) │
-│  ├─ UnixSocketServer (lstat · SO_NOSIGPIPE · 1MiB · timeouts)│
-│  ├─ OverlayCompositor (per-display CGDisplayBounds + HiLite) │
-│  ├─ MotionPhysics (Fitts · Min-Jerk · Cubic Bézier)          │
-│  ├─ CursorRenderer (5 shapes + Trail + Ripple + Highlight)   │
-│  ├─ SessionCoordinator (app#windowId locks + TakeoverGuard)  │
-│  ├─ SafetyGuard (deny list · AXSecureTextField · 0600 audit) │
-│  ├─ RefStore (per-session/app @eN AX + @vN OCR refs)         │
-│  ├─ VisionOcrBridge (on-device ScreenCaptureKit + Vision)    │
-│  └─ AXBridge (BFS + viewport priority · 11 actions)          │
-└──────────────────────────────────────────────────────────────┘
+└──────────────┬─────────────────────────────────┬─────────────┘
+               │ AF_UNIX NDJSON (`0600`)         │ Named Pipe (CurrentUser SID)
+┌──────────────▼─────────────────┐ ┌─────────────▼───────────────────────────┐
+│  macOS Core (native/mac-core)  │ │  Windows Core (native/win-core, .NET 8) │
+│  Swift 5.9+, 0 external deps   │ │  0 NuGet deps, AllowUnsafeBlocks=false  │
+│  ├─ UnixSocketServer (`lstat`) │ │  ├─ NamedPipeServer (SID ACL)           │
+│  ├─ OverlayCompositor (per-dsp)│ │  ├─ OverlayCompositor (DIB backbuffer)  │
+│  ├─ MotionPhysics / Renderer   │ │  ├─ CursorRenderer (DPI + SvgPathCache) │
+│  ├─ SessionCoordinator (4-st)  │ │  ├─ SessionCoordinator (4-st + FocusG)  │
+│  ├─ SafetyGuard (0600 audit)   │ │  ├─ SafetyGuard (preflight + IsPassword)│
+│  ├─ RefStore (win-scoped LRU)  │ │  ├─ RefStore (win-scoped LRU)           │
+│  ├─ VisionOcrBridge (on-device)│ │  ├─ WindowsOcrBridge (stub -> v0.6.0)   │
+│  └─ AXBridge (safe CF casts)   │ │  └─ UiaBridge (cycle guard + SendInput) │
+└────────────────────────────────┘ └─────────────────────────────────────────┘
 ```
 
 ### Design Invariants
@@ -125,8 +127,11 @@ $$
 - **Universal agent onboarding (`MCP + SKILL.md`)**: `setup --apply` now configures both MCP and `SKILL.md` for **Antigravity** (`~/.gemini/config/mcp_config.json`), **Claude Code** (`~/.claude.json`), and **Codex** (`~/.codex/config.toml` surgical TOML merger with Windows backslash escaping), plus **Cursor** and **Claude Desktop** (macOS & Windows `%APPDATA%`). Added `AGENTS.md`, `CLAUDE.md`, and `llms.txt`.
 - **Dual-OS GitHub Actions CI**: Parallel `macos-15` (Swift + TS) and `windows-latest` (`.NET 8` + TS + live Named Pipe smoke check).
 
-### Milestone 6 — `v0.5.0+` (Planned)
-- Cross-platform Linux backend (X11/Wayland AT-SPI2).
-- Bundled Windows Media OCR WinRT projection / opt-in OCR pack.
-- Portable cursor skin bundle export/import (`.cursor-skin.json`) with preset gallery sharing.
-- Optional dark/light gallery theme switcher in Pointer Studio.
+### Milestone 5.1 — `v0.5.1` Candidate A Foundation (Completed)
+- **Safety & Halt Contract (`SAFE-01`, `SAFE-02`)**: Removed all `as!` force casts in `AXBridge.swift` via `CFGetTypeID` guards; added `PreflightTargetAllowed` before Windows cursor animations and `FocusedElement.Current.IsPassword` guard on ref-less `TypeText`/`PressKey`; unified 4-state `HumanTakeoverMonitor` (`24.0px` default / `KOFF_POINTER_TAKEOVER_PX`, `1.25s` hold, independent `{ paused, humanActive }`, low-power `125ms` idle watcher while locks are active) and cross-session `ForegroundFocusGuard` (`focus-locked-by-other-session`); wired `@koff-pointer/mcp` automated test suite into `pnpm test` with structured `{ halted: true, haltReason, retryable: false }` detection across both non-throwing payloads and thrown errors.
+- **End-to-End Window Isolation & Windows Parity (`CONC-01`, `CONC-02a`, `CONC-03`)**: Added `exactScopeOnly` lock release preventing `batch` auto-locks from clearing existing `app#windowId` locks; aligned Windows `ExecuteBatch` dynamic TTL (`wait` + `wait_for`); scoped `RefStore` to `(sessionId, appKey, windowId?)` with no cross-app fallback on explicit `appName` and `1800s`/LRU-64 eviction (plus `OverlayCompositor` `300s`/LRU-64 unpinned idle eviction); propagated `req.windowId` into all `BatchStepHandler`s; added `UiaBridge` `GetRuntimeId()` cycle guard, normalized `SendInput` drag, cumulative `WHEEL_DELTA` scroll & horizontal sign alignment (`dx > 0` right); upgraded Windows `OverlayCompositor` to persistent `CreateDIBSection` backbuffer + dirty-rect clipping, `shcore.dll` Per-Monitor DPI scaling, LRU-32 `SvgPathCache` (`m/l/c/q/z`), exact `MotionPhysics` parity, `ExecuteBatch` visual effects, and concurrent `demo_tour --multi`.
+- **Token Optimizer Isolation & Breaking Default Migration (`TOKEN-01`)**: Expanded `TokenTelemetryTracker.cacheKey` to 6-tuple (`sessionId::appName::windowId::interactiveOnly::maxDepth::ocrFallback`); added opt-in `viewportOnly` with per-element exemption for `menuitem`, `ocr_text`, and popup roles; fixed CLI `compact` dynamic `daemonVersion` caching.
+  > **Breaking Default Migration (`v0.5.0` → `v0.5.1`)**: `pointer_snapshot` (MCP), `SnapshotOptimizer.optimize`, and Pointer Studio (`/api/apps/snapshot`) now default to **`mode: "auto"`** instead of `"compact"` (matching `AGENTS.md`, `SKILL.md`, and `SERVER_INSTRUCTIONS`). First call for a given 6-tuple returns `compact`; subsequent calls return incremental `diff` / `=unchanged`. Stateless callers requiring full DSL every call should pass `mode: "compact"` explicitly.
+
+### Milestone 6 — `v0.6.0` ~ `v0.6.5` (Planned — Candidate A)
+- See [docs/PRODUCT_EVOLUTION_SPEC.md](./docs/PRODUCT_EVOLUTION_SPEC.md): `preferredWindowId` fail-closed root selection (`CONC-02b`), zero-NuGet Windows window-isolated Native OCR + `FromPoint` & macOS `--headless` (`CONC-04`), lock-atomic `batch` `afterSnapshot` + `wait_for matchedRef` (`TOKEN-02`), click-through Status HUD + Studio Live Console (`SAFE-03`), `doctor` Windows UIPI/OCR/override warnings (`SAFE-04`), Redacted Action Trace & replay (`OPS-01`), and cross-OS benchmark harness (`OPS-02`).

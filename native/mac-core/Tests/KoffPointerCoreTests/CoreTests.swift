@@ -533,4 +533,115 @@ final class KoffPointerCoreTests: XCTestCase {
         XCTAssertTrue(content.contains("\"action\":\"shutdown\""))
         XCTAssertTrue(content.contains("\"status\":\"requested\""))
     }
+
+    func testAXBridgeSafeCastingAndHorizontalScrollSign() {
+        let badString: CFTypeRef = "not-an-ax-object" as CFString
+        let badBool: CFTypeRef = kCFBooleanTrue
+        XCTAssertNil(AXBridge.castAXValue(badString))
+        XCTAssertNil(AXBridge.castAXValue(badBool))
+        XCTAssertNil(AXBridge.castAXElement(badString))
+        XCTAssertNil(AXBridge.castAXElement(badBool))
+
+        // Contract: dx > 0 scrolls right, dy < 0 scrolls down -> macOS wheel2 must be negated
+        let axes = AXBridge.scrollWheelAxes(dx: 120, dy: -80)
+        XCTAssertEqual(axes.wheel1, -80)
+        XCTAssertEqual(axes.wheel2, -120)
+    }
+
+    func testWindowLockExactScopePreservesWindowLockAcrossAppBatch() {
+        let scheduler = WindowLockScheduler()
+        let w1 = scheduler.acquire(appName: "Chrome", windowId: "w1", sessionId: "s1", ttlSec: 10)
+        XCTAssertTrue(w1.acquired)
+        let appWide = scheduler.acquire(appName: "Chrome", windowId: nil, sessionId: "s1", ttlSec: 10)
+        XCTAssertTrue(appWide.acquired)
+        XCTAssertFalse(appWide.renewed)
+
+        // Exact release of app-wide batch lock MUST preserve s1's chrome#w1 lock
+        let removed = scheduler.release(appName: "Chrome", windowId: nil, sessionId: "s1", exactScopeOnly: true)
+        XCTAssertEqual(removed, 1)
+        let remaining = scheduler.listLocks()
+        XCTAssertEqual(remaining.count, 1)
+        XCTAssertEqual(remaining[0].appKey, "chrome#w1")
+    }
+
+    func testRefStoreWindowIsolationNoCrossAppFallbackAndEviction() {
+        let store = RefStore(ttlSec: 10.0, maxSessions: 2)
+        let b1 = BoundsDTO(x: 1, y: 2, width: 10, height: 10)
+        let b2 = BoundsDTO(x: 100, y: 200, width: 20, height: 20)
+        let baseNow = 1000.0
+
+        store.mergeOcrEntries(sessionId: "s1", appName: "Chrome", ocrEntries: ["@v1": b1], windowId: "w1", now: baseNow)
+        store.mergeOcrEntries(sessionId: "s1", appName: "Chrome", ocrEntries: ["@v1": b2], windowId: "w2", now: baseNow)
+
+        if case .ocr(let got1) = store.target(for: "@v1", sessionId: "s1", appName: "Chrome", windowId: "w1", now: baseNow) {
+            XCTAssertEqual(got1.x, 1)
+        } else { XCTFail("Expected w1 ref") }
+        if case .ocr(let got2) = store.target(for: "@v1", sessionId: "s1", appName: "Chrome", windowId: "w2", now: baseNow) {
+            XCTAssertEqual(got2.x, 100)
+        } else { XCTFail("Expected w2 ref") }
+
+        // Explicit appName MUST NOT fall back to another app
+        XCTAssertNil(store.target(for: "@v1", sessionId: "s1", appName: "Safari", now: baseNow))
+
+        // LRU eviction when > maxSessions (2 non-default sessions)
+        store.mergeOcrEntries(sessionId: "s2", appName: "App", ocrEntries: ["@v1": b1], now: baseNow + 1)
+        store.mergeOcrEntries(sessionId: "s3", appName: "App", ocrEntries: ["@v1": b2], now: baseNow + 2)
+        XCTAssertNil(store.target(for: "@v1", sessionId: "s1", appName: "Chrome", windowId: "w1", now: baseNow + 2))
+        XCTAssertNotNil(store.target(for: "@v1", sessionId: "s3", appName: "App", now: baseNow + 2))
+
+        // TTL eviction
+        store.evictExpired(now: baseNow + 20.0)
+        XCTAssertEqual(store.scopeCount(), 0)
+    }
+
+    func testOverlayCompositorIdleSessionEvictionPreservesDefaultAndPinned() {
+        let comp = OverlayCompositor(coordinator: SessionCoordinator())
+        let farFuture = CACurrentMediaTime() + 400.0
+        _ = comp.showCursor(sessionId: "temp1", point: CGPoint(x: 10, y: 10), label: "t", pinned: false)
+        comp.hideCursor(sessionId: "temp1")
+        _ = comp.showCursor(sessionId: "pinned1", point: CGPoint(x: 20, y: 20), label: "p", pinned: true)
+
+        XCTAssertEqual(comp.sessionCount(), 3) // default, temp1, pinned1
+        comp.evictIdleSessions(now: farFuture)
+        XCTAssertEqual(comp.sessionCount(), 2) // default, pinned1 remain
+        let ids = Set(comp.listCursors().map(\.sessionId))
+        XCTAssertTrue(ids.contains("default"))
+        XCTAssertTrue(ids.contains("pinned1"))
+        XCTAssertFalse(ids.contains("temp1"))
+    }
+
+    func testHumanTakeoverIndependentStateThresholdAndFocusGuard() {
+        let mon = HumanTakeoverMonitor(env: [:])
+        XCTAssertEqual(mon.thresholdPx(), 24.0)
+        mon.recordPhysicalSample(point: CGPoint(x: 100, y: 100), now: 10.0)
+        mon.recordPhysicalSample(point: CGPoint(x: 120, y: 100), now: 10.1) // 20px < 24px
+        XCTAssertFalse(mon.state(withinSec: 1.25, now: 10.2).humanActive)
+
+        mon.recordPhysicalSample(point: CGPoint(x: 130, y: 100), now: 10.3) // 30px >= 24px
+        let sActive = mon.state(withinSec: 1.25, now: 10.4)
+        XCTAssertFalse(sActive.paused)
+        XCTAssertTrue(sActive.humanActive)
+        XCTAssertTrue(mon.shouldBlockAgentInput(withinSec: 1.25, now: 10.4))
+
+        // paused must remain independent of humanActive after hold expires
+        mon.setPaused(true)
+        let sPaused = mon.state(withinSec: 1.25, now: 20.0)
+        XCTAssertTrue(sPaused.paused)
+        XCTAssertFalse(sPaused.humanActive)
+        XCTAssertTrue(mon.shouldBlockAgentInput(withinSec: 1.25, now: 20.0))
+
+        // Env override
+        let custom = HumanTakeoverMonitor(env: ["KOFF_POINTER_TAKEOVER_PX": "48"])
+        XCTAssertEqual(custom.thresholdPx(), 48.0)
+
+        // ForegroundFocusGuard reentrant for same session, exclusive across sessions
+        let fg = ForegroundFocusGuard()
+        XCTAssertTrue(fg.tryEnter(sessionId: "a"))
+        XCTAssertTrue(fg.tryEnter(sessionId: "a"))
+        XCTAssertFalse(fg.tryEnter(sessionId: "b"))
+        fg.exit(sessionId: "a")
+        XCTAssertFalse(fg.tryEnter(sessionId: "b"))
+        fg.exit(sessionId: "a")
+        XCTAssertTrue(fg.tryEnter(sessionId: "b"))
+    }
 }

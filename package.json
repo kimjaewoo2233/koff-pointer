@@ -1,6 +1,6 @@
 {
   "name": "koff-pointer-monorepo",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "engines": {
     "node": ">=20"
@@ -9,7 +9,7 @@
   "scripts": {
     "build:native": "node scripts/build-native.mjs",
     "build": "pnpm --filter @koff-pointer/core build && pnpm --filter @koff-pointer/cli build && pnpm --filter @koff-pointer/mcp build && pnpm --filter @koff-pointer/studio build",
-    "test": "pnpm --filter @koff-pointer/core test && pnpm --filter @koff-pointer/cli test && pnpm --filter @koff-pointer/studio test",
+    "test": "pnpm --filter @koff-pointer/core test && pnpm --filter @koff-pointer/cli test && pnpm --filter @koff-pointer/mcp test && pnpm --filter @koff-pointer/studio test",
     "typecheck": "pnpm --filter @koff-pointer/core typecheck && pnpm --filter @koff-pointer/cli typecheck && pnpm --filter @koff-pointer/mcp typecheck && pnpm --filter @koff-pointer/studio typecheck",
     "daemon": "node packages/cli/dist/cli.js daemon start",
     "mcp": "node packages/mcp/dist/server.js",

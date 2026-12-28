@@ -143,7 +143,12 @@ public final class WindowLockScheduler {
         }
     }
 
-    public func release(appName: String?, windowId: String? = nil, sessionId: String) -> Int {
+    public func release(
+        appName: String?,
+        windowId: String? = nil,
+        sessionId: String,
+        exactScopeOnly: Bool = false
+    ) -> Int {
         condition.lock()
         defer { condition.unlock() }
         purgeExpiredLocked(monoNow: CACurrentMediaTime())
@@ -152,8 +157,8 @@ public final class WindowLockScheduler {
         if let raw = appName, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let baseApp = normalizeKey(raw)
             let normWid = normalizeWindowId(windowId)
-            if let wid = normWid {
-                let key = composeKey(baseApp: baseApp, windowId: wid)
+            if exactScopeOnly || normWid != nil {
+                let key = composeKey(baseApp: baseApp, windowId: normWid)
                 if let existing = activeLocks[key], existing.sessionId == sessionId {
                     activeLocks.removeValue(forKey: key)
                     removed = 1
@@ -183,6 +188,13 @@ public final class WindowLockScheduler {
         return removed
     }
 
+    public func activeLockCount() -> Int {
+        condition.lock()
+        defer { condition.unlock() }
+        purgeExpiredLocked(monoNow: CACurrentMediaTime())
+        return activeLocks.count
+    }
+
     public func listLocks() -> [WindowLockDTO] {
         condition.lock()
         defer { condition.unlock() }
@@ -192,14 +204,29 @@ public final class WindowLockScheduler {
 }
 
 public final class HumanTakeoverMonitor {
+    public static let defaultMoveThresholdPx: Double = 24.0
+    public static let defaultHoldSec: Double = 1.25
+
     private let lock = NSLock()
     private var paused: Bool = false
     private let autoGuard: Bool = true
+    private let moveThresholdPx: Double
     private var lastPhysicalPos: CGPoint?
     private var lastPhysicalMoveAt: Double = 0.0
     private var syntheticInputDepth: Int = 0
 
-    public init() {}
+    public init(env: [String: String] = ProcessInfo.processInfo.environment) {
+        if let raw = env["KOFF_POINTER_TAKEOVER_PX"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Double(raw), parsed.isFinite {
+            self.moveThresholdPx = max(4.0, min(200.0, parsed))
+        } else {
+            self.moveThresholdPx = Self.defaultMoveThresholdPx
+        }
+    }
+
+    public func thresholdPx() -> Double {
+        moveThresholdPx
+    }
 
     public func resetSampleBaseline() {
         let loc = CGEvent(source: nil)?.location
@@ -230,32 +257,35 @@ public final class HumanTakeoverMonitor {
         return syntheticInputDepth > 0
     }
 
-    public func samplePhysicalMouse() {
-        guard let loc = CGEvent(source: nil)?.location else { return }
-        let now = CACurrentMediaTime()
-
+    public func recordPhysicalSample(point loc: CGPoint, now: Double = CACurrentMediaTime()) {
         lock.lock()
+        defer { lock.unlock() }
         if syntheticInputDepth > 0 {
-            lock.unlock()
             return
         }
         if let prev = lastPhysicalPos {
             let dist = hypot(Double(loc.x - prev.x), Double(loc.y - prev.y))
-            if dist > 35.0 {
+            if dist >= moveThresholdPx {
                 lastPhysicalMoveAt = now
                 lastPhysicalPos = loc
             }
         } else {
             lastPhysicalPos = loc
         }
-        lock.unlock()
     }
 
-    public func isHumanActive(withinSec: Double = 1.2) -> Bool {
-        let now = CACurrentMediaTime()
-        lock.lock()
-        defer { lock.unlock() }
-        return paused || (autoGuard && lastPhysicalMoveAt > 0.0 && (now - lastPhysicalMoveAt) < withinSec)
+    public func samplePhysicalMouse() {
+        guard let loc = CGEvent(source: nil)?.location else { return }
+        recordPhysicalSample(point: loc, now: CACurrentMediaTime())
+    }
+
+    public func shouldBlockAgentInput(withinSec: Double = HumanTakeoverMonitor.defaultHoldSec, now: Double = CACurrentMediaTime()) -> Bool {
+        let st = state(withinSec: withinSec, now: now)
+        return st.paused || st.humanActive
+    }
+
+    public func isHumanActive(withinSec: Double = HumanTakeoverMonitor.defaultHoldSec) -> Bool {
+        shouldBlockAgentInput(withinSec: withinSec)
     }
 
     public func setPaused(_ value: Bool) {
@@ -264,12 +294,47 @@ public final class HumanTakeoverMonitor {
         lock.unlock()
     }
 
-    public func state(withinSec: Double = 1.2) -> (paused: Bool, humanActive: Bool) {
-        let now = CACurrentMediaTime()
+    public func state(withinSec: Double = HumanTakeoverMonitor.defaultHoldSec, now: Double = CACurrentMediaTime()) -> (paused: Bool, humanActive: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        let active = paused || (autoGuard && lastPhysicalMoveAt > 0.0 && (now - lastPhysicalMoveAt) < withinSec)
-        return (paused, active)
+        let humanActive = autoGuard && lastPhysicalMoveAt > 0.0 && (now - lastPhysicalMoveAt) < withinSec
+        return (paused, humanActive)
+    }
+}
+
+/// Guards Tier 2 physical input fallbacks against cross-session foreground focus stealing.
+public final class ForegroundFocusGuard {
+    private let lock = NSLock()
+    private var holderSessionId: String?
+    private var depth: Int = 0
+
+    public init() {}
+
+    public func tryEnter(sessionId: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if holderSessionId == nil || holderSessionId == sessionId {
+            holderSessionId = sessionId
+            depth += 1
+            return true
+        }
+        return false
+    }
+
+    public func exit(sessionId: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard holderSessionId == sessionId else { return }
+        depth = max(0, depth - 1)
+        if depth == 0 {
+            holderSessionId = nil
+        }
+    }
+
+    public func activeSession() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return holderSessionId
     }
 }
 
@@ -277,12 +342,15 @@ public final class SessionCoordinator {
     public static let shared = SessionCoordinator()
     public let locks: WindowLockScheduler
     public let takeover: HumanTakeoverMonitor
+    public let focusGuard: ForegroundFocusGuard
 
     public init(
         locks: WindowLockScheduler = WindowLockScheduler(),
-        takeover: HumanTakeoverMonitor = HumanTakeoverMonitor()
+        takeover: HumanTakeoverMonitor = HumanTakeoverMonitor(),
+        focusGuard: ForegroundFocusGuard = ForegroundFocusGuard()
     ) {
         self.locks = locks
         self.takeover = takeover
+        self.focusGuard = focusGuard
     }
 }

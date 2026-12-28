@@ -7,6 +7,7 @@ import QuartzCore
 public struct ClickExecutionRequest {
     public let sessionId: String
     public let appName: String?
+    public let windowId: String?
     public let x: Double
     public let y: Double
     public let ref: String?
@@ -15,6 +16,7 @@ public struct ClickExecutionRequest {
     public init(
         sessionId: String,
         appName: String? = nil,
+        windowId: String? = nil,
         x: Double,
         y: Double,
         ref: String? = nil,
@@ -22,6 +24,7 @@ public struct ClickExecutionRequest {
     ) {
         self.sessionId = sessionId
         self.appName = appName
+        self.windowId = windowId
         self.x = x
         self.y = y
         self.ref = ref
@@ -73,7 +76,7 @@ private struct SafetyGuardClickStrategy: ClickStrategy {
                 return ClickExecutionOutcome(clicked: false, method: res.reason ?? "blocked-by-safety-guard")
             }
         }
-        if let ref = request.ref, case .ax(let el) = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName) {
+        if let ref = request.ref, case .ax(let el) = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName, windowId: request.windowId) {
             let res = bridge.safetyGuard.checkElementAllowed(el, action: "click")
             if !res.allowed {
                 return ClickExecutionOutcome(clicked: false, method: res.reason ?? "blocked-by-safety-guard")
@@ -91,7 +94,7 @@ private struct AxFocusInputClickStrategy: ClickStrategy {
     func attempt(_ request: ClickExecutionRequest, bridge: AXBridge) -> ClickExecutionOutcome? {
         guard request.mode != "physical" else { return nil }
         if let ref = request.ref {
-            guard let target = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName) else {
+            guard let target = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName, windowId: request.windowId) else {
                 return nil
             }
             guard case .ax(let el) = target else { return nil } // Skip AX focus for .ocr targets
@@ -111,7 +114,7 @@ private struct AxFocusInputClickStrategy: ClickStrategy {
 private struct AxRefClickStrategy: ClickStrategy {
     func attempt(_ request: ClickExecutionRequest, bridge: AXBridge) -> ClickExecutionOutcome? {
         guard request.mode != "physical", let ref = request.ref else { return nil }
-        guard case .ax(let el) = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName) else {
+        guard case .ax(let el) = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName, windowId: request.windowId) else {
             return nil // Skip AX press for .ocr targets
         }
         guard bridge.pressElementWalkingParents(el) else { return nil }
@@ -123,7 +126,7 @@ private struct AxPositionClickStrategy: ClickStrategy {
     func attempt(_ request: ClickExecutionRequest, bridge: AXBridge) -> ClickExecutionOutcome? {
         guard request.mode != "physical" else { return nil }
         if let ref = request.ref,
-           let target = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName),
+           let target = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName, windowId: request.windowId),
            target.isOcr {
             return nil // Do not let background Canvas swallow .ocr clicks
         }
@@ -146,6 +149,10 @@ private struct CGEventFallbackClickStrategy: ClickStrategy {
         if !ptRes.allowed {
             return ClickExecutionOutcome(clicked: false, method: ptRes.reason ?? "blocked-by-safety-guard")
         }
+        guard bridge.coordinator.focusGuard.tryEnter(sessionId: request.sessionId) else {
+            return ClickExecutionOutcome(clicked: false, method: "focus-locked-by-other-session")
+        }
+        defer { bridge.coordinator.focusGuard.exit(sessionId: request.sessionId) }
         guard let src = CGEventSource(stateID: .hidSystemState) else {
             return ClickExecutionOutcome(clicked: false, method: "none")
         }
@@ -303,16 +310,33 @@ public final class AXBridge {
         return b
     }
 
+    public static func castAXValue(_ ref: CFTypeRef?) -> AXValue? {
+        guard let ref = ref, CFGetTypeID(ref) == AXValueGetTypeID() else { return nil }
+        return unsafeBitCast(ref, to: AXValue.self)
+    }
+
+    public static func castAXElement(_ ref: CFTypeRef?) -> AXUIElement? {
+        guard let ref = ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(ref, to: AXUIElement.self)
+    }
+
+    /// Cross-platform scroll sign alignment: dy < 0 scrolls down, dx > 0 scrolls right.
+    /// macOS CGEvent wheel2 uses positive=left, so horizontal delta is negated.
+    public static func scrollWheelAxes(dx: Int, dy: Int) -> (wheel1: Int32, wheel2: Int32) {
+        (Int32(dy), Int32(-dx))
+    }
+
     private func boundsAttr(_ el: AXUIElement) -> BoundsDTO? {
         var posRef: CFTypeRef?
         var sizeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(el, kAXPositionAttribute as CFString, &posRef) == .success,
               AXUIElementCopyAttributeValue(el, kAXSizeAttribute as CFString, &sizeRef) == .success,
-              let pv = posRef, let sv = sizeRef else { return nil }
+              let pv = Self.castAXValue(posRef),
+              let sv = Self.castAXValue(sizeRef) else { return nil }
         var pos = CGPoint.zero
         var size = CGSize.zero
-        guard AXValueGetValue(pv as! AXValue, .cgPoint, &pos),
-              AXValueGetValue(sv as! AXValue, .cgSize, &size),
+        guard AXValueGetValue(pv, .cgPoint, &pos),
+              AXValueGetValue(sv, .cgSize, &size),
               size.width > 1, size.height > 1 else { return nil }
         return BoundsDTO(
             x: Double(pos.x),
@@ -339,11 +363,10 @@ public final class AXBridge {
     private func focusedSystemElement() -> AXUIElement? {
         let sysWide = AXUIElementCreateSystemWide()
         var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
-              let el = ref else {
+        guard AXUIElementCopyAttributeValue(sysWide, kAXFocusedUIElementAttribute as CFString, &ref) == .success else {
             return nil
         }
-        return (el as! AXUIElement)
+        return Self.castAXElement(ref)
     }
 
     private func matchesApp(_ app: NSRunningApplication, query: String) -> Bool {
@@ -480,11 +503,11 @@ public final class AXBridge {
         var winRef: CFTypeRef?
         var rootEl: AXUIElement = appEl
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
-           let w = winRef {
-            rootEl = w as! AXUIElement
+           let w = Self.castAXElement(winRef) {
+            rootEl = w
         } else if AXUIElementCopyAttributeValue(appEl, kAXMainWindowAttribute as CFString, &winRef) == .success,
-                  let w = winRef {
-            rootEl = w as! AXUIElement
+                  let w = Self.castAXElement(winRef) {
+            rootEl = w
         }
 
         let axWindowBounds = boundsAttr(rootEl)
@@ -572,6 +595,7 @@ public final class AXBridge {
             sessionId: sessionId,
             appName: appName,
             entries: storeEntries,
+            windowId: preferredWindowId ?? resolvedWid,
             setLatest: updateLatestApp
         )
 
@@ -595,6 +619,7 @@ public final class AXBridge {
                     sessionId: sessionId,
                     appName: appName,
                     ocrEntries: ocr.boundsByRef,
+                    windowId: preferredWindowId ?? resolvedWid,
                     setLatest: updateLatestApp
                 )
             }
@@ -613,8 +638,8 @@ public final class AXBridge {
         )
     }
 
-    public func boundsForRef(_ ref: String, sessionId: String = "default", appName: String? = nil) -> BoundsDTO? {
-        guard let target = refStore.target(for: ref, sessionId: sessionId, appName: appName) else {
+    public func boundsForRef(_ ref: String, sessionId: String = "default", appName: String? = nil, windowId: String? = nil) -> BoundsDTO? {
+        guard let target = refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) else {
             return nil
         }
         switch target {
@@ -649,8 +674,8 @@ public final class AXBridge {
 
         var winRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &winRef) == .success,
-           let w = winRef {
-            _ = AXUIElementPerformAction(w as! AXUIElement, kAXRaiseAction as CFString)
+           let w = Self.castAXElement(winRef) {
+            _ = AXUIElementPerformAction(w, kAXRaiseAction as CFString)
         }
     }
 
@@ -706,8 +731,8 @@ public final class AXBridge {
             }
             var parentRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
-               let p = parentRef {
-                current = (p as! AXUIElement)
+               let p = Self.castAXElement(parentRef) {
+                current = p
             } else {
                 break
             }
@@ -718,12 +743,13 @@ public final class AXBridge {
     public func performClick(
         sessionId: String = "default",
         appName: String? = nil,
+        windowId: String? = nil,
         x: Double,
         y: Double,
         ref: String?,
         mode: String?
     ) -> (clicked: Bool, method: String) {
-        let request = ClickExecutionRequest(sessionId: sessionId, appName: appName, x: x, y: y, ref: ref, mode: mode)
+        let request = ClickExecutionRequest(sessionId: sessionId, appName: appName, windowId: windowId, x: x, y: y, ref: ref, mode: mode)
         for strategy in clickPipeline {
             if let outcome = strategy.attempt(request, bridge: self) {
                 safetyGuard.recordAudit(action: "click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: outcome.method)
@@ -736,6 +762,7 @@ public final class AXBridge {
     public func performDoubleClick(
         sessionId: String = "default",
         appName: String? = nil,
+        windowId: String? = nil,
         x: Double,
         y: Double,
         ref: String?,
@@ -753,6 +780,10 @@ public final class AXBridge {
         if mode != "physical" && coordinator.takeover.state().humanActive {
             return (false, "yielded-to-human")
         }
+        guard coordinator.focusGuard.tryEnter(sessionId: sessionId) else {
+            return (false, "focus-locked-by-other-session")
+        }
+        defer { coordinator.focusGuard.exit(sessionId: sessionId) }
         guard let src = CGEventSource(stateID: .hidSystemState) else { return (false, "none") }
         let savedPos = CGEvent(source: src)?.location
         let pt = CGPoint(x: x, y: y)
@@ -784,6 +815,7 @@ public final class AXBridge {
     public func performRightClick(
         sessionId: String = "default",
         appName: String? = nil,
+        windowId: String? = nil,
         x: Double,
         y: Double,
         ref: String?,
@@ -801,7 +833,7 @@ public final class AXBridge {
 
         // Prefer zero-cursor AXShowMenu for .ax targets in virtual mode
         if mode != "physical", let ref = ref,
-           case .ax(let el) = refStore.target(for: ref, sessionId: sessionId, appName: appName) {
+           case .ax(let el) = refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) {
             if AXUIElementPerformAction(el, "AXShowMenu" as CFString) == .success {
                 safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref, status: "ax-show-menu")
                 return (true, "ax-show-menu")
@@ -811,6 +843,10 @@ public final class AXBridge {
         if mode != "physical" && coordinator.takeover.state().humanActive {
             return (false, "yielded-to-human")
         }
+        guard coordinator.focusGuard.tryEnter(sessionId: sessionId) else {
+            return (false, "focus-locked-by-other-session")
+        }
+        defer { coordinator.focusGuard.exit(sessionId: sessionId) }
         guard let src = CGEventSource(stateID: .hidSystemState) else { return (false, "none") }
         let savedPos = CGEvent(source: src)?.location
         let pt = CGPoint(x: x, y: y)
@@ -835,6 +871,7 @@ public final class AXBridge {
     public func performScroll(
         sessionId: String = "default",
         appName: String? = nil,
+        windowId: String? = nil,
         x: Double?,
         y: Double?,
         ref: String?,
@@ -853,6 +890,10 @@ public final class AXBridge {
         if mode != "physical" && coordinator.takeover.state().humanActive {
             return (false, "yielded-to-human")
         }
+        guard coordinator.focusGuard.tryEnter(sessionId: sessionId) else {
+            return (false, "focus-locked-by-other-session")
+        }
+        defer { coordinator.focusGuard.exit(sessionId: sessionId) }
         guard let src = CGEventSource(stateID: .hidSystemState) else { return (false, "no-event-source") }
         let savedPos = CGEvent(source: src)?.location
         let targetPt: CGPoint
@@ -897,12 +938,13 @@ public final class AXBridge {
             sentX = cumX
             sentY = cumY
 
+            let axes = Self.scrollWheelAxes(dx: stepX, dy: stepY)
             if let evt = CGEvent(
                 scrollWheelEvent2Source: src,
                 units: .pixel,
                 wheelCount: UInt32(2),
-                wheel1: Int32(stepY),
-                wheel2: Int32(stepX),
+                wheel1: axes.wheel1,
+                wheel2: axes.wheel2,
                 wheel3: Int32(0)
             ) {
                 evt.location = targetPt
@@ -925,6 +967,7 @@ public final class AXBridge {
     public func performDrag(
         sessionId: String = "default",
         appName: String? = nil,
+        windowId: String? = nil,
         fromPt: CGPoint,
         toPt: CGPoint,
         steps: Int = 18,
@@ -948,6 +991,11 @@ public final class AXBridge {
         if hypot(Double(toPt.x - fromPt.x), Double(toPt.y - fromPt.y)) < 1.0 {
             return (true, "drag-noop")
         }
+
+        guard coordinator.focusGuard.tryEnter(sessionId: sessionId) else {
+            return (false, "focus-locked-by-other-session")
+        }
+        defer { coordinator.focusGuard.exit(sessionId: sessionId) }
 
         guard let src = CGEventSource(stateID: .hidSystemState) else { return (false, "no-event-source") }
         let savedPos = CGEvent(source: src)?.location
@@ -1007,6 +1055,7 @@ public final class AXBridge {
     public func waitForCondition(
         sessionId: String,
         appName: String?,
+        windowId: String? = nil,
         query: String?,
         role: String?,
         state: String,
@@ -1064,6 +1113,7 @@ public final class AXBridge {
                 maxVisited: 2000,
                 interactiveOnly: true,
                 ocrFallback: false,
+                preferredWindowId: windowId,
                 updateLatestApp: true
             )
             if let err = snap.error {
@@ -1113,7 +1163,7 @@ public final class AXBridge {
         }
     }
 
-    public func typeText(sessionId: String = "default", ref: String?, text: String, appName: String? = nil) -> (typed: Bool, reason: String?) {
+    public func typeText(sessionId: String = "default", ref: String?, text: String, appName: String? = nil, windowId: String? = nil) -> (typed: Bool, reason: String?) {
         if coordinator.takeover.state().paused {
             return (false, "paused-by-human")
         }
@@ -1122,7 +1172,7 @@ public final class AXBridge {
             if !s.allowed { return (false, s.reason) }
         }
 
-        if let r = ref, let target = refStore.target(for: r, sessionId: sessionId, appName: appName), case .ax(let el) = target {
+        if let r = ref, let target = refStore.target(for: r, sessionId: sessionId, appName: appName, windowId: windowId), case .ax(let el) = target {
             let appCheck = safetyGuard.checkElementAllowed(el, action: "type_text")
             if !appCheck.allowed { return (false, appCheck.reason) }
             let secCheck = safetyGuard.checkSecureInputAllowed(isSecureField: isSecureElement(el), action: "type_text", sessionId: sessionId)
@@ -1139,6 +1189,11 @@ public final class AXBridge {
             let secCheck = safetyGuard.checkSecureInputAllowed(isSecureField: focusedSecure, action: "type_text", sessionId: sessionId)
             if !secCheck.allowed { return (false, secCheck.reason) }
         }
+
+        guard coordinator.focusGuard.tryEnter(sessionId: sessionId) else {
+            return (false, "focus-locked-by-other-session")
+        }
+        defer { coordinator.focusGuard.exit(sessionId: sessionId) }
 
         guard let src = CGEventSource(stateID: .privateState) else { return (false, "no-event-source") }
         let utf16 = Array(text.utf16)
@@ -1179,6 +1234,11 @@ public final class AXBridge {
         let focusedSecure = focusedSystemElement().map { isSecureElement($0) } ?? false
         let secCheck = safetyGuard.checkSecureInputAllowed(isSecureField: focusedSecure, action: "press_key", sessionId: sessionId)
         if !secCheck.allowed { return (false, secCheck.reason) }
+
+        guard coordinator.focusGuard.tryEnter(sessionId: sessionId) else {
+            return (false, "focus-locked-by-other-session")
+        }
+        defer { coordinator.focusGuard.exit(sessionId: sessionId) }
 
         guard let code = KeyboardKeyMap.keyCodes[key.lowercased()],
               let src = CGEventSource(stateID: .privateState),

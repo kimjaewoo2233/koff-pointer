@@ -100,6 +100,39 @@ public sealed class OverlayCompositor : IDisposable
     [DllImport("gdi32.dll")]
     private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFOHEADER
+    {
+        public uint BiSize;
+        public int BiWidth;
+        public int BiHeight;
+        public ushort BiPlanes;
+        public ushort BiBitCount;
+        public uint BiCompression;
+        public uint BiSizeImage;
+        public int BiXPelsPerMeter;
+        public int BiYPelsPerMeter;
+        public uint BiClrUsed;
+        public uint BiClrImportant;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BITMAPINFO
+    {
+        public BITMAPINFOHEADER BmiHeader;
+        public uint BmiColors;
+    }
+
+    [DllImport("gdi32.dll", SetLastError = true)]
+    private static extern IntPtr CreateDIBSection(
+        IntPtr hdc,
+        ref BITMAPINFO pbmi,
+        uint usage,
+        out IntPtr ppvBits,
+        IntPtr hSection,
+        uint offset
+    );
+
     [DllImport("gdi32.dll")]
     private static extern bool DeleteObject(IntPtr hObject);
 
@@ -134,15 +167,29 @@ public sealed class OverlayCompositor : IDisposable
     private readonly List<TargetHighlight> _highlights = new();
     private readonly bool _headless;
     private readonly double _fadeIdleSec = 5.0;
+    private readonly double _sessionEvictTtlSec = 300.0;
+    private readonly int _maxSessions = 64;
 
     private Thread? _uiThread;
     private LayeredOverlayForm? _form;
     private System.Windows.Forms.Timer? _uiTimer;
     private System.Threading.Timer? _headlessTimer;
+    private System.Threading.Timer? _idleTakeoverTimer;
     private readonly ManualResetEventSlim _uiReady = new(false);
     private volatile bool _disposed;
     private bool _timerRunning;
     private Rectangle _virtualBounds = new(0, 0, 1920, 1080);
+
+    // Persistent CreateDIBSection backbuffer (reallocated only when virtual screen dimensions change)
+    private IntPtr _backScreenDc = IntPtr.Zero;
+    private IntPtr _backMemDc = IntPtr.Zero;
+    private IntPtr _backDib = IntPtr.Zero;
+    private IntPtr _backOldObj = IntPtr.Zero;
+    private IntPtr _backBits = IntPtr.Zero;
+    private Bitmap? _backBitmap;
+    private int _backWidth;
+    private int _backHeight;
+    private Rectangle? _prevDirtyRect;
 
     public bool IsHeadless => _headless;
 
@@ -261,6 +308,7 @@ public sealed class OverlayCompositor : IDisposable
     private void EnsureTimerRunningLocked()
     {
         if (_disposed || _timerRunning) return;
+        StopIdleTakeoverTimerLocked();
         _timerRunning = true;
         _coordinator.Takeover.ResetSampleBaseline();
 
@@ -308,10 +356,97 @@ public sealed class OverlayCompositor : IDisposable
                 // ignore
             }
         }
+        EnsureIdleTakeoverWatcherLocked();
+    }
+
+    private void StopIdleTakeoverTimerLocked()
+    {
+        _idleTakeoverTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+    }
+
+    private void EnsureIdleTakeoverWatcherLocked()
+    {
+        if (_disposed || _timerRunning || _coordinator.Locks.ActiveLockCount() == 0)
+        {
+            StopIdleTakeoverTimerLocked();
+            return;
+        }
+        _coordinator.Takeover.ResetSampleBaseline();
+        if (_idleTakeoverTimer == null)
+        {
+            _idleTakeoverTimer = new System.Threading.Timer(_ =>
+            {
+                if (_disposed) return;
+                if (_coordinator.Locks.ActiveLockCount() == 0)
+                {
+                    lock (_lock) StopIdleTakeoverTimerLocked();
+                    return;
+                }
+                _coordinator.Takeover.SamplePointer();
+            }, null, 125, 125);
+        }
+        else
+        {
+            _idleTakeoverTimer.Change(125, 125);
+        }
+    }
+
+    public void NotifyLockActivity()
+    {
+        lock (_lock)
+        {
+            EnsureIdleTakeoverWatcherLocked();
+        }
+    }
+
+    private void EvictIdleSessionsLocked(double now)
+    {
+        var expired = _sessions
+            .Where(kv =>
+                kv.Key != "default" &&
+                !kv.Value.Pinned &&
+                !kv.Value.Visible &&
+                kv.Value.Opacity <= 0.01 &&
+                kv.Value.Path.Count == 0 &&
+                kv.Value.Ripples.Count == 0 &&
+                (now - kv.Value.LastActivityAt) > _sessionEvictTtlSec)
+            .Select(kv => kv.Key)
+            .ToList();
+        foreach (var sid in expired) _sessions.Remove(sid);
+
+        if (_sessions.Count > _maxSessions)
+        {
+            var candidates = _sessions.Values
+                .Where(s => s.SessionId != "default" && !s.Pinned && s.Path.Count == 0 && s.Ripples.Count == 0)
+                .OrderBy(s => s.LastActivityAt)
+                .ToList();
+            var excess = _sessions.Count - _maxSessions;
+            foreach (var c in candidates)
+            {
+                if (excess <= 0) break;
+                _sessions.Remove(c.SessionId);
+                excess--;
+            }
+        }
+    }
+
+    public void EvictIdleSessions(double? nowMono = null)
+    {
+        var now = nowMono ?? MonoNow();
+        lock (_lock)
+        {
+            EvictIdleSessionsLocked(now);
+        }
+    }
+
+    public int SessionCount()
+    {
+        lock (_lock) return _sessions.Count;
     }
 
     private SessionCursorState GetOrCreateLocked(string sessionId, double now)
     {
+        EvictIdleSessionsLocked(now);
         if (!_sessions.TryGetValue(sessionId, out var state))
         {
             var skin = sessionId == "coder" ? CursorSkin.Secondary() : CursorSkin.Default();
@@ -356,32 +491,73 @@ public sealed class OverlayCompositor : IDisposable
 
     public void HideCursor(string? sessionId)
     {
+        var completions = new List<Action>();
+        var needsClearFrame = false;
+
         lock (_lock)
         {
             if (string.IsNullOrWhiteSpace(sessionId))
             {
                 foreach (var s in _sessions.Values)
                 {
+                    if (s.Visible || s.Opacity > 0.01 || s.Trail.Count > 0 || s.Ripples.Count > 0)
+                        needsClearFrame = true;
                     s.Visible = false;
+                    s.Pinned = false;
                     s.Opacity = 0.0;
                     s.Path.Clear();
                     s.Trail.Clear();
                     s.Ripples.Clear();
-                    s.MoveCompletion?.Invoke();
-                    s.MoveCompletion = null;
+                    if (s.MoveCompletion != null)
+                    {
+                        completions.Add(s.MoveCompletion);
+                        s.MoveCompletion = null;
+                    }
+                }
+                if (_highlights.Count > 0)
+                {
+                    needsClearFrame = true;
+                    _highlights.Clear();
                 }
             }
             else if (_sessions.TryGetValue(sessionId, out var s))
             {
+                if (s.Visible || s.Opacity > 0.01 || s.Trail.Count > 0 || s.Ripples.Count > 0)
+                    needsClearFrame = true;
                 s.Visible = false;
+                s.Pinned = false;
                 s.Opacity = 0.0;
                 s.Path.Clear();
                 s.Trail.Clear();
                 s.Ripples.Clear();
-                s.MoveCompletion?.Invoke();
-                s.MoveCompletion = null;
+                if (s.MoveCompletion != null)
+                {
+                    completions.Add(s.MoveCompletion);
+                    s.MoveCompletion = null;
+                }
+                if (_highlights.RemoveAll(h => h.SessionId == sessionId) > 0)
+                {
+                    needsClearFrame = true;
+                }
             }
-            EnsureTimerRunningLocked();
+        }
+
+        // Invoke completion callbacks OUTSIDE _lock to avoid reentrancy deadlocks.
+        foreach (var cb in completions)
+        {
+            cb();
+        }
+
+        if (needsClearFrame && !_headless && _form != null && !_form.IsDisposed)
+        {
+            try
+            {
+                _form.BeginInvoke(() => TickAndRender(renderGdi: true));
+            }
+            catch
+            {
+                // ignore shutdown race
+            }
         }
     }
 
@@ -565,6 +741,8 @@ public sealed class OverlayCompositor : IDisposable
             _highlights.RemoveAll(h => (now - h.StartedAtSec) >= h.DurationSec);
             if (_highlights.Count > 0) anyActive = true;
 
+            EvictIdleSessionsLocked(now);
+
             drawHighlights = _highlights.ToList();
             drawCursors = _sessions.Values
                 .Where(s => s.Visible || s.Ripples.Count > 0 || s.Trail.Count > 0)
@@ -588,6 +766,136 @@ public sealed class OverlayCompositor : IDisposable
         }
     }
 
+    public static Rectangle? ComputeDirtyBounds(
+        IReadOnlyList<TargetHighlight> highlights,
+        IReadOnlyList<(PointD Pos, CursorSkin Skin, double Opacity, double Scale, string Label, List<PointD> Trail, List<ClickRipple> Ripples)> cursors,
+        Rectangle virtualBounds
+    )
+    {
+        var hasAny = false;
+        var minX = int.MaxValue;
+        var minY = int.MaxValue;
+        var maxX = int.MinValue;
+        var maxY = int.MinValue;
+
+        void Expand(double x, double y, double w, double h, int pad)
+        {
+            hasAny = true;
+            minX = Math.Min(minX, (int)Math.Floor(x) - pad);
+            minY = Math.Min(minY, (int)Math.Floor(y) - pad);
+            maxX = Math.Max(maxX, (int)Math.Ceiling(x + w) + pad);
+            maxY = Math.Max(maxY, (int)Math.Ceiling(y + h) + pad);
+        }
+
+        foreach (var hl in highlights)
+        {
+            Expand(hl.Rect.X, hl.Rect.Y, hl.Rect.Width, hl.Rect.Height, 12);
+        }
+        foreach (var c in cursors)
+        {
+            if (c.Opacity > 0.01)
+            {
+                Expand(c.Pos.X, c.Pos.Y, c.Skin.Size * 2, c.Skin.Size * 2, 260);
+            }
+            foreach (var tp in c.Trail)
+            {
+                Expand(tp.X, tp.Y, 0, 0, 24);
+            }
+            foreach (var rp in c.Ripples)
+            {
+                Expand(rp.Center.X, rp.Center.Y, 0, 0, 140);
+            }
+        }
+
+        if (!hasAny) return null;
+        var local = Rectangle.FromLTRB(
+            Math.Max(0, minX - virtualBounds.Left),
+            Math.Max(0, minY - virtualBounds.Top),
+            Math.Min(virtualBounds.Width, maxX - virtualBounds.Left),
+            Math.Min(virtualBounds.Height, maxY - virtualBounds.Top)
+        );
+        return (local.Width > 0 && local.Height > 0) ? local : null;
+    }
+
+    private void ReleaseBackbuffer()
+    {
+        _backBitmap?.Dispose();
+        _backBitmap = null;
+        if (_backMemDc != IntPtr.Zero && _backOldObj != IntPtr.Zero)
+        {
+            SelectObject(_backMemDc, _backOldObj);
+        }
+        _backOldObj = IntPtr.Zero;
+        if (_backDib != IntPtr.Zero)
+        {
+            DeleteObject(_backDib);
+            _backDib = IntPtr.Zero;
+        }
+        if (_backMemDc != IntPtr.Zero)
+        {
+            DeleteDC(_backMemDc);
+            _backMemDc = IntPtr.Zero;
+        }
+        if (_backScreenDc != IntPtr.Zero)
+        {
+            ReleaseDC(IntPtr.Zero, _backScreenDc);
+            _backScreenDc = IntPtr.Zero;
+        }
+        _backBits = IntPtr.Zero;
+        _backWidth = 0;
+        _backHeight = 0;
+        _prevDirtyRect = null;
+    }
+
+    private bool EnsureBackbuffer(int width, int height)
+    {
+        if (_backBitmap != null && _backMemDc != IntPtr.Zero && _backWidth == width && _backHeight == height)
+        {
+            return true;
+        }
+        ReleaseBackbuffer();
+
+        _backScreenDc = GetDC(IntPtr.Zero);
+        if (_backScreenDc == IntPtr.Zero) return false;
+        _backMemDc = CreateCompatibleDC(_backScreenDc);
+        if (_backMemDc == IntPtr.Zero)
+        {
+            ReleaseBackbuffer();
+            return false;
+        }
+
+        var bmi = new BITMAPINFO
+        {
+            BmiHeader = new BITMAPINFOHEADER
+            {
+                BiSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
+                BiWidth = width,
+                BiHeight = -height, // top-down DIB
+                BiPlanes = 1,
+                BiBitCount = 32,
+                BiCompression = 0, // BI_RGB
+                BiSizeImage = (uint)(width * height * 4),
+            },
+        };
+
+        _backDib = CreateDIBSection(_backScreenDc, ref bmi, 0, out _backBits, IntPtr.Zero, 0);
+        if (_backDib == IntPtr.Zero || _backBits == IntPtr.Zero)
+        {
+            ReleaseBackbuffer();
+            return false;
+        }
+
+        _backOldObj = SelectObject(_backMemDc, _backDib);
+        _backBitmap = new Bitmap(width, height, width * 4, PixelFormat.Format32bppPArgb, _backBits);
+        _backWidth = width;
+        _backHeight = height;
+        using (var g = Graphics.FromImage(_backBitmap))
+        {
+            g.Clear(Color.Transparent);
+        }
+        return true;
+    }
+
     private void RenderLayeredFrame(
         List<TargetHighlight> highlights,
         List<(PointD Pos, CursorSkin Skin, double Opacity, double Scale, string Label, List<PointD> Trail, List<ClickRipple> Ripples)> cursors,
@@ -597,10 +905,28 @@ public sealed class OverlayCompositor : IDisposable
         if (_form == null || _form.IsDisposed) return;
         var vb = _virtualBounds;
         if (vb.Width <= 0 || vb.Height <= 0) return;
+        if (!EnsureBackbuffer(vb.Width, vb.Height) || _backBitmap == null) return;
 
-        using var bitmap = new Bitmap(vb.Width, vb.Height, PixelFormat.Format32bppPArgb);
-        using (var g = Graphics.FromImage(bitmap))
+        var currDirty = ComputeDirtyBounds(highlights, cursors, vb);
+        Rectangle? paintRegion = (currDirty, _prevDirtyRect) switch
         {
+            (null, null) => null,
+            (Rectangle c, null) => c,
+            (null, Rectangle p) => p,
+            (Rectangle c, Rectangle p) => Rectangle.Union(c, p),
+        };
+        if (paintRegion == null) return;
+
+        var clip = Rectangle.Intersect(paintRegion.Value, new Rectangle(0, 0, vb.Width, vb.Height));
+        if (clip.Width <= 0 || clip.Height <= 0)
+        {
+            _prevDirtyRect = currDirty;
+            return;
+        }
+
+        using (var g = Graphics.FromImage(_backBitmap))
+        {
+            g.SetClip(clip);
             g.Clear(Color.Transparent);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             var origin = vb.Location;
@@ -617,33 +943,19 @@ public sealed class OverlayCompositor : IDisposable
             }
         }
 
-        var screenDc = GetDC(IntPtr.Zero);
-        var memDc = CreateCompatibleDC(screenDc);
-        var hBitmap = IntPtr.Zero;
-        var oldBitmap = IntPtr.Zero;
-        try
+        _prevDirtyRect = currDirty;
+
+        var size = new NativeSize { Width = vb.Width, Height = vb.Height };
+        var srcPt = new NativePoint { X = 0, Y = 0 };
+        var dstPt = new NativePoint { X = vb.Left, Y = vb.Top };
+        var blend = new BLENDFUNCTION
         {
-            hBitmap = bitmap.GetHbitmap(Color.FromArgb(0));
-            oldBitmap = SelectObject(memDc, hBitmap);
-            var size = new NativeSize { Width = vb.Width, Height = vb.Height };
-            var srcPt = new NativePoint { X = 0, Y = 0 };
-            var dstPt = new NativePoint { X = vb.Left, Y = vb.Top };
-            var blend = new BLENDFUNCTION
-            {
-                BlendOp = AC_SRC_OVER,
-                BlendFlags = 0,
-                SourceConstantAlpha = 255,
-                AlphaFormat = AC_SRC_ALPHA,
-            };
-            UpdateLayeredWindow(_form.Handle, screenDc, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, ULW_ALPHA);
-        }
-        finally
-        {
-            if (oldBitmap != IntPtr.Zero) SelectObject(memDc, oldBitmap);
-            if (hBitmap != IntPtr.Zero) DeleteObject(hBitmap);
-            DeleteDC(memDc);
-            ReleaseDC(IntPtr.Zero, screenDc);
-        }
+            BlendOp = AC_SRC_OVER,
+            BlendFlags = 0,
+            SourceConstantAlpha = 255,
+            AlphaFormat = AC_SRC_ALPHA,
+        };
+        UpdateLayeredWindow(_form.Handle, _backScreenDc, ref dstPt, ref size, _backMemDc, ref srcPt, 0, ref blend, ULW_ALPHA);
     }
 
     private static CursorSnapshotDTO ToDto(SessionCursorState s) =>
@@ -653,8 +965,13 @@ public sealed class OverlayCompositor : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        lock (_lock) StopTimerLocked();
+        lock (_lock)
+        {
+            StopTimerLocked();
+            StopIdleTakeoverTimerLocked();
+        }
         _headlessTimer?.Dispose();
+        _idleTakeoverTimer?.Dispose();
         if (_form != null && !_form.IsDisposed)
         {
             try
@@ -664,13 +981,18 @@ public sealed class OverlayCompositor : IDisposable
                 {
                     _uiTimer?.Stop();
                     _uiTimer?.Dispose();
+                    ReleaseBackbuffer();
                     _form.Close();
                 });
             }
             catch
             {
-                // ignore
+                ReleaseBackbuffer();
             }
+        }
+        else
+        {
+            ReleaseBackbuffer();
         }
         _uiReady.Dispose();
     }

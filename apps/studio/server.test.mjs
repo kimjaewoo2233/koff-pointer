@@ -45,7 +45,7 @@ describe('Studio HTTP server security & Zod validation', () => {
   let port;
 
   const mockClient = {
-    status: async () => ({ daemonVersion: '0.4.0', cursors: [] }),
+    status: async () => ({ daemonVersion: '0.5.1', cursors: [] }),
     listCursors: async () => ({ cursors: [] }),
     setSkin: async (sessionId, skin) => ({ cursor: { sessionId, skin } }),
     move: async (params) => ({ sessionId: params.sessionId, x: params.x, y: params.y }),
@@ -53,7 +53,13 @@ describe('Studio HTTP server security & Zod validation', () => {
     hideCursor: async (sessionId) => ({ hidden: true, sessionId: sessionId ?? 'all' }),
     demoTour: async () => ({ completed: true, multi: false, sessions: [] }),
     listApps: async () => ({ apps: [] }),
-    snapshot: async (appName) => ({ appName, count: 0, elements: [] }),
+    snapshot: async (appName, opts = {}) => ({
+      appName,
+      windowId: opts.windowId ?? 'w1',
+      windowBounds: { x: 0, y: 0, width: 1000, height: 700 },
+      count: 1,
+      elements: [{ ref: '@e1', role: 'button', name: 'OK', value: '', enabled: true, bounds: { x: 10, y: 10, width: 60, height: 30 } }],
+    }),
     listLocks: async () => ({ locks: [] }),
     lockApp: async (appName, sessionId) => ({ acquired: true, appKey: appName, holder: sessionId, expiresAt: 0, renewed: false }),
     unlockApp: async (appName, sessionId) => ({ releasedCount: 1, sessionId, appName: appName ?? '', windowId: '' }),
@@ -151,6 +157,35 @@ describe('Studio HTTP server security & Zod validation', () => {
       body: JSON.stringify({ x: 'abc', y: 200 }),
     });
     assert.equal(bad.status, 400);
+  });
+
+  it('defaults POST /api/apps/snapshot to auto mode and isolates windowId baselines', async () => {
+    const r1 = await request(port, {
+      method: 'POST',
+      path: '/api/apps/snapshot',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'st1', appName: 'Demo', windowId: 'w1' }),
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json?.optimization?.mode, 'compact');
+
+    const r2 = await request(port, {
+      method: 'POST',
+      path: '/api/apps/snapshot',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'st1', appName: 'Demo', windowId: 'w1' }),
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json?.optimization?.mode, 'unchanged');
+
+    const r3 = await request(port, {
+      method: 'POST',
+      path: '/api/apps/snapshot',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: 'st1', appName: 'Demo', windowId: 'w2' }),
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.json?.optimization?.mode, 'compact');
   });
 
   it('blocks evil Host header, disallowed Origin, non-JSON Content-Type, and oversized bodies', async () => {

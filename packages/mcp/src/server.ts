@@ -1,105 +1,141 @@
 #!/usr/bin/env node
 import * as readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
-import { createDefaultToolRegistry, type McpToolContext } from './tools.js';
+import {
+  createDefaultToolRegistry,
+  extractHaltReasonFromError,
+  type McpToolContext,
+  type McpToolRegistry,
+} from './tools.js';
 
-interface JsonRpcRequest {
+export interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
   method?: string;
   params?: Record<string, unknown>;
 }
 
-const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.5.0' };
-const SERVER_INSTRUCTIONS = [
+export const PROTOCOL_VERSION = '2024-11-05';
+export const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.5.1' };
+export const SERVER_INSTRUCTIONS = [
   'koff-pointer drives native macOS (AXUIElement + optional Vision OCR) and Windows (UIAutomation) desktop apps through 120Hz click-through virtual cursors without hijacking the physical OS pointer.',
-  'Always prefer mode="auto" (compact on first scan, FNV-1a incremental diff thereafter) or mode="topk" with a concise query in pointer_snapshot to minimize context tokens.',
+  'Always prefer mode="auto" (compact on first scan, FNV-1a incremental diff thereafter; now the default) or mode="topk" with a concise query in pointer_snapshot to minimize context tokens.',
   'Pass interactiveOnly=false when you need to read non-interactive result text (e.g. Calculator displays).',
   'For Canvas/Metal apps on macOS (e.g. Blender), set ocrFallback=true to obtain @v1..@vN (ocr_text) refs processed strictly on device.',
   'Group sequential actions (move, hover, click, double_click, right_click, scroll, drag, type, key, wait, wait_for) into one pointer_batch call with appName (and optional windowId/waitMs).',
   'Use "cmd" modifier on macOS and "ctrl" modifier on Windows for standard shortcuts (t, w, a, c, v).',
-  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, or blocked-by-safety-guard.',
+  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, blocked-secure-field, blocked-secure-event-input, or blocked-by-safety-guard.',
 ].join(' ');
 
-const context: McpToolContext = {
-  client: new KoffPointerClient(),
-  optimizer: new SnapshotOptimizer(),
-};
-const registry = createDefaultToolRegistry();
-
-function writeMessage(msg: Record<string, unknown>): void {
-  process.stdout.write(`${JSON.stringify(msg)}\n`);
-}
-
-function sendResult(id: string | number | null, result: unknown): void {
-  writeMessage({ jsonrpc: '2.0', id, result });
-}
-
-function sendError(id: string | number | null, code: number, message: string): void {
-  writeMessage({ jsonrpc: '2.0', id, error: { code, message } });
-}
-
-async function handleRequest(msg: JsonRpcRequest): Promise<void> {
-  const id = msg.id ?? null;
-  const method = msg.method ?? '';
-
-  if (method === 'notifications/initialized') return;
-
-  if (method === 'initialize') {
-    sendResult(id, {
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: { tools: {} },
-      serverInfo: SERVER_INFO,
-      instructions: SERVER_INSTRUCTIONS,
-    });
-    return;
+export function createMcpHandler(
+  context: McpToolContext,
+  registry: McpToolRegistry = createDefaultToolRegistry(),
+  writeMessage: (msg: Record<string, unknown>) => void = (msg) => {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  },
+) {
+  function sendResult(id: string | number | null, result: unknown): void {
+    writeMessage({ jsonrpc: '2.0', id, result });
   }
 
-  if (method === 'ping') {
-    sendResult(id, {});
-    return;
+  function sendError(id: string | number | null, code: number, message: string): void {
+    writeMessage({ jsonrpc: '2.0', id, error: { code, message } });
   }
 
-  if (method === 'tools/list') {
-    sendResult(id, { tools: registry.list() });
-    return;
-  }
+  async function handleRequest(msg: JsonRpcRequest): Promise<void> {
+    const id = msg.id ?? null;
+    const method = msg.method ?? '';
 
-  if (method === 'tools/call') {
-    const params = msg.params ?? {};
-    const toolName = String(params.name ?? '');
-    const toolArgs = (
-      params.arguments && typeof params.arguments === 'object' ? params.arguments : {}
-    ) as Record<string, unknown>;
-    try {
-      const payload = await registry.call(toolName, toolArgs, context);
+    if (method === 'notifications/initialized') return;
+
+    if (method === 'initialize') {
       sendResult(id, {
-        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: {} },
+        serverInfo: SERVER_INFO,
+        instructions: SERVER_INSTRUCTIONS,
       });
-    } catch (err) {
-      sendResult(id, {
-        isError: true,
-        content: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
-      });
+      return;
     }
-    return;
+
+    if (method === 'ping') {
+      sendResult(id, {});
+      return;
+    }
+
+    if (method === 'tools/list') {
+      sendResult(id, { tools: registry.list() });
+      return;
+    }
+
+    if (method === 'tools/call') {
+      const params = msg.params ?? {};
+      const toolName = String(params.name ?? '');
+      const toolArgs = (
+        params.arguments && typeof params.arguments === 'object' ? params.arguments : {}
+      ) as Record<string, unknown>;
+      try {
+        const payload = await registry.call(toolName, toolArgs, context);
+        const halted =
+          payload !== null &&
+          typeof payload === 'object' &&
+          (payload as Record<string, unknown>).halted === true;
+        sendResult(id, {
+          ...(halted ? { isError: true } : {}),
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const haltReason = extractHaltReasonFromError(message);
+        const text = haltReason
+          ? JSON.stringify(
+              { error: message, halted: true, haltReason, retryable: false },
+              null,
+              2,
+            )
+          : message;
+        sendResult(id, {
+          isError: true,
+          content: [{ type: 'text', text }],
+        });
+      }
+      return;
+    }
+
+    if (id !== null) {
+      sendError(id, -32601, `Method not found: ${method}`);
+    }
   }
 
-  if (id !== null) {
-    sendError(id, -32601, `Method not found: ${method}`);
-  }
+  return { handleRequest, sendError };
 }
 
-let requestQueue: Promise<void> = Promise.resolve();
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  const trimmed = line.trim();
-  if (!trimmed) return;
-  try {
-    const parsed = JSON.parse(trimmed) as JsonRpcRequest;
-    requestQueue = requestQueue.then(() => handleRequest(parsed)).catch(() => {});
-  } catch {
-    sendError(null, -32700, 'Parse error');
-  }
-});
+function startStdioServer(): void {
+  const context: McpToolContext = {
+    client: new KoffPointerClient(),
+    optimizer: new SnapshotOptimizer(),
+  };
+  const { handleRequest, sendError } = createMcpHandler(context);
+
+  let requestQueue: Promise<void> = Promise.resolve();
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      requestQueue = requestQueue.then(() => handleRequest(parsed)).catch(() => {});
+    } catch {
+      sendError(null, -32700, 'Parse error');
+    }
+  });
+}
+
+const isEntrypoint =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isEntrypoint) {
+  startStdioServer();
+}

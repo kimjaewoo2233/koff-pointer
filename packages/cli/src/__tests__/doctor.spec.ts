@@ -50,7 +50,7 @@ describe('koff-pointer doctor', () => {
       homeDir: dir,
       clientFactory: () => ({
         status: async () => ({
-          daemonVersion: '0.5.0',
+          daemonVersion: '0.5.1',
           socketPath: pipe,
           refreshRateHz: 120,
           accessibilityGranted: true,

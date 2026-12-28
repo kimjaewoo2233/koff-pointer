@@ -244,6 +244,23 @@ function foldDslLines(keptEntries: CompressedEntry[]): { dslLines: string[]; fol
   return { dslLines, foldedCount };
 }
 
+export interface SnapshotCacheContext {
+  windowId?: string;
+  interactiveOnly?: boolean;
+  maxDepth?: number;
+  ocrFallback?: boolean;
+}
+
+const VIEWPORT_EXEMPT_ROLES = new Set([
+  'menuitem',
+  'ocr_text',
+  'popup',
+  'popover',
+  'menu',
+  'sheet',
+  'dialog',
+]);
+
 /** Layer 1: Tree Pruning + Compact DSL formatter (non-destructive list folding). */
 export function compressSnapshot(
   elements: AxElement[],
@@ -261,9 +278,10 @@ export function compressSnapshot(
   const unfoldedLines: string[] = [];
 
   for (const el of elements) {
+    const roleLower = el.role.toLowerCase();
     if (el.bounds) {
       if (el.bounds.width <= 1 || el.bounds.height <= 1) continue;
-      if (viewport) {
+      if (viewport && !VIEWPORT_EXEMPT_ROLES.has(roleLower)) {
         const tol = 16;
         const outX =
           el.bounds.x + el.bounds.width < vx - tol ||
@@ -282,7 +300,7 @@ export function compressSnapshot(
 
     const cx = el.bounds ? Math.round((el.bounds.x + el.bounds.width / 2) / 2) * 2 : -1;
     const cy = el.bounds ? Math.round((el.bounds.y + el.bounds.height / 2) / 2) * 2 : -1;
-    const semanticKey = `${el.role.toLowerCase()}|${cleanName}|${cleanVal}|${cx},${cy}`;
+    const semanticKey = `${roleLower}|${cleanName}|${cleanVal}|${cx},${cy}`;
     if (seenSpatial.has(semanticKey)) continue;
     seenSpatial.add(semanticKey);
 
@@ -535,16 +553,30 @@ export class TokenTelemetryTracker {
     batch: { count: 0, steps: 0, savedRoundTrips: 0 },
   };
 
-  private cacheKey(sessionId: string, appName: string): string {
-    return `${sessionId}::${appName.trim().toLowerCase()}`;
+  private cacheKey(sessionId: string, appName: string, ctx: SnapshotCacheContext = {}): string {
+    const app = appName.trim().toLowerCase();
+    const wid = ctx.windowId?.trim() ?? '';
+    const inter = ctx.interactiveOnly === false ? 0 : 1;
+    const depth = ctx.maxDepth ?? 8;
+    const ocr = ctx.ocrFallback ? 1 : 0;
+    return `${sessionId}::${app}::${wid}::${inter}::${depth}::${ocr}`;
   }
 
-  getPrevSnapshot(sessionId: string, appName: string): CompressedSnapshot | null {
-    return this.prevSnapshots.get(this.cacheKey(sessionId, appName)) ?? null;
+  getPrevSnapshot(
+    sessionId: string,
+    appName: string,
+    ctx: SnapshotCacheContext = {},
+  ): CompressedSnapshot | null {
+    return this.prevSnapshots.get(this.cacheKey(sessionId, appName, ctx)) ?? null;
   }
 
-  setPrevSnapshot(sessionId: string, appName: string, snap: CompressedSnapshot): void {
-    this.prevSnapshots.set(this.cacheKey(sessionId, appName), snap);
+  setPrevSnapshot(
+    sessionId: string,
+    appName: string,
+    snap: CompressedSnapshot,
+    ctx: SnapshotCacheContext = {},
+  ): void {
+    this.prevSnapshots.set(this.cacheKey(sessionId, appName, ctx), snap);
   }
 
   recordSnapshot(
@@ -614,6 +646,7 @@ export interface SnapshotOptimizationOutput extends TokenStats {
 interface SnapshotStrategyContext {
   sessionId: string;
   appName: string;
+  cacheContext: SnapshotCacheContext;
   elements: AxElement[];
   query: string;
   topK: number;
@@ -635,7 +668,7 @@ class CompactDslStrategy implements SnapshotOptimizationStrategy {
       viewport: ctx.viewport,
       foldRepeatedItems: ctx.foldRepeatedItems,
     });
-    ctx.tracker.setPrevSnapshot(ctx.sessionId, ctx.appName, compact);
+    ctx.tracker.setPrevSnapshot(ctx.sessionId, ctx.appName, compact, ctx.cacheContext);
     ctx.tracker.recordSnapshot('compact', compact.rawTokens, compact.optimizedTokens);
     return {
       mode: 'compact',
@@ -657,12 +690,12 @@ class IncrementalDiffStrategy implements SnapshotOptimizationStrategy {
   readonly mode: SnapshotMode = 'diff';
 
   execute(ctx: SnapshotStrategyContext): SnapshotOptimizationOutput {
-    const prev = ctx.tracker.getPrevSnapshot(ctx.sessionId, ctx.appName);
+    const prev = ctx.tracker.getPrevSnapshot(ctx.sessionId, ctx.appName, ctx.cacheContext);
     const diff = diffSnapshots(prev, ctx.elements, {
       viewport: ctx.viewport,
       foldRepeatedItems: ctx.foldRepeatedItems,
     });
-    ctx.tracker.setPrevSnapshot(ctx.sessionId, ctx.appName, diff.snapshot);
+    ctx.tracker.setPrevSnapshot(ctx.sessionId, ctx.appName, diff.snapshot, ctx.cacheContext);
     ctx.tracker.recordSnapshot('diff', diff.rawTokens, diff.optimizedTokens);
     return {
       mode: diff.mode,
@@ -687,7 +720,7 @@ class AutoSnapshotStrategy implements SnapshotOptimizationStrategy {
   readonly mode: SnapshotMode = 'auto';
 
   execute(ctx: SnapshotStrategyContext): SnapshotOptimizationOutput {
-    const prev = ctx.tracker.getPrevSnapshot(ctx.sessionId, ctx.appName);
+    const prev = ctx.tracker.getPrevSnapshot(ctx.sessionId, ctx.appName, ctx.cacheContext);
     if (!prev) {
       return SNAPSHOT_STRATEGIES.compact.execute(ctx);
     }
@@ -777,13 +810,24 @@ export class SnapshotOptimizer {
     topK?: number;
     viewport?: { x?: number; y?: number; width: number; height: number };
     foldRepeatedItems?: boolean;
+    windowId?: string;
+    interactiveOnly?: boolean;
+    maxDepth?: number;
+    ocrFallback?: boolean;
   }): { optimization: SnapshotOptimizationOutput; telemetry: TokenTelemetrySummary } {
     const mode: SnapshotMode =
-      input.mode && input.mode in this.strategies ? input.mode : 'compact';
+      input.mode && input.mode in this.strategies ? input.mode : 'auto';
     const strategy = this.strategies[mode];
+    const cacheContext: SnapshotCacheContext = {
+      windowId: input.windowId,
+      interactiveOnly: input.interactiveOnly,
+      maxDepth: input.maxDepth,
+      ocrFallback: input.ocrFallback,
+    };
     const optimization = strategy.execute({
       sessionId: input.sessionId,
       appName: input.appName,
+      cacheContext,
       elements: input.elements,
       query: input.query ?? '',
       topK: input.topK ?? 8,
@@ -797,12 +841,21 @@ export class SnapshotOptimizer {
     };
   }
 
-  getPrevSnapshot(sessionId: string, appName: string): CompressedSnapshot | null {
-    return this.tracker.getPrevSnapshot(sessionId, appName);
+  getPrevSnapshot(
+    sessionId: string,
+    appName: string,
+    ctx: SnapshotCacheContext = {},
+  ): CompressedSnapshot | null {
+    return this.tracker.getPrevSnapshot(sessionId, appName, ctx);
   }
 
-  seedPrevSnapshot(sessionId: string, appName: string, snap: CompressedSnapshot): void {
-    this.tracker.setPrevSnapshot(sessionId, appName, snap);
+  seedPrevSnapshot(
+    sessionId: string,
+    appName: string,
+    snap: CompressedSnapshot,
+    ctx: SnapshotCacheContext = {},
+  ): void {
+    this.tracker.setPrevSnapshot(sessionId, appName, snap, ctx);
   }
 
   recordBatch(stepCount: number): TokenTelemetrySummary {
