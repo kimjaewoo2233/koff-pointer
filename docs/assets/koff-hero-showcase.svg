@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 264" width="100%" role="img" aria-label="koff-pointer 120Hz virtual cursors and -95.1% token benchmark showcase">
+  <defs>
+    <pattern id="kpGrid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="0.85" fill="#21262D" />
+    </pattern>
+    <linearGradient id="kpBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1117" />
+      <stop offset="100%" stop-color="#131922" />
+    </linearGradient>
+    <linearGradient id="amethystGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#A855F7" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34D399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="koffBarGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7C3AED" />
+      <stop offset="100%" stop-color="#58A6FF" />
+    </linearGradient>
+    <filter id="softGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.2" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="0.75" y="0.75" width="918.5" height="262.5" rx="12" fill="url(#kpBg)" stroke="#30363D" stroke-width="1.5" />
+
+  <!-- Top Bar -->
+  <rect x="1.5" y="1.5" width="917" height="36" rx="11" fill="#161B22" />
+  <rect x="1.5" y="25" width="917" height="12" fill="#161B22" />
+  <line x1="1" y1="37" x2="919" y2="37" stroke="#21262D" stroke-width="1" />
+  <circle cx="22" cy="19" r="4.5" fill="#30363D" />
+  <circle cx="38" cy="19" r="4.5" fill="#30363D" />
+  <circle cx="54" cy="19" r="4.5" fill="#30363D" />
+  <text x="72" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#F0F6FC">koff-pointer v0.5.0</text>
+  <text x="206" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#8B949E">macOS Swift &amp; Windows .NET 8 · zero external native deps</text>
+
+  <g transform="translate(690, 19)">
+    <circle cx="0" cy="0" r="3.6" fill="#3FB950">
+      <animate attributeName="opacity" values="1;0.3;1" dur="2.2s" repeatCount="indefinite" />
+    </circle>
+    <text x="10" y="3.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#7EE787">Physical Mouse: Untouched</text>
+  </g>
+
+  <!-- LEFT PANE: 120Hz Multi-Session Virtual Cursor Stage -->
+  <rect x="20" y="54" width="444" height="190" rx="9" fill="#090D13" stroke="#21262D" stroke-width="1" />
+  <rect x="21" y="55" width="442" height="188" rx="8" fill="url(#kpGrid)" />
+  <text x="36" y="75" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8B949E">120Hz MULTI-SESSION OVERLAY · WINDOW-SCOPED LOCKS</text>
+
+  <!-- Target @e1 Chrome -->
+  <g>
+    <rect x="44" y="96" width="166" height="36" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1" />
+    <text x="58" y="118" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#79C0FF">@e1</text>
+    <text x="88" y="118" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#F0F6FC">Chrome · GitHub</text>
+    <rect x="40" y="92" width="174" height="44" fill="none" stroke="#A371F7" stroke-width="1.5" opacity="0">
+      <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.06;0.10;0.34;0.38;1" dur="6.4s" repeatCount="indefinite" />
+    </rect>
+    <circle cx="127" cy="114" r="4" fill="none" stroke="#C4B5FD" stroke-width="1.5" opacity="0">
+      <animate attributeName="r" values="4;4;24;24" keyTimes="0;0.10;0.28;1" dur="6.4s" repeatCount="indefinite" />
+      <animate attributeName="opacity" values="0;0.9;0;0" keyTimes="0;0.10;0.28;1" dur="6.4s" repeatCount="indefinite" />
+    </circle>
+  </g>
+
+  <!-- Target @e2 Calculator -->
+  <g>
+    <rect x="262" y="122" width="176" height="36" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1" />
+    <text x="276" y="144" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#34D399">@e2</text>
+    <text x="306" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#F0F6FC">Calculator · 6,120</text>
+    <rect x="258" y="118" width="184" height="44" fill="none" stroke="#34D399" stroke-width="1.5" opacity="0">
+      <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.32;0.36;0.64;0.68;1" dur="6.4s" repeatCount="indefinite" />
+    </rect>
+    <circle cx="350" cy="140" r="4" fill="none" stroke="#6EE7B7" stroke-width="1.5" opacity="0">
+      <animate attributeName="r" values="4;4;24;24" keyTimes="0;0.36;0.54;1" dur="6.4s" repeatCount="indefinite" />
+      <animate attributeName="opacity" values="0;0.9;0;0" keyTimes="0;0.36;0.54;1" dur="6.4s" repeatCount="indefinite" />
+    </circle>
+  </g>
+
+  <!-- Target @v8 Blender OCR -->
+  <g>
+    <rect x="76" y="180" width="212" height="36" rx="7" fill="#161B22" stroke="#30363D" stroke-width="1" />
+    <text x="90" y="202" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#D2A8FF">@v8</text>
+    <text x="120" y="202" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#F0F6FC">Blender · Vision OCR</text>
+    <rect x="72" y="176" width="220" height="44" fill="none" stroke="#A371F7" stroke-width="1.5" opacity="0">
+      <animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes="0;0.64;0.68;0.92;0.96;1" dur="6.4s" repeatCount="indefinite" />
+    </rect>
+    <circle cx="182" cy="198" r="4" fill="none" stroke="#C4B5FD" stroke-width="1.5" opacity="0">
+      <animate attributeName="r" values="4;4;24;24" keyTimes="0;0.68;0.86;1" dur="6.4s" repeatCount="indefinite" />
+      <animate attributeName="opacity" values="0;0.9;0;0" keyTimes="0;0.68;0.86;1" dur="6.4s" repeatCount="indefinite" />
+    </circle>
+  </g>
+
+  <!-- Subtle Motion Paths -->
+  <path d="M127,114 C100,152 120,192 182,198 C214,200 180,126 127,114" fill="none" stroke="#7C3AED" stroke-width="1" stroke-dasharray="3 4" opacity="0.28" />
+  <path d="M350,140 C395,110 385,188 308,184 C272,182 308,156 350,140" fill="none" stroke="#059669" stroke-width="1" stroke-dasharray="3 4" opacity="0.28" />
+
+  <!-- Cursor 1: studio-agent (Amethyst) -->
+  <g filter="url(#softGlow)">
+    <path d="M0,0 L0,16 L4.2,12.4 L7.2,18.2 L9.8,16.9 L6.9,11.2 L12,11.2 Z" fill="url(#amethystGrad)" stroke="#FFFFFF" stroke-width="1.2" stroke-linejoin="round" />
+    <g transform="translate(13, 12)">
+      <rect x="0" y="0" width="70" height="15" rx="4" fill="#7C3AED" stroke="#C4B5FD" stroke-width="0.6" />
+      <text x="6" y="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.2" font-weight="600" fill="#FFFFFF">studio-agent</text>
+    </g>
+    <animateMotion dur="6.4s" repeatCount="indefinite" path="M127,114 C100,152 120,192 182,198 C214,200 180,126 127,114" keyPoints="0;0;0.5;0.5;1" keyTimes="0;0.30;0.60;0.88;1" calcMode="spline" keySplines="0 0 1 1; 0.22 1 0.36 1; 0 0 1 1; 0.22 1 0.36 1" />
+  </g>
+
+  <!-- Cursor 2: calc-agent (Emerald) -->
+  <g filter="url(#softGlow)">
+    <path d="M0,0 L0,16 L4.2,12.4 L7.2,18.2 L9.8,16.9 L6.9,11.2 L12,11.2 Z" fill="url(#emeraldGrad)" stroke="#FFFFFF" stroke-width="1.2" stroke-linejoin="round" />
+    <g transform="translate(13, 12)">
+      <rect x="0" y="0" width="60" height="15" rx="4" fill="#059669" stroke="#A7F3D0" stroke-width="0.6" />
+      <text x="6" y="10.5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="8.2" font-weight="600" fill="#FFFFFF">calc-agent</text>
+    </g>
+    <animateMotion dur="6.4s" repeatCount="indefinite" path="M350,140 C395,110 385,188 308,184 C272,182 308,156 350,140" />
+  </g>
+
+  <!-- RIGHT PANE: 3-App Complex Benchmark -->
+  <rect x="480" y="54" width="420" height="190" rx="9" fill="#090D13" stroke="#21262D" stroke-width="1" />
+  <text x="500" y="77" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#8B949E">OBSERVATION TOKENS · 3-APP COMPLEX WORKFLOW</text>
+  <line x1="500" y1="88" x2="880" y2="88" stroke="#21262D" stroke-width="1" />
+
+  <!-- Row 1: default -->
+  <text x="500" y="113" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#8B949E">agent-desktop v1.4.1 (default)</text>
+  <rect x="500" y="121" width="300" height="14" rx="4" fill="#30363D" />
+  <text x="808" y="132" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#8B949E">259,890</text>
+
+  <!-- Row 2: tuned -->
+  <text x="500" y="154" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#C9D1D9">agent-desktop v1.4.1 (tuned)</text>
+  <rect x="500" y="162" width="181" height="14" rx="4" fill="#484F58" />
+  <text x="689" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#C9D1D9">156,868</text>
+
+  <!-- Row 3: koff-pointer -->
+  <text x="500" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" fill="#D2A8FF">koff-pointer v0.5.0 (auto/topk/ocr)</text>
+  <rect x="500" y="204" width="12" height="14" rx="4" fill="url(#koffBarGrad)">
+    <animate attributeName="opacity" values="1;0.72;1" dur="2.2s" repeatCount="indefinite" />
+  </rect>
+  <circle cx="512" cy="211" r="2.8" fill="#58A6FF">
+    <animate attributeName="opacity" values="1;0.3;1" dur="1.8s" repeatCount="indefinite" />
+  </circle>
+  <text x="522" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#7EE787">7,703 tok</text>
+  <text x="598" y="215" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#A371F7">(-95.1% · 20.4× leaner)</text>
+
+  <text x="500" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.5" fill="#6E7681">6 MCP tools · zero MCP SDK · local 0600 socket / SID ACL pipe</text>
+</svg>

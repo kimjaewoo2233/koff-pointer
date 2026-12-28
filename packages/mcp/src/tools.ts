@@ -12,10 +12,19 @@ export interface McpToolContext {
   optimizer: SnapshotOptimizer;
 }
 
+export interface McpToolAnnotations {
+  title?: string;
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
   execute(args: Record<string, unknown>, ctx: McpToolContext): Promise<unknown>;
 }
 
@@ -29,10 +38,11 @@ export class McpToolRegistry {
   }
 
   list() {
-    return Array.from(this.tools.values()).map(({ name, description, inputSchema }) => ({
+    return Array.from(this.tools.values()).map(({ name, description, inputSchema, annotations }) => ({
       name,
       description,
       inputSchema,
+      ...(annotations ? { annotations } : {}),
     }));
   }
 
@@ -49,7 +59,14 @@ export function createDefaultToolRegistry(): McpToolRegistry {
   registry.register({
     name: 'pointer_status',
     description:
-      'Return 120Hz daemon status (v0.5.0), active virtual cursors, window locks, pause state, permissions, and token telemetry.',
+      'Return 120Hz daemon status (v0.5.0), active virtual cursors, window locks, pause state, OS permissions, and cumulative token telemetry.',
+    annotations: {
+      title: 'Get Daemon & Cursor Status',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {},
@@ -64,19 +81,61 @@ export function createDefaultToolRegistry(): McpToolRegistry {
   registry.register({
     name: 'pointer_skin',
     description:
-      'Configure a session cursor skin (strict preset validation, shape, colors, size, trail, label, motion preset).',
+      'Configure a session virtual cursor skin (strict preset validation, shape, colors, size, trail length, label, and motion kinematics preset).',
+    annotations: {
+      title: 'Configure Virtual Cursor Skin',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', default: 'default' },
-        presetSkin: { type: 'string', enum: Object.keys(SKIN_PRESETS) },
-        shape: { type: 'string', enum: ['arrow', 'glass', 'ring', 'dot', 'custom-svg'] },
-        primaryColor: { type: 'string' },
-        secondaryColor: { type: 'string' },
-        size: { type: 'number', minimum: 16, maximum: 48 },
-        trailLength: { type: 'integer', minimum: 0, maximum: 24 },
-        label: { type: 'string' },
-        preset: { type: 'string', enum: ['human', 'precise', 'swift', 'instant'] },
+        sessionId: {
+          type: 'string',
+          default: 'default',
+          description: 'Session identifier owning this virtual cursor overlay.',
+        },
+        presetSkin: {
+          type: 'string',
+          enum: Object.keys(SKIN_PRESETS),
+          description: 'Named skin preset (amethyst, liquid-glass, mint-coder, emerald, obsidian, solar-ring, cyber-dot, spark-star).',
+        },
+        shape: {
+          type: 'string',
+          enum: ['arrow', 'glass', 'ring', 'dot', 'custom-svg'],
+          description: 'Cursor geometry shape rendered on the 120Hz overlay.',
+        },
+        primaryColor: {
+          type: 'string',
+          description: 'Primary hex color (e.g. #7C3AED).',
+        },
+        secondaryColor: {
+          type: 'string',
+          description: 'Secondary/accent hex color (e.g. #A855F7).',
+        },
+        size: {
+          type: 'number',
+          minimum: 16,
+          maximum: 48,
+          description: 'Cursor size in logical points (16..48).',
+        },
+        trailLength: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 24,
+          description: 'Number of motion-trail samples rendered behind the cursor (0..24).',
+        },
+        label: {
+          type: 'string',
+          description: 'Short pill label displayed next to the virtual cursor.',
+        },
+        preset: {
+          type: 'string',
+          enum: ['human', 'precise', 'swift', 'instant'],
+          description: 'Kinematics motion profile controlling easing, overshoot, and speed.',
+        },
       },
       additionalProperties: false,
     },
@@ -101,7 +160,14 @@ export function createDefaultToolRegistry(): McpToolRegistry {
   registry.register({
     name: 'pointer_snapshot',
     description:
-      'Inspect an app AX tree using BFS + viewport priority, 4-layer token reduction (compact, diff, auto, topk, raw), list folding, and optional on-device Vision OCR fallback.',
+      'Inspect an app AX/UIA tree using BFS + viewport priority, 4-layer token reduction (auto, compact, diff, topk, raw), list folding, and optional on-device macOS Vision OCR fallback.',
+    annotations: {
+      title: 'Inspect App UI Tree (Token-Optimized)',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -109,15 +175,53 @@ export function createDefaultToolRegistry(): McpToolRegistry {
           type: 'string',
           description: 'Localized app name, bundle name (e.g. Calculator), or bundleId.',
         },
-        sessionId: { type: 'string', default: 'default' },
-        mode: { type: 'string', enum: ['auto', 'compact', 'diff', 'topk', 'raw'], default: 'compact' },
+        sessionId: {
+          type: 'string',
+          default: 'default',
+          description: 'Session identifier scoping cached @eN/@vN refs and diff baselines.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'compact', 'diff', 'topk', 'raw'],
+          default: 'compact',
+          description: 'Compression mode: auto (compact then diff), compact, diff, topk, or raw JSON.',
+        },
         query: { type: 'string', description: 'Natural-language query for mode="topk".' },
-        topK: { type: 'integer', minimum: 1, maximum: 50, default: 8 },
-        interactiveOnly: { type: 'boolean', default: true },
-        maxDepth: { type: 'integer', minimum: 1, maximum: 24, default: 8 },
-        maxVisited: { type: 'integer', minimum: 50, maximum: 8000, default: 2000 },
-        ocrFallback: { type: 'boolean', default: false },
-        windowId: { type: 'string' },
+        topK: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 8,
+          description: 'Maximum ranked matches returned when mode="topk".',
+        },
+        interactiveOnly: {
+          type: 'boolean',
+          default: true,
+          description: 'Keep only interactive controls when true; set false to include statictext outputs.',
+        },
+        maxDepth: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 24,
+          default: 8,
+          description: 'Maximum BFS traversal depth into the AX/UIA tree (1..24).',
+        },
+        maxVisited: {
+          type: 'integer',
+          minimum: 50,
+          maximum: 8000,
+          default: 2000,
+          description: 'Safety cap on total visited AX/UIA nodes per snapshot.',
+        },
+        ocrFallback: {
+          type: 'boolean',
+          default: false,
+          description: 'Enable on-device ScreenCaptureKit + Vision OCR on macOS to emit @v1..@vN refs for Canvas/Metal apps.',
+        },
+        windowId: {
+          type: 'string',
+          description: 'Optional target windowId to scope inspection when an app has multiple windows.',
+        },
       },
       required: ['appName'],
       additionalProperties: false,
@@ -229,22 +333,50 @@ export function createDefaultToolRegistry(): McpToolRegistry {
     name: 'pointer_batch',
     description:
       'Execute an atomic multi-step sequence [move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for] in one round-trip with optional window-scoped lock.',
+    annotations: {
+      title: 'Execute Batched Desktop Actions',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', default: 'default' },
-        appName: { type: 'string' },
-        windowId: { type: 'string' },
-        waitMs: { type: 'number', minimum: 0, maximum: 10000 },
-        stopOnError: { type: 'boolean', default: true },
+        sessionId: {
+          type: 'string',
+          default: 'default',
+          description: 'Session identifier owning the virtual cursor and ref cache.',
+        },
+        appName: {
+          type: 'string',
+          description: 'Optional target application name for scoping refs and auto-locking.',
+        },
+        windowId: {
+          type: 'string',
+          description: 'Optional target windowId for window-scoped mutual-exclusion locking (app#windowId).',
+        },
+        waitMs: {
+          type: 'number',
+          minimum: 0,
+          maximum: 10000,
+          description: 'Optional lock wait-queue timeout in milliseconds when another session holds the target.',
+        },
+        stopOnError: {
+          type: 'boolean',
+          default: true,
+          description: 'Stop executing remaining steps immediately on first failure.',
+        },
         actions: {
           type: 'array',
           minItems: 1,
+          description: 'Ordered list of action objects to execute sequentially.',
           items: {
             type: 'object',
             properties: {
               action: {
                 type: 'string',
+                description: 'Action verb to execute.',
                 enum: [
                   'move',
                   'hover',
@@ -259,32 +391,53 @@ export function createDefaultToolRegistry(): McpToolRegistry {
                   'wait_for',
                 ],
               },
-              x: { type: 'number' },
-              y: { type: 'number' },
-              ref: { type: 'string' },
-              text: { type: 'string' },
-              key: { type: 'string' },
-              modifiers: { type: 'array', items: { type: 'string' } },
-              dx: { type: 'number' },
-              dy: { type: 'number' },
-              fromX: { type: 'number' },
-              fromY: { type: 'number' },
-              fromRef: { type: 'string' },
-              toX: { type: 'number' },
-              toY: { type: 'number' },
-              toRef: { type: 'string' },
-              steps: { type: 'integer' },
-              appName: { type: 'string' },
-              query: { type: 'string' },
-              role: { type: 'string' },
-              state: { type: 'string', enum: ['present', 'absent', 'changed'] },
-              timeoutMs: { type: 'number' },
-              pollMs: { type: 'number' },
-              maxDepth: { type: 'integer', minimum: 1, maximum: 24 },
-              label: { type: 'string' },
-              preset: { type: 'string', enum: ['human', 'precise', 'swift', 'instant'] },
-              mode: { type: 'string', enum: ['virtual', 'physical'] },
-              ms: { type: 'number' },
+              x: { type: 'number', description: 'Screen X coordinate in logical points.' },
+              y: { type: 'number', description: 'Screen Y coordinate in logical points.' },
+              ref: { type: 'string', description: 'Snapshot target reference (e.g. @e7 or @v3).' },
+              text: { type: 'string', description: 'Text string to type (blocked on secure password fields).' },
+              key: { type: 'string', description: 'Key name (e.g. enter, tab, backspace, a..z, f1..f12).' },
+              modifiers: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Modifier keys (e.g. ["cmd"] on macOS, ["ctrl"] on Windows, "shift", "alt").',
+              },
+              dx: { type: 'number', description: 'Horizontal scroll delta in pixels.' },
+              dy: { type: 'number', description: 'Vertical scroll delta in pixels (negative scrolls down).' },
+              fromX: { type: 'number', description: 'Drag start X coordinate.' },
+              fromY: { type: 'number', description: 'Drag start Y coordinate.' },
+              fromRef: { type: 'string', description: 'Drag start @eN/@vN target ref.' },
+              toX: { type: 'number', description: 'Drag end X coordinate.' },
+              toY: { type: 'number', description: 'Drag end Y coordinate.' },
+              toRef: { type: 'string', description: 'Drag end @eN/@vN target ref.' },
+              steps: { type: 'integer', description: 'Interpolation steps for smooth scroll/drag.' },
+              appName: { type: 'string', description: 'Per-step application override.' },
+              query: { type: 'string', description: 'Element name/value query for wait_for.' },
+              role: { type: 'string', description: 'Element role filter for wait_for.' },
+              state: {
+                type: 'string',
+                enum: ['present', 'absent', 'changed'],
+                description: 'Condition to await in wait_for.',
+              },
+              timeoutMs: { type: 'number', description: 'Maximum wait_for duration in ms (100..15000).' },
+              pollMs: { type: 'number', description: 'Polling interval in ms for wait_for (100..500).' },
+              maxDepth: {
+                type: 'integer',
+                minimum: 1,
+                maximum: 24,
+                description: 'Optional AX/UIA traversal depth for wait_for (1..24).',
+              },
+              label: { type: 'string', description: 'Short label shown on the virtual cursor during this step.' },
+              preset: {
+                type: 'string',
+                enum: ['human', 'precise', 'swift', 'instant'],
+                description: 'Optional per-step motion profile override.',
+              },
+              mode: {
+                type: 'string',
+                enum: ['virtual', 'physical'],
+                description: 'Prefer semantic virtual action or save/restore physical pointer fallback.',
+              },
+              ms: { type: 'number', description: 'Sleep duration in milliseconds for wait action (0..5000).' },
             },
             required: ['action'],
           },
@@ -312,16 +465,47 @@ export function createDefaultToolRegistry(): McpToolRegistry {
   registry.register({
     name: 'pointer_lock',
     description:
-      'Manage app-wide or window-scoped (app#windowId) mutual-exclusion locks with optional waitMs queue.',
+      'Acquire, release, or list app-wide or window-scoped (app#windowId) mutual-exclusion locks with an optional waitMs queue.',
+    annotations: {
+      title: 'Manage Window-Scoped Session Locks',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        op: { type: 'string', enum: ['acquire', 'release', 'list'] },
-        appName: { type: 'string' },
-        windowId: { type: 'string' },
-        sessionId: { type: 'string', default: 'default' },
-        ttlSec: { type: 'number', default: 15 },
-        waitMs: { type: 'number', minimum: 0, maximum: 10000, default: 0 },
+        op: {
+          type: 'string',
+          enum: ['acquire', 'release', 'list'],
+          description: 'Lock operation to perform.',
+        },
+        appName: {
+          type: 'string',
+          description: 'Application name to lock or unlock (required for acquire).',
+        },
+        windowId: {
+          type: 'string',
+          description: 'Optional windowId to scope the lock to a single window instead of the whole app.',
+        },
+        sessionId: {
+          type: 'string',
+          default: 'default',
+          description: 'Session identifier requesting or releasing the lock.',
+        },
+        ttlSec: {
+          type: 'number',
+          default: 15,
+          description: 'Lock time-to-live in seconds before automatic expiration.',
+        },
+        waitMs: {
+          type: 'number',
+          minimum: 0,
+          maximum: 10000,
+          default: 0,
+          description: 'Optional wait-queue timeout in milliseconds when acquiring a held lock.',
+        },
       },
       required: ['op'],
       additionalProperties: false,
@@ -346,12 +530,27 @@ export function createDefaultToolRegistry(): McpToolRegistry {
 
   registry.register({
     name: 'pointer_demo',
-    description: 'Run the live 120Hz virtual cursor demo tour (single or dual concurrent sessions).',
+    description: 'Run the live 120Hz virtual cursor demo tour (single or dual concurrent sessions) without touching the physical mouse.',
+    annotations: {
+      title: 'Run Virtual Cursor Demo Tour',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string', default: 'default' },
-        multi: { type: 'boolean', default: false },
+        sessionId: {
+          type: 'string',
+          default: 'default',
+          description: 'Session identifier used for the primary demo cursor.',
+        },
+        multi: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, animates two concurrent virtual cursors simultaneously.',
+        },
       },
       additionalProperties: false,
     },

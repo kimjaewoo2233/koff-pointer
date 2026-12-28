@@ -12,6 +12,15 @@ interface JsonRpcRequest {
 
 const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.5.0' };
+const SERVER_INSTRUCTIONS = [
+  'koff-pointer drives native macOS (AXUIElement + optional Vision OCR) and Windows (UIAutomation) desktop apps through 120Hz click-through virtual cursors without hijacking the physical OS pointer.',
+  'Always prefer mode="auto" (compact on first scan, FNV-1a incremental diff thereafter) or mode="topk" with a concise query in pointer_snapshot to minimize context tokens.',
+  'Pass interactiveOnly=false when you need to read non-interactive result text (e.g. Calculator displays).',
+  'For Canvas/Metal apps on macOS (e.g. Blender), set ocrFallback=true to obtain @v1..@vN (ocr_text) refs processed strictly on device.',
+  'Group sequential actions (move, hover, click, double_click, right_click, scroll, drag, type, key, wait, wait_for) into one pointer_batch call with appName (and optional windowId/waitMs).',
+  'Use "cmd" modifier on macOS and "ctrl" modifier on Windows for standard shortcuts (t, w, a, c, v).',
+  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, or blocked-by-safety-guard.',
+].join(' ');
 
 const context: McpToolContext = {
   client: new KoffPointerClient(),
@@ -42,6 +51,7 @@ async function handleRequest(msg: JsonRpcRequest): Promise<void> {
       protocolVersion: PROTOCOL_VERSION,
       capabilities: { tools: {} },
       serverInfo: SERVER_INFO,
+      instructions: SERVER_INSTRUCTIONS,
     });
     return;
   }

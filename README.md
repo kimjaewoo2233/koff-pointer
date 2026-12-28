@@ -12,6 +12,16 @@
   <strong>English</strong> | <a href="./README.ko.md">한국어</a>
 </p>
 
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/kimjaewoo2233/koff-pointer"><img src="https://glama.ai/mcp/servers/kimjaewoo2233/koff-pointer/badges/score.svg" alt="Glama MCP Score" /></a>
+  <a href="https://github.com/kimjaewoo2233/koff-pointer/actions/workflows/ci.yml"><img src="https://github.com/kimjaewoo2233/koff-pointer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+</p>
+
+<p align="center">
+  <img src="./docs/assets/koff-hero-showcase.svg" alt="koff-pointer 120Hz virtual cursor &amp; -95.1% token benchmark showcase" width="100%" />
+</p>
+
 ---
 
 ## Why `koff-pointer`?
