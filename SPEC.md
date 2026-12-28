@@ -115,7 +115,7 @@ $$
 ### Milestone 4 — `v0.4.0` (Completed)
 - Expanded actions (`hover`, `double_click`, `right_click`, `scroll`, `drag`, `wait_for` with configurable `maxDepth` `1..24`) and full US ANSI keymap.
 - On-device `ScreenCaptureKit` (`captureImage`) + Apple `Vision` OCR hybrid (`@v1..@vN`) isolated in `RefStore`.
-- Bounded BFS + viewport-prioritized AX traversal (`260`-element cap) with public `CGWindowID`, Optimizer v2 (`auto` mode, non-destructive `lnk` list folding, multi-monitor viewport origin), and CLI `0600` persistent snapshot cache.
+- Bounded BFS + viewport-prioritized AX traversal (`260`-element cap) with public `CGWindowID`, Optimizer v2 (`auto` mode, non-destructive `lnk` list folding, multi-monitor viewport origin), and CLI `0600` persistent snapshot cache (`95.1%` fewer observation tokens vs. tuned `agent-desktop v1.4.1` across the 3-app benchmark; see [docs/BENCHMARK.md](./docs/BENCHMARK.md)).
 - `SafetyGuard` (default password-manager deny list, `AXSecureTextField` role/subrole masking + `IsSecureEventInputEnabled()`, redacted `O_NOFOLLOW_ANY` audit log flushed on shutdown), `app#windowId` locks with `NSCondition` wait queue, per-display `OverlayWindow` + `TargetHighlight` spotlight frames, `8` curated presets (`resolveSkinPreset`), and `koff-pointer doctor`.
 - Hardened `UnixSocketServer` (`lstat` symlink/live-daemon refusal, serialized `umask(0o077)` + `chmod 0600` + inode check, `SO_NOSIGPIPE`, `1 MiB` per-line cap, `30s`/`5s` timeouts, `32` concurrent clients, `DispatchSource.makeReadSource` lifecycle) and async-signal-safe `DispatchSourceSignal` shutdown in `main.swift`.
 

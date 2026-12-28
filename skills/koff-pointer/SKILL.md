@@ -13,6 +13,7 @@ Operate native macOS applications through **120Hz click-through virtual cursors*
    - `mode: "auto"` (`--format auto`) runs `compact` on the first scan for `(sessionId, appName)` and automatically switches to incremental `diff` (`+`/`~`/`-` or `=unchanged`) on subsequent calls. (In CLI, `auto` persists safely via a `0600` temp cache scoped by socket and options; disable with `KOFF_POINTER_DISABLE_CACHE=1`.)
    - Use `mode: "topk"` with a Korean or English `query` (e.g., `"저장 버튼"`, `"7"`) when targeting a known control.
    - Repetitive `lnk` lists are non-destructively folded at the DSL layer (`... (+N similar lnk ... folded; use topk)`) while keeping full `diff` and `topk` integrity.
+   - When verifying non-interactive display readouts (e.g., Calculator result `statictext`), pass `interactiveOnly: false` (`--all`) on that verification snapshot.
 2. **Canvas / 3D / Metal apps → enable OCR fallback**:
    - Pass `ocrFallback: true` (`--ocr`) when AX returns fewer than 5 elements. On-device `ScreenCaptureKit` + `Vision` returns `@v1..@vN` (`ocr` role) cached per `(sessionId, appName)`.
 3. **Execute multi-step sequences atomically → `batch`**:

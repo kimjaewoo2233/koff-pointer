@@ -5,7 +5,7 @@
 <h1 align="center">koff-pointer</h1>
 
 <p align="center">
-  Open-source macOS desktop agent runtime with <strong>120Hz human-like virtual cursors</strong>, <strong>customizable multi-session skins</strong>, <strong>on-device Vision OCR fallback</strong>, and <strong>up to 99.8% token-reduced Accessibility control</strong>.
+  Open-source macOS desktop agent runtime with <strong>120Hz human-like virtual cursors</strong>, <strong>customizable multi-session skins</strong>, <strong>on-device Vision OCR fallback</strong>, and <strong>~20× fewer tokens on complex multi-app workflows</strong> (up to <strong>99.8%</strong> incremental diff reduction).
 </p>
 
 <p align="center">
@@ -29,6 +29,8 @@ Headless desktop agents click invisibly, steal your physical cursor, and dump ra
 
 ## Live Token-Reduction Benchmark
 
+### 1. 4-Layer Micro-Benchmark (`Calculator` / `계산기`)
+
 Measured on macOS (`Calculator` / `계산기`, 25 interactive elements, query `"7"`):
 
 | Strategy | Tokens | Saved | Reduction | Output Preview |
@@ -47,6 +49,24 @@ Reproduce layers 1–3 anytime against any running macOS app:
 ```bash
 node packages/cli/dist/cli.js benchmark Calculator --query "7"
 ```
+
+### 2. End-to-End Complex Workflow vs. `agent-desktop` (`v1.4.1`)
+
+Live 3-app, multi-session macOS test (same `estimateTokens` metric, 3 displays):
+- **Stage A (`Google Chrome`)**: GitHub Trending TypeScript deep DOM (`depth 16`) → `"Date range"` lookup → scroll diff → **`Leonxlnx/cinetic`** drill-down & back (`wait_for`: `81ms`)
+- **Stage B (`Calculator`)**: Concurrent dual-session lock + contention check → **13-step single-batch `(128 × 45) + 360 = 6,120`** → `=unchanged` re-checks
+- **Stage C (`Blender 5.2.2 LTS`)**: Metal 3D UI — pure AX vs. on-device Vision OCR (**`80` `@vN` targets**) + `@v8 "Modeling"` tab click
+
+| Workload | `agent-desktop` Default | `agent-desktop` Tuned (`-i --compact` + `find`) | `koff-pointer v0.4.0` | Reduction (vs. Tuned) |
+| --- | ---: | ---: | ---: | ---: |
+| MCP schemas + guide (`tools/list`) | `18,001` (`75` tools) | `18,001` (`75` tools) | **`3,538`** (`2,181` schemas, `6` tools) | **`-80.3%`** |
+| Chrome deep DOM (4 checkpoints) | `251,577` | `148,992` | **`6,518`** (`2,276 → 57 → 1,408 → 2,777`) | **`-95.6%`** |
+| Calculator 13-step batch (3 checks) | `7,930` | `7,572` | **`258`** (`252 → 3 → 3`) | **`-96.6%`** |
+| Blender Metal 3D UI (AX vs. OCR) | `383` *(7 window nodes)* | `304` *(4 window nodes)* | **`927`** *(**`80` OCR `@vN`**; Top-K `62`)* | **Blind → Operable** |
+| **Total observation (8 checkpoints)** | **`259,890`** | **`156,868`** | **`7,703`** | **`-95.1%` (`20.4×` leaner)** |
+| **Grand total (incl. 1× schemas)** | **`277,891`** | **`174,869`** | **`11,241`** | **`-93.6%` (`15.6×` leaner)** |
+
+> Fairness note: On deep Chromium DOMs, `agent-desktop` returns unbounded trees (`552–1,228` nodes), whereas `koff-pointer` combines a viewport-prioritized `260`-element cap with Compact DSL and FNV-1a incremental `diff`. On `Calculator` (zero truncation), pure DSL + `diff` still saves **`90.0%–99.9%`**, and Chrome scans ran **`~2.3×` faster** (`242–287ms` vs. `552–690ms`). See [docs/BENCHMARK.md](./docs/BENCHMARK.md) for full methodology and per-checkpoint latency.
 
 ---
 
@@ -234,6 +254,7 @@ When running via MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), macOS 
 ## Documentation
 
 - [SPEC.md](./SPEC.md) — Architecture invariants, kinematics math, and roadmap (`v0.1` to `v0.5+`)
+- [docs/BENCHMARK.md](./docs/BENCHMARK.md) — Full 3-app complex workflow benchmark vs. `agent-desktop v1.4.1`
 - [docs/MCP.md](./docs/MCP.md) — Compact DSL specification, MCP tools, and multi-session locking recipes
 - [CHANGELOG.md](./CHANGELOG.md) — Release history (`0.1.0` to `0.4.0`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development workflow and contributor guidelines

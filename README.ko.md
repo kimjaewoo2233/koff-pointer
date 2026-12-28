@@ -5,7 +5,7 @@
 <h1 align="center">koff-pointer</h1>
 
 <p align="center">
-  <strong>120Hz 사람 손 물리 가상 커서</strong>, <strong>멀티 세션 커스텀 스킨</strong>, <strong>온디바이스 Vision OCR 폴백</strong>, <strong>최대 99.8% 토큰 절감 Accessibility 제어</strong>를 제공하는 오픈소스 macOS 데스크톱 에이전트 런타임입니다.
+  <strong>120Hz 사람 손 물리 가상 커서</strong>, <strong>멀티 세션 커스텀 스킨</strong>, <strong>온디바이스 Vision OCR 폴백</strong>, <strong>복잡한 다중 앱 작업에서 약 20배 적은 토큰</strong>(증분 diff 최대 <strong>99.8%</strong> 절감)을 제공하는 오픈소스 macOS 데스크톱 에이전트 런타임입니다.
 </p>
 
 <p align="center">
@@ -29,6 +29,8 @@
 
 ## 실측 토큰 절감 벤치마크
 
+### 1. 4단계 마이크로 벤치마크 (`Calculator` / `계산기`)
+
 macOS 실환경 측정 결과 (`Calculator` / `계산기`, 상호작용 요소 25개, 질의 `"7"`):
 
 | 방식 | 토큰 수 | 절감량 | 절감률 | 출력 예시 |
@@ -47,6 +49,24 @@ macOS 실환경 측정 결과 (`Calculator` / `계산기`, 상호작용 요소 2
 ```bash
 node packages/cli/dist/cli.js benchmark Calculator --query "7"
 ```
+
+### 2. 실전 복합 워크플로우 비교 (vs. `agent-desktop v1.4.1`)
+
+동일 macOS(3모니터)·동일 토큰 추정 기준(`estimateTokens`)으로 3개 이질적 앱 복합 시나리오를 직접 측정한 결과입니다:
+- **Stage A (`Google Chrome`)**: GitHub Trending TypeScript 깊은 DOM(`depth 16`) → `"Date range"` 탐색 → 스크롤 diff → **`Leonxlnx/cinetic`** 드릴다운 및 복귀 (`wait_for`: `81ms`)
+- **Stage B (`계산기`)**: 동시 2세션 락·충돌 검증 → **`(128 × 45) + 360 = 6,120`** 13스텝 단일 배치 → `=unchanged` 재확인 폴링
+- **Stage C (`Blender 5.2.2 LTS`)**: Metal 3D UI — 순수 AX vs. 온디바이스 Vision OCR(**`@vN` `80`개**) 및 `@v8 "Modeling"` 탭 클릭
+
+| 구간 | `agent-desktop` 기본 | `agent-desktop` 튜닝 (`-i --compact` + `find`) | `koff-pointer v0.4.0` | 절감률 (vs. 튜닝) |
+| --- | ---: | ---: | ---: | ---: |
+| MCP 스키마 + 가이드 (`tools/list`) | `18,001` (`75`개 도구) | `18,001` (`75`개 도구) | **`3,538`** (스키마 `2,181`, `6`개 도구) | **`-80.3%`** |
+| Chrome 깊은 DOM (4개 체크포인트) | `251,577` | `148,992` | **`6,518`** (`2,276 → 57 → 1,408 → 2,777`) | **`-95.6%`** |
+| 계산기 13스텝 배치 (3회 스캔) | `7,930` | `7,572` | **`258`** (`252 → 3 → 3`) | **`-96.6%`** |
+| Blender Metal 3D UI (AX vs. OCR) | `383` *(창 노드 7개만)* | `304` *(창 노드 4개만)* | **`927`** *(**OCR `80`개**; Top-K `62`)* | **인식 불가 → 가능** |
+| **관찰 토큰 총합 (8개 체크포인트)** | **`259,890`** | **`156,868`** | **`7,703`** | **`-95.1%` (`20.4×` 절감)** |
+| **전체 합계 (초기 스키마 1회 포함)** | **`277,891`** | **`174,869`** | **`11,241`** | **`-93.6%` (`15.6×` 절감)** |
+
+> 공정성 참고: 거대 Chromium DOM에서는 `agent-desktop`이 무제한 전체 트리(`552~1,228`노드)를 반환하고, `koff-pointer`는 뷰포트 우선 `260`개 상한 + 압축 DSL + FNV-1a 증분 `diff`를 함께 적용합니다. 잘림이 없는 `계산기`에서도 순수 포맷·diff만으로 **`90.0%~99.9%`** 절감되었고, Chrome 스캔 속도는 약 **`2.3×` 빨랐습니다**(`242~287ms` vs. `552~690ms`). 상세 수치와 트레이드오프는 [docs/BENCHMARK.md](./docs/BENCHMARK.md)를 참고하세요.
 
 ---
 
@@ -234,6 +254,7 @@ node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-p
 ## 문서
 
 - [SPEC.md](./SPEC.md) — 아키텍처 불변 규칙, 물리 수식, 로드맵 (`v0.1` ~ `v0.5+`)
+- [docs/BENCHMARK.md](./docs/BENCHMARK.md) — `agent-desktop v1.4.1` 대비 3개 앱 복합 워크플로우 실측 벤치마크
 - [docs/MCP.md](./docs/MCP.md) — 압축 DSL 문법, MCP 도구 명세, 멀티 세션 락 레시피
 - [CHANGELOG.md](./CHANGELOG.md) — 릴리즈 변경 이력 (`0.1.0` ~ `0.4.0`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — 개발 환경, 코드 경계 규칙, PR 가이드

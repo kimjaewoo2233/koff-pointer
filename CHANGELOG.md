@@ -35,6 +35,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - Aligned all package, MCP server, CLI banner, and daemon status versions to `0.4.0`.
 - Updated `apps/studio` (`server.mjs`, `AxDrawer.tsx`, `useStudioController.ts`) for `auto` mode, OCR/folding metadata, and own-session-first window-scoped lock toggling.
 - Synchronized `README.md`, `README.ko.md`, `SPEC.md`, `SECURITY.md`, `docs/MCP.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `skills/koff-pointer/SKILL.md`, and `.github/` templates with `v0.4.0` (`macOS 14+`, Screen Recording optional scope, stateful CLI `0600` cache, `SafetyGuard`, `wait_for` `maxDepth`, and PII-free maintainer reporting).
+- Added [docs/BENCHMARK.md](./docs/BENCHMARK.md) and showcase comparison tables in `README.md` / `README.ko.md` measuring a live 3-app complex workflow (`Google Chrome`, `Calculator`, `Blender 5.2.2 LTS`) against `agent-desktop v1.4.1` (`7,703` vs. `156,868` tuned / `259,890` default observation tokens, `-95.1%` / `-97.0%`).
 
 ### Fixed
 - Enabled automatic `ocrFallback` and exact `appName` scoping in CLI `app click <name> <@eN|@vN>`.
