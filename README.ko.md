@@ -209,6 +209,8 @@ Claude Desktop, Cursor 등 MCP 호환 클라이언트에 아래 설정을 추가
 
 압축 DSL 문법, Diff 규칙, 리스트 폴딩 및 6개 MCP 도구(`pointer_status`, `pointer_skin`, `pointer_snapshot`, `pointer_batch`, `pointer_lock`, `pointer_demo`) 상세 명세는 [docs/MCP.md](./docs/MCP.md)를 참고하세요.
 
+> **Glama MCP 디렉토리**: [Glama MCP 서버 페이지](https://glama.ai/mcp/servers/kimjaewoo2233/koff-pointer)에서 `koff-pointer`의 도구 스키마와 품질 점수를 확인하거나 [MCP Inspector](https://glama.ai/mcp/inspector)로 온라인 테스트할 수 있습니다.
+
 ### 여러 계정이 함께 쓰는 Mac
 
 `koff-pointer`는 기본적으로 단일 사용자 Mac을 전제로 합니다. 기본 소켓 `/tmp/koff-pointer.sock`은 모든 계정이 공유하는 `/tmp`에 생성되므로, 공용 Mac에서는 `KOFF_POINTER_SOCKET`으로 모든 구성 요소가 개인 디렉토리의 소켓을 쓰도록 지정하세요 (전체 경로 104바이트 미만 / UTF-8 최대 103바이트):

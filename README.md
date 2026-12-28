@@ -209,6 +209,8 @@ Add `koff-pointer` to Claude Desktop, Cursor, or any MCP-compatible client:
 
 See [docs/MCP.md](./docs/MCP.md) for the Compact DSL grammar, diff protocol, list folding, and all 6 MCP tools (`pointer_status`, `pointer_skin`, `pointer_snapshot`, `pointer_batch`, `pointer_lock`, `pointer_demo`).
 
+> **Glama MCP Directory**: Browse `koff-pointer`'s tool schemas, check its quality score, or test it online with [MCP Inspector](https://glama.ai/mcp/inspector) via the [Glama MCP server listing](https://glama.ai/mcp/servers/kimjaewoo2233/koff-pointer).
+
 ### Shared (multi-user) Macs
 
 `koff-pointer` assumes a single-user Mac by default. The default socket `/tmp/koff-pointer.sock` lives in the world-shared `/tmp`, so on shared machines point every component at a private directory with `KOFF_POINTER_SOCKET` (keep the full path under 104 bytes / max 103 UTF-8 bytes):
