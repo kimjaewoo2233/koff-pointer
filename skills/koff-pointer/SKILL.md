@@ -3,7 +3,7 @@ name: koff-pointer
 description: Control native macOS & Windows desktop applications with 120Hz human-like virtual cursors, zero-cursor AX/UIA control, on-device Vision OCR fallback (macOS), window-scoped locks, SafetyGuard protection, and ~20x fewer tokens via the koff-pointer MCP server or CLI.
 ---
 
-# koff-pointer (v0.5.0)
+# koff-pointer (v0.5.1)
 
 Operate native **macOS 14+** and **Windows 10/11** desktop applications through **120Hz click-through virtual cursors**, **zero-cursor AX / UI Automation focus & press**, and **on-device Apple Vision OCR fallback** for Canvas/Metal apps on macOS (e.g., Blender). The native daemon (`koff-pointer-daemon` / `koff-pointer-daemon.exe`) **starts automatically** on the first MCP or CLI call when built with `pnpm build:native`.
 
@@ -30,7 +30,7 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
 
 ## MCP Tools
 
-- `pointer_status` — Daemon version (`0.5.0`), permissions, displays, active cursors, locks, pause state, and token telemetry.
+- `pointer_status` — Daemon version (`0.5.1`), permissions, displays, active cursors, locks, pause state, and token telemetry.
 - `pointer_skin` — Configure session skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`). Unknown preset names throw an explicit error listing valid presets.
 - `pointer_snapshot` — BFS + viewport-prioritized AX scan (`mode: "auto" | "compact" | "diff" | "topk" | "raw"`, `ocrFallback`, `windowId`, `maxVisited`).
 - `pointer_batch` — Run `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` in one round-trip with Zod-validated schemas and dynamic lock TTL.
@@ -55,10 +55,15 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
 <cli> session lock "Google Chrome" --session shop --window-id 101 --wait-ms 3000
 ```
 
-## Safety & Environment Rules
+## Safety, Non-Intrusive Policy & Environment Rules
 
+- **Non-intrusive macOS policy (Zero Physical Cursor & Zero Focus Stealing)**:
+  - Physical cursor warping/HID mouse/keyboard injection and foreground app activation stealing are disabled on macOS (`open -g -a` background launch when `activate` is omitted).
+  - `mode: "physical"` is disabled on macOS (`blocked-physical-mode-disabled`), and `launch_app` with `activate: true` is rejected (`blocked-foreground-activation`).
+  - `appName` is required on macOS for `key` (uses PID-targeted `postToPid`), `type` (when `ref` is omitted), and coordinate-based `click` / `double_click` / `right_click` / `scroll` (`non-intrusive-unsupported:missing-target-app`).
+  - Actions that cannot run non-intrusively via Accessibility / PID-targeted events (e.g. `drag`, clicking `@vN` OCR targets, or controls without AX actions) fail closed with `non-intrusive-unsupported:*` instead of hijacking the physical cursor or foreground window.
 - `AXSecureTextField` values are redacted as `[REDACTED]` and blocked from automated input unless `KOFF_POINTER_ALLOW_SECURE_INPUT=1` is set on the daemon.
 - Password managers (`1Password`, `Keychain Access`, `Passwords`, `Bitwarden`, `LastPass`) are denied by default; extend via `KOFF_POINTER_DENY_APPS` (override only with `KOFF_POINTER_DENY_OVERRIDE=1`).
 - Optional redacted JSONL audit trail via `KOFF_POINTER_AUDIT_LOG` (`0600`, `O_NOFOLLOW_ANY`, typed text masked as `[REDACTED:<len> chars]`).
 - Full US ANSI keymap supported (`a..z`, `0..9`, punctuation, `up/down/left/right/home/end/pageup/pagedown`, `backspace`/`forwarddelete`, `f1..f12`).
-- **Stop immediately** if the daemon reports `paused-by-human`, `yielded-to-human`, or `blocked-by-safety-guard`.
+- **Stop immediately** if the daemon reports `paused-by-human`, `yielded-to-human`, `blocked-secure-field`, `blocked-secure-event-input`, `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `non-intrusive-unsupported:*`, or `blocked-by-safety-guard`.

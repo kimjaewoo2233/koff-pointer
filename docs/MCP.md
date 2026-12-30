@@ -141,7 +141,7 @@ Scans an application's Accessibility tree via bounded BFS + viewport priority (w
 - **Arguments**:
   - `appName` (`string`, **required**)
   - `sessionId` (`string`, default `"default"`)
-  - `mode` (`"auto" | "compact" | "diff" | "topk" | "raw"`, default `"compact"`)
+  - `mode` (`"auto" | "compact" | "diff" | "topk" | "raw"`, default `"auto"`)
   - `query` (`string`, used when `mode: "topk"`)
   - `topK` (`integer`, `1..50`, default `8`)
   - `interactiveOnly` (`boolean`, default `true`)
@@ -162,13 +162,13 @@ Executes multiple sequential actions in a single round-trip (Layer 4) with Zod-v
   - `actions` (`array`, **required**, non-empty):
     - `{ action: "move", x, y, label?, preset?, appName? }`
     - `{ action: "hover", ref? | (x, y), label?, preset?, appName? }`
-    - `{ action: "click", ref? | (x, y), label?, preset?, mode?: "virtual" | "physical", appName? }`
-    - `{ action: "double_click", ref? | (x, y), label?, preset?, mode?: "virtual" | "physical", appName? }`
-    - `{ action: "right_click", ref? | (x, y), label?, preset?, mode?: "virtual" | "physical", appName? }`
-    - `{ action: "scroll", dx?, dy?, ref? | (x, y)?, steps?: 1..20, label?, preset?, mode?, appName? }` (requires non-zero `dx` or `dy`; cannot pass only one of `x` or `y`)
-    - `{ action: "drag", fromRef? | (fromX, fromY), toRef? | (toX, toY), steps?: 6..40, label?, preset?, mode?, appName? }`
-    - `{ action: "type", text, ref?, appName? }`
-    - `{ action: "key", key, modifiers?: ["cmd"|"shift"|"alt"|"ctrl"], appName? }` — full US ANSI map (`a..z`, `0..9`, punctuation, arrows, `home`/`end`/`pageup`/`pagedown`, `backspace`/`forwarddelete`/`delete`, `f1..f12`)
+    - `{ action: "click", ref? | (x, y), label?, preset?, mode?: "virtual" | "physical", appName? }` (`mode: "physical"` disabled on macOS; coordinate clicks require `appName` on macOS)
+    - `{ action: "double_click", ref? | (x, y), label?, preset?, mode?: "virtual" | "physical", appName? }` (via `AXConfirm` on macOS; coordinate targets require `appName`)
+    - `{ action: "right_click", ref? | (x, y), label?, preset?, mode?: "virtual" | "physical", appName? }` (via `AXShowMenu` on macOS; coordinate targets require `appName`)
+    - `{ action: "scroll", dx?, dy?, ref? | (x, y)?, steps?: 1..20, label?, preset?, mode?, appName? }` (requires non-zero `dx` or `dy`; cannot pass only one of `x` or `y`; via `AXScrollBar` on macOS, requires `ref` or `appName`)
+    - `{ action: "drag", fromRef? | (fromX, fromY), toRef? | (toX, toY), steps?: 6..40, label?, preset?, mode?, appName? }` (fails closed with `non-intrusive-unsupported:drag` on macOS)
+    - `{ action: "type", text, ref?, appName? }` (requires `ref` or `appName` on macOS; uses `AXValue` or PID-targeted `postToPid`)
+    - `{ action: "key", key, modifiers?: ["cmd"|"shift"|"alt"|"ctrl"], appName? }` — full US ANSI map (`a..z`, `0..9`, punctuation, arrows, `home`/`end`/`pageup`/`pagedown`, `backspace`/`forwarddelete`/`delete`, `f1..f12`); requires `appName` on macOS (`postToPid`)
     - `{ action: "wait", ms? }` (default `100`, clamped `0..5000`)
     - `{ action: "wait_for", appName?, query?, role?, state?: "present"|"absent"|"changed", timeoutMs?: 100..15000, pollMs?: 100..500, maxDepth?: 1..24 }` (defaults: `state: "present"`, `timeoutMs: 5000`, `pollMs: 150`, `maxDepth: 16`)
 
@@ -201,3 +201,18 @@ When two agents (`coder` and `researcher`) work concurrently on macOS:
 3. If `researcher` attempts to acquire a conflicting lock without waiting (or after `waitMs` expires), the daemon returns `{ "acquired": false, "holder": "coder" }` — preventing interleaved clicks.
 4. Keep `sessionId` (and `appName`) consistent between `pointer_snapshot` and `pointer_batch` / `click` because both `@eN` (AX) and `@vN` (OCR) reference caches are strictly isolated per `(sessionId, appName)` in `RefStore`.
 5. Release the lock explicitly (`op: "release"`) when finished, or rely on the TTL auto-expiration.
+
+---
+
+## 7. Non-Intrusive macOS Policy & Halt Tokens
+
+On macOS, `koff-pointer` strictly enforces **zero physical cursor movement** and **zero foreground focus/activation stealing**:
+
+- **No physical pointer/HID fallback**: `mode: "physical"` is disabled (`blocked-physical-mode-disabled`), and global `.cghidEventTap` / `CGWarpMouseCursorPosition` calls are never used.
+- **No foreground activation stealing**: `launch_app` launches apps in the background (`open -g -a`) when `activate` is omitted; passing explicit `activate: true` fails closed (`blocked-foreground-activation`).
+- **Explicit target app scoping**: `key`, `type` (without `ref`), and coordinate-based `click` / `double_click` / `right_click` / `scroll` require `appName` (`non-intrusive-unsupported:missing-target-app` when missing).
+- **Fail-closed unsupported actions**: Actions that cannot complete via Accessibility (`AXUIElement`) or PID-targeted keyboard events (`CGEvent.postToPid`), such as `drag` or clicking `@vN` OCR targets, fail closed with `non-intrusive-unsupported:*` instead of falling back to physical mouse/focus hijacking.
+- **Halt tokens (`halted: true`, `retryable: false`)**: `pointer_batch` and MCP error normalization immediately halt on:
+  - `paused-by-human`, `yielded-to-human`
+  - `blocked-secure-field`, `blocked-secure-event-input`, `blocked-by-safety-guard*`
+  - `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `non-intrusive-unsupported:*`

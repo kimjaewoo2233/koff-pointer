@@ -19,13 +19,14 @@ export interface JsonRpcRequest {
 export const PROTOCOL_VERSION = '2024-11-05';
 export const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.5.1' };
 export const SERVER_INSTRUCTIONS = [
-  'koff-pointer drives native macOS (AXUIElement + optional Vision OCR) and Windows (UIAutomation) desktop apps through 120Hz click-through virtual cursors without hijacking the physical OS pointer.',
+  'koff-pointer drives native macOS (AXUIElement + optional Vision OCR) and Windows (UIAutomation) desktop apps through 120Hz click-through virtual cursors without moving the physical OS pointer or stealing foreground focus.',
+  'On macOS, physical cursor fallback (mode="physical") and foreground activation are disabled; always pass appName (or @eN ref) for key, type, and coordinate actions—unsupported actions fail closed without physical fallback.',
   'Always prefer mode="auto" (compact on first scan, FNV-1a incremental diff thereafter; now the default) or mode="topk" with a concise query in pointer_snapshot to minimize context tokens.',
   'Pass interactiveOnly=false when you need to read non-interactive result text (e.g. Calculator displays).',
   'For Canvas/Metal apps on macOS (e.g. Blender), set ocrFallback=true to obtain @v1..@vN (ocr_text) refs processed strictly on device.',
   'Group sequential actions (move, hover, click, double_click, right_click, scroll, drag, type, key, wait, wait_for) into one pointer_batch call with appName (and optional windowId/waitMs).',
   'Use "cmd" modifier on macOS and "ctrl" modifier on Windows for standard shortcuts (t, w, a, c, v).',
-  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, blocked-secure-field, blocked-secure-event-input, or blocked-by-safety-guard.',
+  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, blocked-secure-field, blocked-secure-event-input, blocked-physical-mode-disabled, blocked-foreground-activation, non-intrusive-unsupported:*, or blocked-by-safety-guard.',
 ].join(' ');
 
 export function createMcpHandler(

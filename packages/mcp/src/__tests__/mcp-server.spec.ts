@@ -284,6 +284,12 @@ describe('@koff-pointer/mcp server & halt contract', () => {
       'blocked-secure-field',
       'blocked-secure-event-input',
       'blocked-by-safety-guard:1password',
+      'blocked-physical-mode-disabled',
+      'blocked-foreground-activation',
+      'non-intrusive-unsupported:drag',
+      'non-intrusive-unsupported:click',
+      'non-intrusive-unsupported:ocr-target',
+      'non-intrusive-unsupported:missing-target-app',
     ];
     for (const token of haltTokens) {
       assert.equal(isHaltDetail(token), true, `Expected halt detail: ${token}`);
@@ -334,6 +340,26 @@ describe('@koff-pointer/mcp server & halt contract', () => {
     assert.equal(errBody.halted, true);
     assert.equal(errBody.haltReason, 'blocked-by-safety-guard:keychain');
     assert.equal(errBody.retryable, false);
+
+    for (const r1Thrown of ['blocked-physical-mode-disabled', 'blocked-foreground-activation', 'non-intrusive-unsupported:drag']) {
+      const r1Harness = makeHarness({
+        batch: async () => {
+          throw new Error(`rejected: ${r1Thrown}`);
+        },
+      });
+      await r1Harness.handleRequest({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'pointer_batch', arguments: { actions: [{ action: 'wait', ms: 10 }] } },
+      });
+      const r1Res = r1Harness.messages[0]?.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.equal(r1Res.isError, true);
+      const r1Body = JSON.parse(r1Res.content[0]!.text);
+      assert.equal(r1Body.halted, true);
+      assert.equal(r1Body.haltReason, r1Thrown);
+      assert.equal(r1Body.retryable, false);
+    }
   });
 
   it('responds cleanly over live stdio child process pipe', async () => {

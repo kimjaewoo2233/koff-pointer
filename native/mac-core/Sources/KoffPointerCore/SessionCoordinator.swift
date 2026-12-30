@@ -212,6 +212,7 @@ public final class HumanTakeoverMonitor {
     private let autoGuard: Bool = true
     private let moveThresholdPx: Double
     private var lastPhysicalPos: CGPoint?
+    private var lastSampleAt: Double?
     private var lastPhysicalMoveAt: Double = 0.0
     private var syntheticInputDepth: Int = 0
 
@@ -230,8 +231,27 @@ public final class HumanTakeoverMonitor {
 
     public func resetSampleBaseline() {
         let loc = CGEvent(source: nil)?.location
+        let now = CACurrentMediaTime()
         lock.lock()
         lastPhysicalPos = loc
+        lastSampleAt = now
+        lock.unlock()
+    }
+
+    public func seedSampleBaselineIfNeeded(now: Double = CACurrentMediaTime()) {
+        lock.lock()
+        let isFresh = lastPhysicalPos != nil && lastSampleAt != nil && (now - lastSampleAt!) <= Self.defaultHoldSec
+        lock.unlock()
+        if isFresh {
+            return
+        }
+        let loc = CGEvent(source: nil)?.location
+        lock.lock()
+        let stillFresh = lastPhysicalPos != nil && lastSampleAt != nil && (now - lastSampleAt!) <= Self.defaultHoldSec
+        if !stillFresh {
+            lastPhysicalPos = loc
+            lastSampleAt = now
+        }
         lock.unlock()
     }
 
@@ -243,10 +263,12 @@ public final class HumanTakeoverMonitor {
 
     public func endSyntheticInput() {
         let loc = CGEvent(source: nil)?.location
+        let now = CACurrentMediaTime()
         lock.lock()
         syntheticInputDepth = max(0, syntheticInputDepth - 1)
         if syntheticInputDepth == 0 {
             lastPhysicalPos = loc
+            lastSampleAt = now
         }
         lock.unlock()
     }
@@ -263,6 +285,7 @@ public final class HumanTakeoverMonitor {
         if syntheticInputDepth > 0 {
             return
         }
+        lastSampleAt = now
         if let prev = lastPhysicalPos {
             let dist = hypot(Double(loc.x - prev.x), Double(loc.y - prev.y))
             if dist >= moveThresholdPx {

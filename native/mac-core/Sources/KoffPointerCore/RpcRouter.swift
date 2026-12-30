@@ -168,24 +168,44 @@ private func resolveTarget(
     return (CGPoint(x: cx, y: cy), defaultWidth, nil)
 }
 
-private func preflightTargetAllowed(
+private func preflightActionAllowed(
     ctx: DaemonContext,
     sessionId: String,
     appName: String?,
     windowId: String? = nil,
-    ref: String?,
-    point: CGPoint,
-    action: String
+    ref: String? = nil,
+    point: CGPoint? = nil,
+    mode: String? = nil,
+    action: String,
+    requireTargetAppWhenNoRef: Bool = false
 ) -> SafetyCheckResult {
+    if ctx.coordinator.takeover.state().paused {
+        return .denied("paused-by-human")
+    }
+    if mode == "physical" {
+        return .denied("blocked-physical-mode-disabled")
+    }
     if let appName = appName {
         let s = ctx.safetyGuard.checkAppQueryAllowed(appName, action: action)
         if !s.allowed { return s }
+    }
+    if let trimmed = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+        guard let pid = ctx.axBridge.resolvedAppPid(appName: trimmed) else {
+            return .denied("app-not-running")
+        }
+        let pidCheck = ctx.safetyGuard.checkPidAllowed(pid, action: action)
+        if !pidCheck.allowed { return pidCheck }
+    } else if requireTargetAppWhenNoRef && ref == nil {
+        return .denied("non-intrusive-unsupported:missing-target-app")
     }
     if let ref = ref, case .ax(let el) = ctx.refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) {
         let s = ctx.safetyGuard.checkElementAllowed(el, action: action)
         if !s.allowed { return s }
     }
-    return ctx.axBridge.checkPointAllowed(x: Double(point.x), y: Double(point.y), action: action)
+    if let point = point {
+        return ctx.axBridge.checkPointAllowed(x: Double(point.x), y: Double(point.y), action: action)
+    }
+    return .ok
 }
 
 private func isSafetyOrHumanHalt(_ detail: String) -> Bool {
@@ -193,8 +213,11 @@ private func isSafetyOrHumanHalt(_ detail: String) -> Bool {
     detail == "yielded-to-human" ||
     detail == "blocked-secure-field" ||
     detail == "blocked-secure-event-input" ||
+    detail == "blocked-physical-mode-disabled" ||
+    detail == "blocked-foreground-activation" ||
     detail == "focus-locked-by-other-session" ||
-    detail.hasPrefix("blocked-by-safety-guard")
+    detail.hasPrefix("blocked-by-safety-guard") ||
+    detail.hasPrefix("non-intrusive-unsupported")
 }
 
 private func snapshotPayload(appName: String, sessionId: String, snap: SnapshotOutcome) -> [String: Any] {
@@ -268,6 +291,12 @@ final class BatchActionRegistry {
 
         registry.register("click") { step, sid, batchApp, batchWindowId, ctx, _ in
             let app = step.appName ?? batchApp
+            if ctx.coordinator.takeover.state().paused {
+                return (false, "paused-by-human", nil)
+            }
+            if step.mode == "physical" {
+                return (false, "blocked-physical-mode-disabled", nil)
+            }
             guard let resolved = resolveTarget(
                 axBridge: ctx.axBridge,
                 sessionId: sid,
@@ -279,7 +308,17 @@ final class BatchActionRegistry {
             ) else {
                 return (false, "missing coords/ref", nil)
             }
-            let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "click")
+            let guardRes = preflightActionAllowed(
+                ctx: ctx,
+                sessionId: sid,
+                appName: app,
+                windowId: batchWindowId,
+                ref: step.ref,
+                point: resolved.point,
+                mode: step.mode,
+                action: "click",
+                requireTargetAppWhenNoRef: true
+            )
             if !guardRes.allowed {
                 return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
             }
@@ -307,6 +346,12 @@ final class BatchActionRegistry {
 
         registry.register("double_click") { step, sid, batchApp, batchWindowId, ctx, _ in
             let app = step.appName ?? batchApp
+            if ctx.coordinator.takeover.state().paused {
+                return (false, "paused-by-human", nil)
+            }
+            if step.mode == "physical" {
+                return (false, "blocked-physical-mode-disabled", nil)
+            }
             guard let resolved = resolveTarget(
                 axBridge: ctx.axBridge,
                 sessionId: sid,
@@ -318,7 +363,17 @@ final class BatchActionRegistry {
             ) else {
                 return (false, "missing coords/ref", nil)
             }
-            let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "double_click")
+            let guardRes = preflightActionAllowed(
+                ctx: ctx,
+                sessionId: sid,
+                appName: app,
+                windowId: batchWindowId,
+                ref: step.ref,
+                point: resolved.point,
+                mode: step.mode,
+                action: "double_click",
+                requireTargetAppWhenNoRef: true
+            )
             if !guardRes.allowed {
                 return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
             }
@@ -346,6 +401,12 @@ final class BatchActionRegistry {
 
         registry.register("right_click") { step, sid, batchApp, batchWindowId, ctx, _ in
             let app = step.appName ?? batchApp
+            if ctx.coordinator.takeover.state().paused {
+                return (false, "paused-by-human", nil)
+            }
+            if step.mode == "physical" {
+                return (false, "blocked-physical-mode-disabled", nil)
+            }
             guard let resolved = resolveTarget(
                 axBridge: ctx.axBridge,
                 sessionId: sid,
@@ -357,7 +418,17 @@ final class BatchActionRegistry {
             ) else {
                 return (false, "missing coords/ref", nil)
             }
-            let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "right_click")
+            let guardRes = preflightActionAllowed(
+                ctx: ctx,
+                sessionId: sid,
+                appName: app,
+                windowId: batchWindowId,
+                ref: step.ref,
+                point: resolved.point,
+                mode: step.mode,
+                action: "right_click",
+                requireTargetAppWhenNoRef: true
+            )
             if !guardRes.allowed {
                 return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
             }
@@ -390,15 +461,26 @@ final class BatchActionRegistry {
             if dx == 0.0 && dy == 0.0 {
                 return (false, "missing dx/dy", nil)
             }
+            let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.x, y: step.y, ref: step.ref)
+            let guardRes = preflightActionAllowed(
+                ctx: ctx,
+                sessionId: sid,
+                appName: app,
+                windowId: batchWindowId,
+                ref: step.ref,
+                point: resolved?.point,
+                mode: step.mode,
+                action: "scroll",
+                requireTargetAppWhenNoRef: true
+            )
+            if !guardRes.allowed {
+                return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
+            }
             var sx: Double? = step.x
             var sy: Double? = step.y
-            if let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.x, y: step.y, ref: step.ref) {
+            if let resolved = resolved {
                 sx = Double(resolved.point.x)
                 sy = Double(resolved.point.y)
-                let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.ref, point: resolved.point, action: "scroll")
-                if !guardRes.allowed {
-                    return (false, guardRes.reason ?? "blocked-by-safety-guard", nil)
-                }
                 animateAndWait(
                     compositor: ctx.compositor,
                     sessionId: sid,
@@ -426,13 +508,19 @@ final class BatchActionRegistry {
 
         registry.register("drag") { step, sid, batchApp, batchWindowId, ctx, _ in
             let app = step.appName ?? batchApp
+            if ctx.coordinator.takeover.state().paused {
+                return (false, "paused-by-human", nil)
+            }
+            if step.mode == "physical" {
+                return (false, "blocked-physical-mode-disabled", nil)
+            }
             guard let from = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.fromX, y: step.fromY, ref: step.fromRef),
                   let to = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.toX, y: step.toY, ref: step.toRef) else {
                 return (false, "missing drag from/to", nil)
             }
-            let g1 = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.fromRef, point: from.point, action: "drag-start")
+            let g1 = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.fromRef, point: from.point, mode: step.mode, action: "drag-start")
             if !g1.allowed { return (false, g1.reason ?? "blocked-by-safety-guard", nil) }
-            let g2 = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.toRef, point: to.point, action: "drag-end")
+            let g2 = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: app, windowId: batchWindowId, ref: step.toRef, point: to.point, mode: step.mode, action: "drag-end")
             if !g2.allowed { return (false, g2.reason ?? "blocked-by-safety-guard", nil) }
 
             animateAndWait(compositor: ctx.compositor, sessionId: sid, target: from.point, targetWidth: from.width, preset: step.preset, label: step.label ?? "드래그")
@@ -451,9 +539,15 @@ final class BatchActionRegistry {
             return (res.typed, res.typed ? "typed \(text.count) chars" : (res.reason ?? "type failed"), nil)
         }
 
-        registry.register("key") { step, sid, _, _, ctx, _ in
+        registry.register("key") { step, sid, batchApp, batchWindowId, ctx, _ in
             guard let key = step.key else { return (false, "missing key", nil) }
-            let res = ctx.axBridge.pressKey(key: key, modifiers: step.modifiers ?? [], sessionId: sid)
+            let res = ctx.axBridge.pressKey(
+                key: key,
+                modifiers: step.modifiers ?? [],
+                sessionId: sid,
+                appName: step.appName ?? batchApp,
+                windowId: batchWindowId
+            )
             return (res.pressed, res.pressed ? "key \(key)" : (res.reason ?? "key failed"), nil)
         }
 
@@ -715,6 +809,18 @@ public final class RpcRouter {
         }
 
         router.register("click") { req, sid, ctx, _ in
+            if ctx.coordinator.takeover.state().paused {
+                return .success(id: req.id, [
+                    "sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0,
+                    "clicked": false, "method": "paused-by-human"
+                ])
+            }
+            if req.mode == "physical" {
+                return .success(id: req.id, [
+                    "sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0,
+                    "clicked": false, "method": "blocked-physical-mode-disabled"
+                ])
+            }
             guard let resolved = resolveTarget(
                 axBridge: ctx.axBridge,
                 sessionId: sid,
@@ -727,7 +833,17 @@ public final class RpcRouter {
             ) else {
                 return .failure(id: req.id, "Missing click coordinates or valid ref")
             }
-            let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, action: "click")
+            let guardRes = preflightActionAllowed(
+                ctx: ctx,
+                sessionId: sid,
+                appName: req.appName,
+                windowId: req.windowId,
+                ref: req.ref,
+                point: resolved.point,
+                mode: req.mode,
+                action: "click",
+                requireTargetAppWhenNoRef: true
+            )
             if !guardRes.allowed {
                 return .success(id: req.id, [
                     "sessionId": sid, "x": Double(resolved.point.x), "y": Double(resolved.point.y),
@@ -760,10 +876,16 @@ public final class RpcRouter {
         }
 
         router.register("double_click") { req, sid, ctx, _ in
+            if ctx.coordinator.takeover.state().paused {
+                return .success(id: req.id, ["sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0, "clicked": false, "method": "paused-by-human"])
+            }
+            if req.mode == "physical" {
+                return .success(id: req.id, ["sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0, "clicked": false, "method": "blocked-physical-mode-disabled"])
+            }
             guard let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref) else {
                 return .failure(id: req.id, "Missing double_click coordinates or valid ref")
             }
-            let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, action: "double_click")
+            let guardRes = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, mode: req.mode, action: "double_click", requireTargetAppWhenNoRef: true)
             if !guardRes.allowed {
                 return .success(id: req.id, ["sessionId": sid, "x": Double(resolved.point.x), "y": Double(resolved.point.y), "clicked": false, "method": guardRes.reason ?? "blocked-by-safety-guard"])
             }
@@ -775,10 +897,16 @@ public final class RpcRouter {
         }
 
         router.register("right_click") { req, sid, ctx, _ in
+            if ctx.coordinator.takeover.state().paused {
+                return .success(id: req.id, ["sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0, "clicked": false, "method": "paused-by-human"])
+            }
+            if req.mode == "physical" {
+                return .success(id: req.id, ["sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0, "clicked": false, "method": "blocked-physical-mode-disabled"])
+            }
             guard let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref) else {
                 return .failure(id: req.id, "Missing right_click coordinates or valid ref")
             }
-            let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, action: "right_click")
+            let guardRes = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, mode: req.mode, action: "right_click", requireTargetAppWhenNoRef: true)
             if !guardRes.allowed {
                 return .success(id: req.id, ["sessionId": sid, "x": Double(resolved.point.x), "y": Double(resolved.point.y), "clicked": false, "method": guardRes.reason ?? "blocked-by-safety-guard"])
             }
@@ -793,15 +921,16 @@ public final class RpcRouter {
             let dx = req.dx ?? 0.0
             let dy = req.dy ?? 0.0
             if dx == 0.0 && dy == 0.0 { return .failure(id: req.id, "Missing non-zero dx/dy") }
+            let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref)
+            let guardRes = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved?.point, mode: req.mode, action: "scroll", requireTargetAppWhenNoRef: true)
+            if !guardRes.allowed {
+                return .success(id: req.id, ["sessionId": sid, "scrolled": false, "detail": guardRes.reason ?? "blocked-by-safety-guard"])
+            }
             var sx = req.x
             var sy = req.y
-            if let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref) {
+            if let resolved = resolved {
                 sx = Double(resolved.point.x)
                 sy = Double(resolved.point.y)
-                let guardRes = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, action: "scroll")
-                if !guardRes.allowed {
-                    return .success(id: req.id, ["sessionId": sid, "scrolled": false, "detail": guardRes.reason ?? "blocked-by-safety-guard"])
-                }
                 animateAndWait(compositor: ctx.compositor, sessionId: sid, target: resolved.point, targetWidth: resolved.width, preset: req.preset, label: req.label ?? "스크롤")
                 ctx.compositor.triggerHighlight(sessionId: sid, bounds: resolved.bounds)
             }
@@ -810,13 +939,19 @@ public final class RpcRouter {
         }
 
         router.register("drag") { req, sid, ctx, _ in
+            if ctx.coordinator.takeover.state().paused {
+                return .success(id: req.id, ["sessionId": sid, "dragged": false, "detail": "paused-by-human"])
+            }
+            if req.mode == "physical" {
+                return .success(id: req.id, ["sessionId": sid, "dragged": false, "detail": "blocked-physical-mode-disabled"])
+            }
             guard let from = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.fromX, y: req.fromY, ref: req.fromRef),
                   let to = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.toX, y: req.toY, ref: req.toRef) else {
                 return .failure(id: req.id, "Missing drag from/to coordinates or refs")
             }
-            let g1 = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.fromRef, point: from.point, action: "drag-start")
+            let g1 = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.fromRef, point: from.point, mode: req.mode, action: "drag-start")
             if !g1.allowed { return .success(id: req.id, ["sessionId": sid, "dragged": false, "detail": g1.reason ?? "blocked-by-safety-guard"]) }
-            let g2 = preflightTargetAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.toRef, point: to.point, action: "drag-end")
+            let g2 = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.toRef, point: to.point, mode: req.mode, action: "drag-end")
             if !g2.allowed { return .success(id: req.id, ["sessionId": sid, "dragged": false, "detail": g2.reason ?? "blocked-by-safety-guard"]) }
             animateAndWait(compositor: ctx.compositor, sessionId: sid, target: from.point, targetWidth: from.width, preset: req.preset, label: req.label ?? "드래그")
             let res = ctx.axBridge.performDrag(sessionId: sid, appName: req.appName, windowId: req.windowId, fromPt: from.point, toPt: to.point, steps: req.steps ?? 18, mode: req.mode)
@@ -876,7 +1011,7 @@ public final class RpcRouter {
 
         router.register("launch_app") { req, _, ctx, _ in
             guard let name = req.appName else { return .failure(id: req.id, "Missing appName") }
-            let res = ctx.axBridge.launchApp(name: name, activate: req.activate ?? true)
+            let res = ctx.axBridge.launchApp(name: name, activate: req.activate ?? false)
             return res.launched
                 ? .success(id: req.id, ["launched": true, "appName": name])
                 : .failure(id: req.id, res.reason ?? "Failed to launch \(name)")
@@ -919,7 +1054,13 @@ public final class RpcRouter {
 
         router.register("press_key") { req, sid, ctx, _ in
             guard let key = req.key else { return .failure(id: req.id, "Missing key") }
-            let res = ctx.axBridge.pressKey(key: key, modifiers: req.modifiers ?? [], sessionId: sid)
+            let res = ctx.axBridge.pressKey(
+                key: key,
+                modifiers: req.modifiers ?? [],
+                sessionId: sid,
+                appName: req.appName,
+                windowId: req.windowId
+            )
             var payload: [String: Any] = ["pressed": res.pressed]
             if let r = res.reason { payload["reason"] = r }
             return .success(id: req.id, payload)

@@ -14,7 +14,7 @@ Commands:
   cursor demo [--multi] [--session <id>]
   cursor skin [--session <id>] [--preset-skin <name>] [--shape <arrow|glass|ring|dot|custom-svg>] [--primary <#hex>] [--secondary <#hex>] [--size <16-48>] [--trail <0-24>] [--label <text>] [--motion <human|precise|swift|instant>]
   cursor move <x> <y> [--session <id>] [--label <text>] [--motion <preset>]
-  cursor click <x> <y> [--session <id>] [--ref <@eN|@vN>] [--label <text>] [--physical]
+  cursor click <x> <y> [--session <id>] [--ref <@eN|@vN>] [--label <text>] [--physical]   (--physical: Windows only; disabled on macOS)
   cursor hide [--session <id>]
   session lock <app> [--session <id>] [--window-id <wid>] [--ttl <sec>] [--wait-ms <ms>]
   session unlock [<app>] [--session <id>] [--window-id <wid>]
@@ -23,11 +23,16 @@ Commands:
   session resume
   app list
   app windows <name>
-  app launch <name>
+  app launch <name>                                                                       (macOS: background launch via -g; Windows: normal)
   app snapshot <name> [--session <id>] [--all] [--ocr] [--window-id <wid>] [--depth <N>] [--max-visited <N>] [--format <json|auto|compact|diff|topk|raw>] [--query <q>] [--k <N>]
   app click <name> <@eN|@vN> [--session <id>]
   batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] --steps '<json>'
   benchmark <app> [--query <q>]
+
+Notes (macOS Non-Intrusive Policy):
+  - Physical cursor warping and foreground focus stealing are disabled on macOS.
+  - --physical (click) and foreground activation fail closed (blocked-physical-mode-disabled / blocked-foreground-activation).
+  - key and coordinate actions (click, double_click, right_click, scroll) require --app <name> (or step.appName) on macOS.
 `);
 }
 

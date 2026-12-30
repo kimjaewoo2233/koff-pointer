@@ -61,6 +61,9 @@ final class SessionCursorState {
 }
 
 final class OverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         return frameRect
     }
@@ -407,7 +410,7 @@ public final class OverlayCompositor {
 
         let start = { [weak self] in
             guard let self = self, !self.timerRunning else { return }
-            self.coordinator.takeover.resetSampleBaseline()
+            self.coordinator.takeover.seedSampleBaselineIfNeeded()
             let now = CACurrentMediaTime()
             self.lastTickWallAt = now
             self.lastTakeoverSampleAt = now
@@ -446,7 +449,7 @@ public final class OverlayCompositor {
             lock.unlock()
             return
         }
-        coordinator.takeover.resetSampleBaseline()
+        coordinator.takeover.seedSampleBaselineIfNeeded()
         let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         t.schedule(deadline: .now() + .milliseconds(125), repeating: .milliseconds(125), leeway: .milliseconds(15))
         t.setEventHandler { [weak self] in

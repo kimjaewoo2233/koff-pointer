@@ -322,8 +322,15 @@ export class KoffPointerClient {
     );
   }
 
-  launchApp(appName: string, activate = true): Promise<{ launched: boolean; appName: string }> {
-    return this.call({ cmd: 'launch_app', appName, activate }, 8000);
+  launchApp(appName: string, activate?: boolean): Promise<{ launched: boolean; appName: string }> {
+    return this.call(
+      {
+        cmd: 'launch_app',
+        appName,
+        ...(activate !== undefined ? { activate } : {}),
+      },
+      8000,
+    );
   }
 
   snapshot(
@@ -354,8 +361,14 @@ export class KoffPointerClient {
     return this.call({ cmd: 'type_text', text, ref, sessionId, appName, windowId });
   }
 
-  pressKey(key: string, modifiers: string[] = [], sessionId = 'default'): Promise<{ pressed: boolean; reason?: string }> {
-    return this.call({ cmd: 'press_key', key, modifiers, sessionId });
+  pressKey(
+    key: string,
+    modifiers: string[] = [],
+    sessionId = 'default',
+    appName?: string,
+    windowId?: string,
+  ): Promise<{ pressed: boolean; reason?: string }> {
+    return this.call({ cmd: 'press_key', key, modifiers, sessionId, appName, windowId });
   }
 
   lockApp(

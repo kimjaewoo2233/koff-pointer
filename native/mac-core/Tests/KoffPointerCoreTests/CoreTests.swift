@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Darwin
 import Foundation
@@ -803,5 +804,307 @@ final class KoffPointerCoreTests: XCTestCase {
         XCTAssertGreaterThan(s1!.image.width, 60)
         XCTAssertEqual(afterFirst, before + 1)
         XCTAssertEqual(afterSecond, afterFirst)
+    }
+
+    // MARK: - Non-Intrusive R1 Contract Tests (Milestone 3)
+
+    private func makeTestBridgeContext() -> (
+        coord: SessionCoordinator,
+        guardObj: SafetyGuard,
+        refStore: RefStore,
+        comp: OverlayCompositor,
+        ax: AXBridge,
+        router: RpcRouter
+    ) {
+        let coord = SessionCoordinator()
+        let guardObj = SafetyGuard(env: [:])
+        let refStore = RefStore()
+        let ocr = VisionOcrBridge()
+        let comp = OverlayCompositor(coordinator: coord)
+        let ax = AXBridge(coordinator: coord, safetyGuard: guardObj, refStore: refStore, ocrBridge: ocr)
+        let ctx = DaemonContext(
+            socketPath: "/tmp/kp-test-r1.sock",
+            compositor: comp,
+            axBridge: ax,
+            coordinator: coord,
+            safetyGuard: guardObj,
+            refStore: refStore,
+            ocrBridge: ocr,
+            rssProvider: { 10.0 }
+        )
+        let router = RpcRouter.makeDefault(context: ctx)
+        return (coord, guardObj, refStore, comp, ax, router)
+    }
+
+    private func firstNonDeniedRegularAppName(guardObj: SafetyGuard) -> String? {
+        NSWorkspace.shared.runningApplications.first { app in
+            app.activationPolicy == .regular &&
+                !(app.localizedName ?? "").isEmpty &&
+                guardObj.isAppDenied(AppIdentity.from(app)) == nil
+        }?.localizedName
+    }
+
+    func testNonIntrusivePhysicalModeDisabledAndOcrTargetRejected() {
+        let (_, _, refStore, _, ax, _) = makeTestBridgeContext()
+        let beforeFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let missingApp = "__KoffPointerNonExistentApp__"
+
+        let physClick = ax.performClick(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, mode: "physical")
+        XCTAssertFalse(physClick.clicked)
+        XCTAssertEqual(physClick.method, "blocked-physical-mode-disabled")
+
+        let physClickNoApp = ax.performClick(sessionId: "s1", appName: nil, x: 100, y: 100, ref: nil, mode: "physical")
+        XCTAssertFalse(physClickNoApp.clicked)
+        XCTAssertEqual(physClickNoApp.method, "blocked-physical-mode-disabled")
+
+        let physDbl = ax.performDoubleClick(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, mode: "physical")
+        XCTAssertFalse(physDbl.clicked)
+        XCTAssertEqual(physDbl.method, "blocked-physical-mode-disabled")
+
+        let physRight = ax.performRightClick(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, mode: "physical")
+        XCTAssertFalse(physRight.clicked)
+        XCTAssertEqual(physRight.method, "blocked-physical-mode-disabled")
+
+        let physScroll = ax.performScroll(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, dx: 0, dy: -40, mode: "physical")
+        XCTAssertFalse(physScroll.ok)
+        XCTAssertEqual(physScroll.detail, "blocked-physical-mode-disabled")
+
+        let physDrag = ax.performDrag(sessionId: "s1", appName: missingApp, fromPt: CGPoint(x: 100, y: 100), toPt: CGPoint(x: 200, y: 200), mode: "physical")
+        XCTAssertFalse(physDrag.ok)
+        XCTAssertEqual(physDrag.detail, "blocked-physical-mode-disabled")
+
+        refStore.mergeOcrEntries(
+            sessionId: "s1",
+            appName: "CanvasApp",
+            ocrEntries: ["@v1": BoundsDTO(x: 50, y: 50, width: 40, height: 20)],
+            setLatest: true
+        )
+        let ocrClick = ax.performClick(sessionId: "s1", appName: nil, x: 70, y: 60, ref: "@v1", mode: "virtual")
+        XCTAssertFalse(ocrClick.clicked)
+        XCTAssertEqual(ocrClick.method, "non-intrusive-unsupported:ocr-target")
+
+        let ocrScroll = ax.performScroll(sessionId: "s1", appName: nil, x: 70, y: 60, ref: "@v1", dx: 0, dy: -40, mode: "virtual")
+        XCTAssertFalse(ocrScroll.ok)
+        XCTAssertEqual(ocrScroll.detail, "non-intrusive-unsupported:ocr-target")
+
+        let afterFrontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        XCTAssertEqual(afterFrontPid, beforeFrontPid)
+    }
+
+    func testNonIntrusiveMissingTargetAppAndAppNotRunningFailClosed() {
+        let (_, _, _, _, ax, _) = makeTestBridgeContext()
+        let missingApp = "__KoffPointerNonExistentApp__"
+
+        // Coordinate/target actions without appName or ref must fail closed instead of hitting live desktop windows
+        let clickNil = ax.performClick(sessionId: "s1", appName: nil, x: 100, y: 100, ref: nil, mode: nil)
+        XCTAssertFalse(clickNil.clicked)
+        XCTAssertEqual(clickNil.method, "non-intrusive-unsupported:missing-target-app")
+
+        let dblNil = ax.performDoubleClick(sessionId: "s1", appName: nil, x: 100, y: 100, ref: nil, mode: nil)
+        XCTAssertFalse(dblNil.clicked)
+        XCTAssertEqual(dblNil.method, "non-intrusive-unsupported:missing-target-app")
+
+        let rightNil = ax.performRightClick(sessionId: "s1", appName: nil, x: 100, y: 100, ref: nil, mode: nil)
+        XCTAssertFalse(rightNil.clicked)
+        XCTAssertEqual(rightNil.method, "non-intrusive-unsupported:missing-target-app")
+
+        let scrollNil = ax.performScroll(sessionId: "s1", appName: nil, x: 100, y: 100, ref: nil, dx: 0, dy: -40, mode: nil)
+        XCTAssertFalse(scrollNil.ok)
+        XCTAssertEqual(scrollNil.detail, "non-intrusive-unsupported:missing-target-app")
+
+        let dragNil = ax.performDrag(sessionId: "s1", appName: nil, fromPt: CGPoint(x: 100, y: 100), toPt: CGPoint(x: 200, y: 200), mode: nil)
+        XCTAssertFalse(dragNil.ok)
+        XCTAssertEqual(dragNil.detail, "non-intrusive-unsupported:drag")
+
+        let typeNil = ax.typeText(sessionId: "s1", ref: nil, text: "hello", appName: nil)
+        XCTAssertFalse(typeNil.typed)
+        XCTAssertEqual(typeNil.reason, "non-intrusive-unsupported:missing-target-app")
+
+        let keyNil = ax.pressKey(key: "return", modifiers: [], sessionId: "s1", appName: nil, windowId: nil)
+        XCTAssertFalse(keyNil.pressed)
+        XCTAssertEqual(keyNil.reason, "non-intrusive-unsupported:missing-target-app")
+
+        // Unresolvable appName must fail closed with app-not-running across all actions
+        let clickMissing = ax.performClick(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, mode: nil)
+        XCTAssertFalse(clickMissing.clicked)
+        XCTAssertEqual(clickMissing.method, "app-not-running")
+
+        let dblMissing = ax.performDoubleClick(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, mode: nil)
+        XCTAssertFalse(dblMissing.clicked)
+        XCTAssertEqual(dblMissing.method, "app-not-running")
+
+        let rightMissing = ax.performRightClick(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, mode: nil)
+        XCTAssertFalse(rightMissing.clicked)
+        XCTAssertEqual(rightMissing.method, "app-not-running")
+
+        let scrollMissing = ax.performScroll(sessionId: "s1", appName: missingApp, x: 100, y: 100, ref: nil, dx: 0, dy: -40, mode: nil)
+        XCTAssertFalse(scrollMissing.ok)
+        XCTAssertEqual(scrollMissing.detail, "app-not-running")
+
+        let dragMissing = ax.performDrag(sessionId: "s1", appName: missingApp, fromPt: CGPoint(x: 100, y: 100), toPt: CGPoint(x: 200, y: 200), mode: nil)
+        XCTAssertFalse(dragMissing.ok)
+        XCTAssertEqual(dragMissing.detail, "app-not-running")
+
+        let typeMissing = ax.typeText(sessionId: "s1", ref: nil, text: "hello", appName: missingApp)
+        XCTAssertFalse(typeMissing.typed)
+        XCTAssertEqual(typeMissing.reason, "app-not-running")
+
+        let keyMissing = ax.pressKey(key: "return", modifiers: [], sessionId: "s1", appName: missingApp, windowId: nil)
+        XCTAssertFalse(keyMissing.pressed)
+        XCTAssertEqual(keyMissing.reason, "app-not-running")
+    }
+
+    func testNonIntrusiveTypeTextRefFailClosedAndPauseOnlyBlocking() {
+        let (coord, guardObj, refStore, _, ax, _) = makeTestBridgeContext()
+        let missingApp = "__KoffPointerNonExistentApp__"
+
+        let invalidRefNoApp = ax.typeText(sessionId: "s1", ref: "@e99", text: "hi", appName: nil)
+        XCTAssertFalse(invalidRefNoApp.typed)
+        XCTAssertEqual(invalidRefNoApp.reason, "invalid-ref")
+
+        refStore.mergeOcrEntries(
+            sessionId: "s1",
+            appName: "CanvasApp",
+            ocrEntries: ["@v1": BoundsDTO(x: 10, y: 10, width: 20, height: 20)],
+            setLatest: true
+        )
+        let ocrRefNoApp = ax.typeText(sessionId: "s1", ref: "@v1", text: "hi", appName: nil)
+        XCTAssertFalse(ocrRefNoApp.typed)
+        XCTAssertEqual(ocrRefNoApp.reason, "non-intrusive-unsupported:ocr-target")
+
+        if let runningApp = firstNonDeniedRegularAppName(guardObj: guardObj) {
+            let invalidRefWithApp = ax.typeText(sessionId: "s1", ref: "@e99", text: "hi", appName: runningApp)
+            XCTAssertFalse(invalidRefWithApp.typed)
+            XCTAssertEqual(invalidRefWithApp.reason, "invalid-ref")
+
+            refStore.mergeOcrEntries(
+                sessionId: "s1",
+                appName: runningApp,
+                ocrEntries: ["@v1": BoundsDTO(x: 10, y: 10, width: 20, height: 20)],
+                setLatest: true
+            )
+            let ocrRefWithApp = ax.typeText(sessionId: "s1", ref: "@v1", text: "hi", appName: runningApp)
+            XCTAssertFalse(ocrRefWithApp.typed)
+            XCTAssertEqual(ocrRefWithApp.reason, "non-intrusive-unsupported:ocr-target")
+        }
+
+        // humanActive alone (when paused == false) must NOT block PID-targeted typeText/pressKey
+        let now = CACurrentMediaTime()
+        coord.takeover.recordPhysicalSample(point: CGPoint(x: 100, y: 100), now: now)
+        coord.takeover.recordPhysicalSample(point: CGPoint(x: 140, y: 100), now: now)
+        let st = coord.takeover.state()
+        XCTAssertTrue(st.humanActive)
+        XCTAssertFalse(st.paused)
+
+        let typeWhileHuman = ax.typeText(sessionId: "s1", ref: nil, text: "hi", appName: missingApp)
+        XCTAssertFalse(typeWhileHuman.typed)
+        XCTAssertEqual(typeWhileHuman.reason, "app-not-running")
+
+        let keyWhileHuman = ax.pressKey(key: "return", modifiers: [], sessionId: "s1", appName: missingApp, windowId: nil)
+        XCTAssertFalse(keyWhileHuman.pressed)
+        XCTAssertEqual(keyWhileHuman.reason, "app-not-running")
+
+        // Explicit paused state blocks both typeText and pressKey immediately
+        coord.takeover.setPaused(true)
+        let typePaused = ax.typeText(sessionId: "s1", ref: nil, text: "hi", appName: missingApp)
+        XCTAssertFalse(typePaused.typed)
+        XCTAssertEqual(typePaused.reason, "paused-by-human")
+
+        let keyPaused = ax.pressKey(key: "return", modifiers: [], sessionId: "s1", appName: missingApp, windowId: nil)
+        XCTAssertFalse(keyPaused.pressed)
+        XCTAssertEqual(keyPaused.reason, "paused-by-human")
+    }
+
+    func testNonIntrusiveLaunchAppBlocksForegroundActivation() throws {
+        let (_, _, _, _, ax, router) = makeTestBridgeContext()
+        let direct = ax.launchApp(name: "TextEdit", activate: true)
+        XCTAssertFalse(direct.launched)
+        XCTAssertEqual(direct.reason, "blocked-foreground-activation")
+
+        let req = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"la1\",\"cmd\":\"launch_app\",\"appName\":\"TextEdit\",\"activate\":true}".data(using: .utf8)!
+        )
+        let resp = router.dispatch(req)
+        XCTAssertFalse(resp.ok)
+        XCTAssertEqual(resp.error, "blocked-foreground-activation")
+    }
+
+    func testHumanTakeoverSeedSampleBaselinePreservesFreshAndRebaselinesStale() {
+        let freshMon = HumanTakeoverMonitor(env: [:])
+        freshMon.recordPhysicalSample(point: CGPoint(x: 100, y: 100), now: 10.0)
+        freshMon.seedSampleBaselineIfNeeded(now: 11.0) // <= defaultHoldSec (1.25s): preserves (100, 100)
+        XCTAssertFalse(freshMon.state(withinSec: 1.25, now: 11.0).humanActive)
+        freshMon.recordPhysicalSample(point: CGPoint(x: 130, y: 100), now: 11.1)
+        XCTAssertTrue(freshMon.state(withinSec: 1.25, now: 11.2).humanActive)
+
+        let staleMon = HumanTakeoverMonitor(env: [:])
+        staleMon.recordPhysicalSample(point: CGPoint(x: 100, y: 100), now: 10.0)
+        staleMon.seedSampleBaselineIfNeeded(now: 12.0) // > defaultHoldSec: silently re-baselines without setting humanActive
+        XCTAssertFalse(staleMon.state(withinSec: 1.25, now: 12.0).humanActive)
+        if let cur = CGEvent(source: nil)?.location {
+            staleMon.recordPhysicalSample(point: CGPoint(x: cur.x + 10, y: cur.y), now: 12.1)
+            XCTAssertFalse(staleMon.state(withinSec: 1.25, now: 12.1).humanActive)
+            staleMon.recordPhysicalSample(point: CGPoint(x: cur.x + 30, y: cur.y), now: 12.2)
+            XCTAssertTrue(staleMon.state(withinSec: 1.25, now: 12.2).humanActive)
+        }
+    }
+
+    func testRpcRouterPreflightShortCircuitsAndSkipsAfterSnapshotOnR1Halts() throws {
+        let (coord, guardObj, _, comp, _, router) = makeTestBridgeContext()
+        let showReq = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"sc1\",\"cmd\":\"show_cursor\",\"sessionId\":\"s-pre\",\"x\":50,\"y\":50}".data(using: .utf8)!
+        )
+        let showResp = router.dispatch(showReq)
+        XCTAssertTrue(showResp.ok)
+
+        let physReq = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"c-phys\",\"cmd\":\"click\",\"sessionId\":\"s-pre\",\"appName\":\"__KoffPointerNonExistentApp__\",\"x\":900,\"y\":700,\"mode\":\"physical\"}".data(using: .utf8)!
+        )
+        let physResp = router.dispatch(physReq)
+        XCTAssertTrue(physResp.ok)
+        XCTAssertEqual(physResp.data?["clicked"]?.value as? Bool, false)
+        XCTAssertEqual(physResp.data?["method"]?.value as? String, "blocked-physical-mode-disabled")
+        let cursorAfterPhys = comp.listCursors().first(where: { $0.sessionId == "s-pre" })
+        XCTAssertEqual(cursorAfterPhys?.x ?? -1, 50.0, accuracy: 0.1)
+        XCTAssertEqual(cursorAfterPhys?.y ?? -1, 50.0, accuracy: 0.1)
+
+        coord.takeover.setPaused(true)
+        let pausedReq = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"c-paused\",\"cmd\":\"click\",\"sessionId\":\"s-pre\",\"appName\":\"__KoffPointerNonExistentApp__\",\"x\":900,\"y\":700}".data(using: .utf8)!
+        )
+        let pausedResp = router.dispatch(pausedReq)
+        XCTAssertTrue(pausedResp.ok)
+        XCTAssertEqual(pausedResp.data?["clicked"]?.value as? Bool, false)
+        XCTAssertEqual(pausedResp.data?["method"]?.value as? String, "paused-by-human")
+        let cursorAfterPaused = comp.listCursors().first(where: { $0.sessionId == "s-pre" })
+        XCTAssertEqual(cursorAfterPaused?.x ?? -1, 50.0, accuracy: 0.1)
+        XCTAssertEqual(cursorAfterPaused?.y ?? -1, 50.0, accuracy: 0.1)
+
+        coord.takeover.setPaused(false)
+        let batchTargetApp = firstNonDeniedRegularAppName(guardObj: guardObj) ?? "__KoffPointerNonExistentApp__"
+
+        let batchPhysReq = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"b-phys\",\"cmd\":\"batch\",\"sessionId\":\"s-pre\",\"appName\":\"\(batchTargetApp)\",\"actions\":[{\"action\":\"click\",\"x\":100,\"y\":100,\"mode\":\"physical\"}],\"afterSnapshot\":{\"mode\":\"auto\"}}".data(using: .utf8)!
+        )
+        let batchPhysResp = router.dispatch(batchPhysReq)
+        XCTAssertTrue(batchPhysResp.ok)
+        XCTAssertEqual(batchPhysResp.data?["failed"]?.value as? Int, 1)
+        XCTAssertNil(batchPhysResp.data?["afterSnapshot"])
+
+        if let runningApp = firstNonDeniedRegularAppName(guardObj: guardObj) {
+            let batchDragReq = try JSONDecoder().decode(
+                RpcRequest.self,
+                from: "{\"id\":\"b-drag\",\"cmd\":\"batch\",\"sessionId\":\"s-pre\",\"appName\":\"\(runningApp)\",\"actions\":[{\"action\":\"drag\",\"fromX\":100,\"fromY\":100,\"toX\":200,\"toY\":200}],\"afterSnapshot\":{\"mode\":\"auto\"}}".data(using: .utf8)!
+            )
+            let batchDragResp = router.dispatch(batchDragReq)
+            XCTAssertTrue(batchDragResp.ok)
+            XCTAssertEqual(batchDragResp.data?["failed"]?.value as? Int, 1)
+            XCTAssertNil(batchDragResp.data?["afterSnapshot"])
+        }
     }
 }

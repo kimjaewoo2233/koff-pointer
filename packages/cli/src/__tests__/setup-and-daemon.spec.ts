@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
-import { CliArgs, handleDaemon } from '../commands.js';
+import { CliArgs, handleApp, handleDaemon } from '../commands.js';
 import {
   detectSetupTargets,
   mergeCodexConfigToml,
@@ -150,5 +151,63 @@ describe('setup (cross-platform MCP + Skill) & daemon CLI', () => {
     }
 
     expect(fs.existsSync(sock)).toBe(false);
+  });
+
+  it('app launch omits activate (does not force true or false)', async () => {
+    const sockDir = fs.mkdtempSync(path.join('/tmp', 'kp-cli-'));
+    tempDirs.push(sockDir);
+    const sock = path.join(sockDir, 'd.sock');
+    const captured: Array<Record<string, unknown>> = [];
+
+    const server = net.createServer((conn) => {
+      let buf = '';
+      conn.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const parsed = JSON.parse(buf.slice(0, nl)) as Record<string, unknown>;
+        captured.push(parsed);
+        conn.write(
+          `${JSON.stringify({
+            id: parsed.id,
+            ok: true,
+            data: { launched: true, appName: parsed.appName },
+          })}\n`,
+        );
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(sock, () => resolve());
+    });
+
+    const client = new KoffPointerClient({ socketPath: sock, autoStart: false });
+    const launchSpy = vi.spyOn(client, 'launchApp');
+    const optimizer = new SnapshotOptimizer();
+    const chunks: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+
+    try {
+      const handled = await handleApp(new CliArgs(['app', 'launch', 'TextEdit']), {
+        client,
+        optimizer,
+      });
+      expect(handled).toBe(true);
+      expect(launchSpy).toHaveBeenCalledTimes(1);
+      expect(launchSpy.mock.calls[0]?.[0]).toBe('TextEdit');
+      expect(launchSpy.mock.calls[0]?.[1]).toBeUndefined();
+      expect(captured).toHaveLength(1);
+      expect(captured[0]?.cmd).toBe('launch_app');
+      expect(captured[0]?.appName).toBe('TextEdit');
+      expect('activate' in captured[0]!).toBe(false);
+      expect(JSON.parse(chunks.join(''))).toEqual({ launched: true, appName: 'TextEdit' });
+    } finally {
+      process.stdout.write = origWrite;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

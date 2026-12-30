@@ -62,13 +62,17 @@ export function isHaltDetail(detail: unknown): detail is string {
     d === 'yielded-to-human' ||
     d === 'blocked-secure-field' ||
     d === 'blocked-secure-event-input' ||
-    d.startsWith('blocked-by-safety-guard')
+    d === 'blocked-physical-mode-disabled' ||
+    d === 'blocked-foreground-activation' ||
+    d.startsWith('blocked-by-safety-guard') ||
+    d === 'non-intrusive-unsupported' ||
+    d.startsWith('non-intrusive-unsupported:')
   );
 }
 
 export function extractHaltReasonFromError(message: string): string | null {
   const m = message.match(
-    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-by-safety-guard[^\s"']*)/,
+    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-physical-mode-disabled|blocked-foreground-activation|blocked-by-safety-guard[^\s"']*|non-intrusive-unsupported(?::[^\s"']*)?)/,
   );
   return m ? m[1] : null;
 }
@@ -483,7 +487,7 @@ export function createDefaultToolRegistry(): McpToolRegistry {
               mode: {
                 type: 'string',
                 enum: ['virtual', 'physical'],
-                description: 'Prefer semantic virtual action or save/restore physical pointer fallback.',
+                description: 'Use "virtual" non-intrusive mode; "physical" is disabled on macOS (blocked-physical-mode-disabled).',
               },
               ms: { type: 'number', description: 'Sleep duration in milliseconds for wait action (0..5000).' },
             },

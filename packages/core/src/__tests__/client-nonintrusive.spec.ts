@@ -1,0 +1,121 @@
+import * as fs from 'node:fs';
+import * as net from 'node:net';
+import * as path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { KoffPointerClient } from '../index.js';
+
+interface RecordedRequest {
+  id: string;
+  cmd: string;
+  [key: string]: unknown;
+}
+
+const cleanupPaths: string[] = [];
+const openServers: net.Server[] = [];
+
+async function startMockDaemon(): Promise<{
+  socketPath: string;
+  requests: RecordedRequest[];
+}> {
+  const dir = fs.mkdtempSync(path.join('/tmp', 'kp-core-'));
+  cleanupPaths.push(dir);
+  const socketPath = path.join(dir, 'd.sock');
+  const requests: RecordedRequest[] = [];
+
+  const server = net.createServer((conn) => {
+    let buf = '';
+    conn.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl = buf.indexOf('\n');
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line.length > 0) {
+          const parsed = JSON.parse(line) as RecordedRequest;
+          requests.push(parsed);
+          conn.write(
+            `${JSON.stringify({
+              id: parsed.id,
+              ok: true,
+              data: {
+                launched: true,
+                appName: parsed.appName ?? '',
+                pressed: true,
+              },
+            })}\n`,
+          );
+        }
+        nl = buf.indexOf('\n');
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, () => resolve());
+  });
+  openServers.push(server);
+
+  return { socketPath, requests };
+}
+
+afterEach(async () => {
+  while (openServers.length > 0) {
+    const srv = openServers.pop()!;
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
+  while (cleanupPaths.length > 0) {
+    fs.rmSync(cleanupPaths.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('KoffPointerClient non-intrusive RPC contract', () => {
+  it('omits activate when launchApp(appName) uses default, and sends explicit activate when provided', async () => {
+    const { socketPath, requests } = await startMockDaemon();
+    const client = new KoffPointerClient({ socketPath, autoStart: false });
+
+    const resDefault = await client.launchApp('TextEdit');
+    expect(resDefault.launched).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.cmd).toBe('launch_app');
+    expect(requests[0]?.appName).toBe('TextEdit');
+    expect('activate' in requests[0]!).toBe(false);
+
+    const resBg = await client.launchApp('TextEdit', false);
+    expect(resBg.launched).toBe(true);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.cmd).toBe('launch_app');
+    expect(requests[1]?.appName).toBe('TextEdit');
+    expect(requests[1]?.activate).toBe(false);
+
+    const resFg = await client.launchApp('TextEdit', true);
+    expect(resFg.launched).toBe(true);
+    expect(requests).toHaveLength(3);
+    expect(requests[2]?.activate).toBe(true);
+  });
+
+  it('includes appName and windowId in press_key RPC payload when supplied', async () => {
+    const { socketPath, requests } = await startMockDaemon();
+    const client = new KoffPointerClient({ socketPath, autoStart: false });
+
+    const resScoped = await client.pressKey('return', ['cmd'], 's1', 'TextEdit', 'w1');
+    expect(resScoped.pressed).toBe(true);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      cmd: 'press_key',
+      key: 'return',
+      modifiers: ['cmd'],
+      sessionId: 's1',
+      appName: 'TextEdit',
+      windowId: 'w1',
+    });
+
+    await client.pressKey('escape', [], 's2');
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.cmd).toBe('press_key');
+    expect(requests[1]?.key).toBe('escape');
+    expect(requests[1]?.sessionId).toBe('s2');
+    expect('appName' in requests[1]!).toBe(false);
+    expect('windowId' in requests[1]!).toBe(false);
+  });
+});
