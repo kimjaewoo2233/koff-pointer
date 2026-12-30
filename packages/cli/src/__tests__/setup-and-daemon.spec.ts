@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as os from 'node:os';
@@ -154,9 +155,10 @@ describe('setup (cross-platform MCP + Skill) & daemon CLI', () => {
   });
 
   it('app launch omits activate (does not force true or false)', async () => {
-    const sockDir = fs.mkdtempSync(path.join('/tmp', 'kp-cli-'));
-    tempDirs.push(sockDir);
-    const sock = path.join(sockDir, 'd.sock');
+    const sock =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\kp-cli-${process.pid}-${crypto.randomUUID().slice(0, 8)}`
+        : path.join(makeTmpDir(), 'd.sock');
     const captured: Array<Record<string, unknown>> = [];
 
     const server = net.createServer((conn) => {

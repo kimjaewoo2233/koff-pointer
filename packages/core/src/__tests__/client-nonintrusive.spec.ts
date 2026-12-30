@@ -1,5 +1,7 @@
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { KoffPointerClient } from '../index.js';
@@ -13,13 +15,20 @@ interface RecordedRequest {
 const cleanupPaths: string[] = [];
 const openServers: net.Server[] = [];
 
+function makeTestIpcEndpoint(prefix: string): string {
+  if (process.platform === 'win32') {
+    return `\\\\.\\pipe\\${prefix}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${prefix}-`));
+  cleanupPaths.push(dir);
+  return path.join(dir, 'd.sock');
+}
+
 async function startMockDaemon(): Promise<{
   socketPath: string;
   requests: RecordedRequest[];
 }> {
-  const dir = fs.mkdtempSync(path.join('/tmp', 'kp-core-'));
-  cleanupPaths.push(dir);
-  const socketPath = path.join(dir, 'd.sock');
+  const socketPath = makeTestIpcEndpoint('kp-core');
   const requests: RecordedRequest[] = [];
 
   const server = net.createServer((conn) => {
