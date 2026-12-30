@@ -1,6 +1,8 @@
 import {
   AfterSnapshotOptionsSchema,
   BatchActionSchema,
+  executeSelfHealingBatch,
+  isHaltReason,
   resolveSkinPreset,
   SKIN_PRESETS,
   type KoffPointerClient,
@@ -55,19 +57,7 @@ export class McpToolRegistry {
 }
 
 export function isHaltDetail(detail: unknown): detail is string {
-  if (typeof detail !== 'string') return false;
-  const d = detail.trim();
-  return (
-    d === 'paused-by-human' ||
-    d === 'yielded-to-human' ||
-    d === 'blocked-secure-field' ||
-    d === 'blocked-secure-event-input' ||
-    d === 'blocked-physical-mode-disabled' ||
-    d === 'blocked-foreground-activation' ||
-    d.startsWith('blocked-by-safety-guard') ||
-    d === 'non-intrusive-unsupported' ||
-    d.startsWith('non-intrusive-unsupported:')
-  );
+  return isHaltReason(detail);
 }
 
 export function extractHaltReasonFromError(message: string): string | null {
@@ -453,8 +443,8 @@ export function createDefaultToolRegistry(): McpToolRegistry {
                 items: { type: 'string' },
                 description: 'Modifier keys (e.g. ["cmd"] on macOS, ["ctrl"] on Windows, "shift", "alt").',
               },
-              dx: { type: 'number', description: 'Horizontal scroll delta in pixels.' },
-              dy: { type: 'number', description: 'Vertical scroll delta in pixels (negative scrolls down).' },
+              dx: { type: 'number', description: 'Horizontal scroll delta (dx=0,dy=0 with ref scrolls into view).' },
+              dy: { type: 'number', description: 'Vertical scroll delta (negative scrolls down).' },
               fromX: { type: 'number', description: 'Drag start X coordinate.' },
               fromY: { type: 'number', description: 'Drag start Y coordinate.' },
               fromRef: { type: 'string', description: 'Drag start @eN/@vN target ref.' },
@@ -487,7 +477,7 @@ export function createDefaultToolRegistry(): McpToolRegistry {
               mode: {
                 type: 'string',
                 enum: ['virtual', 'physical'],
-                description: 'Use "virtual" non-intrusive mode; "physical" is disabled on macOS (blocked-physical-mode-disabled).',
+                description: 'Use "virtual" non-intrusive mode; "physical" is disabled (blocked-physical-mode-disabled).',
               },
               ms: { type: 'number', description: 'Sleep duration in milliseconds for wait action (0..5000).' },
             },
@@ -516,7 +506,7 @@ export function createDefaultToolRegistry(): McpToolRegistry {
         throw new Error('afterSnapshot requires appName');
       }
 
-      const res = await client.batch({
+      const res = await executeSelfHealingBatch(client, optimizer, {
         sessionId,
         appName,
         windowId,
@@ -524,6 +514,7 @@ export function createDefaultToolRegistry(): McpToolRegistry {
         actions,
         stopOnError,
         ...(afterSnapshot ? { afterSnapshot } : {}),
+        autoHeal: Boolean(appName),
       });
       const telemetry = optimizer.recordBatch(actions.length);
       const haltStep = Array.isArray(res.results)

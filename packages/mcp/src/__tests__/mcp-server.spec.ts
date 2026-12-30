@@ -383,4 +383,80 @@ describe('@koff-pointer/mcp server & halt contract', () => {
     assert.equal(lines[0].result.serverInfo.version, '0.5.1');
     assert.equal(lines[1].result.tools.length, 6);
   });
+
+  it('pointer_batch auto-heals stale ref from cached pointer_snapshot once and returns healedSteps', async () => {
+    let batchCalls = 0;
+    let snapCalls = 0;
+    const { messages, handleRequest } = makeHarness({
+      snapshot: async (appName: string) => {
+        snapCalls += 1;
+        if (snapCalls === 1) {
+          return {
+            appName,
+            windowId: 'w1',
+            count: 1,
+            elements: [
+              { ref: '@e1', role: 'button', name: 'Apply', value: '', enabled: true, bounds: { x: 10, y: 10, width: 80, height: 30 } },
+            ],
+          };
+        }
+        return {
+          appName,
+          windowId: 'w1',
+          count: 1,
+          elements: [
+            { ref: '@e7', role: 'button', name: 'Apply', value: '', enabled: true, bounds: { x: 10, y: 10, width: 80, height: 30 } },
+          ],
+        };
+      },
+      batch: async (params: { sessionId: string; actions: Array<{ action: string; ref?: string }> }) => {
+        batchCalls += 1;
+        if (batchCalls === 1) {
+          return {
+            sessionId: params.sessionId,
+            total: 1,
+            succeeded: 0,
+            failed: 1,
+            totalMs: 4,
+            results: [{ index: 0, action: 'click', ok: false, detail: 'stale-ref' }],
+          };
+        }
+        assert.equal(params.actions[0]?.ref, '@e7');
+        return {
+          sessionId: params.sessionId,
+          total: 1,
+          succeeded: 1,
+          failed: 0,
+          totalMs: 6,
+          results: [{ index: 0, action: 'click', ok: true, detail: 'ax-ref' }],
+        };
+      },
+    });
+
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'pointer_snapshot', arguments: { appName: 'Settings', windowId: 'w1' } },
+    });
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_batch',
+        arguments: { appName: 'Settings', windowId: 'w1', actions: [{ action: 'click', ref: '@e1' }] },
+      },
+    });
+
+    const res = messages[1]?.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(res.isError, undefined);
+    const body = JSON.parse(res.content[0]!.text);
+    assert.equal(body.succeeded, 1);
+    assert.equal(body.failed, 0);
+    assert.equal(body.healedSteps[0].oldRef, '@e1');
+    assert.equal(body.healedSteps[0].newRef, '@e7');
+    assert.equal(batchCalls, 2);
+    assert.equal(snapCalls, 2);
+  });
 });

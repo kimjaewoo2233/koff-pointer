@@ -151,6 +151,19 @@ private func animateAndWait(
     _ = sem.wait(timeout: .now() + 2.5)
 }
 
+private func resolveRefFailureDetail(
+    refStore: RefStore,
+    ref: String?,
+    sessionId: String,
+    appName: String?,
+    windowId: String?
+) -> String {
+    if let r = ref, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return refStore.diagnoseMiss(for: r, sessionId: sessionId, appName: appName, windowId: windowId)
+    }
+    return "missing coords/ref"
+}
+
 private func resolveTarget(
     axBridge: AXBridge,
     sessionId: String,
@@ -275,7 +288,7 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref", nil)
+                return (false, resolveRefFailureDetail(refStore: ctx.refStore, ref: step.ref, sessionId: sid, appName: app, windowId: batchWindowId), nil)
             }
             animateAndWait(
                 compositor: ctx.compositor,
@@ -306,7 +319,7 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref", nil)
+                return (false, resolveRefFailureDetail(refStore: ctx.refStore, ref: step.ref, sessionId: sid, appName: app, windowId: batchWindowId), nil)
             }
             let guardRes = preflightActionAllowed(
                 ctx: ctx,
@@ -361,7 +374,7 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref", nil)
+                return (false, resolveRefFailureDetail(refStore: ctx.refStore, ref: step.ref, sessionId: sid, appName: app, windowId: batchWindowId), nil)
             }
             let guardRes = preflightActionAllowed(
                 ctx: ctx,
@@ -416,7 +429,7 @@ final class BatchActionRegistry {
                 y: step.y,
                 ref: step.ref
             ) else {
-                return (false, "missing coords/ref", nil)
+                return (false, resolveRefFailureDetail(refStore: ctx.refStore, ref: step.ref, sessionId: sid, appName: app, windowId: batchWindowId), nil)
             }
             let guardRes = preflightActionAllowed(
                 ctx: ctx,
@@ -458,10 +471,13 @@ final class BatchActionRegistry {
             let app = step.appName ?? batchApp
             let dx = step.dx ?? 0.0
             let dy = step.dy ?? 0.0
-            if dx == 0.0 && dy == 0.0 {
+            if dx == 0.0 && dy == 0.0 && (step.ref == nil || step.ref!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                 return (false, "missing dx/dy", nil)
             }
             let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: app, windowId: batchWindowId, x: step.x, y: step.y, ref: step.ref)
+            if let r = step.ref, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, resolved == nil {
+                return (false, resolveRefFailureDetail(refStore: ctx.refStore, ref: r, sessionId: sid, appName: app, windowId: batchWindowId), nil)
+            }
             let guardRes = preflightActionAllowed(
                 ctx: ctx,
                 sessionId: sid,
@@ -794,7 +810,7 @@ public final class RpcRouter {
                 ref: req.ref,
                 defaultWidth: req.targetWidth ?? 44.0
             ) else {
-                return .failure(id: req.id, "Missing hover coordinates or valid ref")
+                return .failure(id: req.id, resolveRefFailureDetail(refStore: ctx.refStore, ref: req.ref, sessionId: sid, appName: req.appName, windowId: req.windowId))
             }
             animateAndWait(
                 compositor: ctx.compositor,
@@ -831,7 +847,7 @@ public final class RpcRouter {
                 ref: req.ref,
                 defaultWidth: req.targetWidth ?? 44.0
             ) else {
-                return .failure(id: req.id, "Missing click coordinates or valid ref")
+                return .failure(id: req.id, resolveRefFailureDetail(refStore: ctx.refStore, ref: req.ref, sessionId: sid, appName: req.appName, windowId: req.windowId))
             }
             let guardRes = preflightActionAllowed(
                 ctx: ctx,
@@ -883,7 +899,7 @@ public final class RpcRouter {
                 return .success(id: req.id, ["sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0, "clicked": false, "method": "blocked-physical-mode-disabled"])
             }
             guard let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref) else {
-                return .failure(id: req.id, "Missing double_click coordinates or valid ref")
+                return .failure(id: req.id, resolveRefFailureDetail(refStore: ctx.refStore, ref: req.ref, sessionId: sid, appName: req.appName, windowId: req.windowId))
             }
             let guardRes = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, mode: req.mode, action: "double_click", requireTargetAppWhenNoRef: true)
             if !guardRes.allowed {
@@ -904,7 +920,7 @@ public final class RpcRouter {
                 return .success(id: req.id, ["sessionId": sid, "x": req.x ?? 0.0, "y": req.y ?? 0.0, "clicked": false, "method": "blocked-physical-mode-disabled"])
             }
             guard let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref) else {
-                return .failure(id: req.id, "Missing right_click coordinates or valid ref")
+                return .failure(id: req.id, resolveRefFailureDetail(refStore: ctx.refStore, ref: req.ref, sessionId: sid, appName: req.appName, windowId: req.windowId))
             }
             let guardRes = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved.point, mode: req.mode, action: "right_click", requireTargetAppWhenNoRef: true)
             if !guardRes.allowed {
@@ -920,8 +936,13 @@ public final class RpcRouter {
         router.register("scroll") { req, sid, ctx, _ in
             let dx = req.dx ?? 0.0
             let dy = req.dy ?? 0.0
-            if dx == 0.0 && dy == 0.0 { return .failure(id: req.id, "Missing non-zero dx/dy") }
+            if dx == 0.0 && dy == 0.0 && (req.ref == nil || req.ref!.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                return .failure(id: req.id, "Missing non-zero dx/dy")
+            }
             let resolved = resolveTarget(axBridge: ctx.axBridge, sessionId: sid, appName: req.appName, windowId: req.windowId, x: req.x, y: req.y, ref: req.ref)
+            if let r = req.ref, !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, resolved == nil {
+                return .failure(id: req.id, resolveRefFailureDetail(refStore: ctx.refStore, ref: r, sessionId: sid, appName: req.appName, windowId: req.windowId))
+            }
             let guardRes = preflightActionAllowed(ctx: ctx, sessionId: sid, appName: req.appName, windowId: req.windowId, ref: req.ref, point: resolved?.point, mode: req.mode, action: "scroll", requireTargetAppWhenNoRef: true)
             if !guardRes.allowed {
                 return .success(id: req.id, ["sessionId": sid, "scrolled": false, "detail": guardRes.reason ?? "blocked-by-safety-guard"])

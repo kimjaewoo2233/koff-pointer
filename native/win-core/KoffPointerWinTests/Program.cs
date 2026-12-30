@@ -189,13 +189,20 @@ internal static class Program
         AssertEqual(sumX, 120, "horizontal WHEEL_DELTA sum");
         AssertEqual(sumY, -240, "vertical WHEEL_DELTA sum");
 
-        // Password focus guard blocks ref-less TypeText and PressKey
+        // Password focus guard blocks target-scoped ref-less TypeText and PressKey
         var coord = new SessionCoordinator();
         var guardObj = new SafetyGuard(new Dictionary<string, string?>());
-        var uia = new UiaBridge(coord, guardObj, new RefStore(), new WindowsOcrBridge(), focusedPasswordProbe: () => true);
-        var tRes = uia.TypeText("s1", null, "secret123");
+        var uia = new UiaBridge(
+            coord,
+            guardObj,
+            new RefStore(),
+            new WindowsOcrBridge(),
+            focusedPasswordProbe: () => true,
+            targetAppResolver: name => name == "Notepad" ? (1234, new IntPtr(0x1001)) : null
+        );
+        var tRes = uia.TypeText("s1", null, "secret123", appName: "Notepad");
         AssertTrue(!tRes.Typed && tRes.Reason == "blocked-secure-field", $"TypeText password blocked: {tRes.Reason}");
-        var kRes = uia.PressKey("a", Array.Empty<string>(), "s1");
+        var kRes = uia.PressKey("a", Array.Empty<string>(), "s1", appName: "Notepad");
         AssertTrue(!kRes.Pressed && kRes.Reason == "blocked-secure-field", $"PressKey password blocked: {kRes.Reason}");
 
         // Preflight blocks denied app BEFORE moving cursor
@@ -245,6 +252,89 @@ internal static class Program
         });
         AssertTrue(pausedBatch.Ok && (pausedBatch.Data == null || !pausedBatch.Data.ContainsKey("afterSnapshot")), "afterSnapshot omitted on paused halt");
         coord.Takeover.SetPaused(false);
+    }
+
+    private static void TestWindowsStrictNonIntrusiveParityAndRefDiagnose()
+    {
+        // RefStore.DiagnoseMiss semantics
+        var store = new RefStore(ttlSec: 60.0, maxSessions: 8);
+        AssertEqual(store.DiagnoseMiss("@v99", "s1", "Chrome", "w1", nowMono: 100), "invalid-ref", "empty store invalid-ref");
+        store.MergeOcrEntries("s1", "Chrome", new Dictionary<string, BoundsDTO> { ["@v1"] = new(1, 2, 3, 4) }, windowId: "w1", nowMono: 100);
+        store.MergeOcrEntries("s2", "Chrome", new Dictionary<string, BoundsDTO> { ["@v2"] = new(5, 6, 7, 8) }, windowId: "w2", nowMono: 100);
+        AssertEqual(store.DiagnoseMiss("@v1", "s1", "Chrome", "w2", nowMono: 101), "window-mismatch", "window-mismatch");
+        var sessMiss = store.DiagnoseMiss("@v2", "s1", "Chrome", "w1", nowMono: 101);
+        AssertEqual(sessMiss, "session-mismatch", "session-mismatch");
+        AssertTrue(!sessMiss.Contains("s2", StringComparison.Ordinal), "no session id leak");
+        AssertEqual(store.DiagnoseMiss("@v99", "s1", "Chrome", "w1", nowMono: 101), "stale-ref", "stale-ref");
+        AssertEqual(store.DiagnoseMiss("@v99", "s1", "Other", null, nowMono: 101), "invalid-ref", "unknown app invalid-ref");
+
+        // Pattern ordering & WM_KEY lParam helpers
+        AssertEqual(UiaBridge.SemanticPatternOrder("checkbox")[0], "Toggle", "checkbox prefers Toggle");
+        AssertEqual(UiaBridge.SemanticPatternOrder("tab")[0], "SelectionItem", "tab prefers SelectionItem");
+        AssertEqual(UiaBridge.SemanticPatternOrder("menubutton")[0], "ExpandCollapse", "menubutton prefers ExpandCollapse");
+        AssertEqual(UiaBridge.SemanticPatternOrder("slider")[0], "RangeValue", "slider prefers RangeValue");
+        AssertEqual(UiaBridge.SemanticPatternOrder("button")[0], "Invoke", "button prefers Invoke");
+
+        var (downLp, upLp) = UiaBridge.BuildKeyMessageLParams(0x41, 0x1E, isSysKey: false);
+        AssertTrue((downLp.ToInt64() & 1L) == 1L, "down repeat count 1");
+        AssertTrue((upLp.ToInt64() & (1L << 31)) != 0L, "up transition bit set");
+
+        // Strict non-intrusive mode: physical disabled, activate:true disabled, missing appName fail-closed, drag unsupported
+        var coord = new SessionCoordinator();
+        var guardObj = new SafetyGuard(new Dictionary<string, string?>());
+        var refStore = new RefStore();
+        refStore.MergeOcrEntries("s1", "CanvasApp", new Dictionary<string, BoundsDTO> { ["@v1"] = new(10, 10, 40, 20) });
+        var uia = new UiaBridge(
+            coord,
+            guardObj,
+            refStore,
+            new WindowsOcrBridge(),
+            focusedPasswordProbe: () => false,
+            targetAppResolver: name => name == "Notepad" ? (1234, new IntPtr(0x1001)) : null
+        );
+        using var comp = new OverlayCompositor(coord, headless: true);
+        comp.ShowCursor("s-pre", new PointD(50, 50), "p", pinned: false);
+        var ctx = new DaemonContext(@"\\.\pipe\kp-ni-test", comp, uia, coord, guardObj, refStore, new WindowsOcrBridge(), () => 1.0);
+        var router = RpcRouter.MakeDefault(ctx);
+
+        AssertEqual(uia.PerformClick("s1", null, 10, 20, null, "physical").Method, "blocked-physical-mode-disabled", "click physical blocked");
+        AssertEqual(uia.PerformDoubleClick("s1", null, 10, 20, null, "physical").Method, "blocked-physical-mode-disabled", "dblclick physical blocked");
+        AssertEqual(uia.PerformRightClick("s1", null, 10, 20, null, "physical").Method, "blocked-physical-mode-disabled", "rightclick physical blocked");
+        AssertEqual(uia.PerformScroll("s1", null, 10, 20, null, 0, -40, mode: "physical").Detail, "blocked-physical-mode-disabled", "scroll physical blocked");
+        AssertEqual(uia.PerformDrag("s1", null, new PointD(1, 2), new PointD(30, 40), mode: "physical").Detail, "blocked-physical-mode-disabled", "drag physical blocked");
+
+        AssertEqual(uia.LaunchApp("notepad", activate: true).Reason, "blocked-foreground-activation", "launch activate blocked");
+        var launchResp = router.Dispatch(new RpcRequest { Id = "la1", Cmd = "launch_app", AppName = "notepad", Activate = true });
+        AssertTrue(!launchResp.Ok && launchResp.Error == "blocked-foreground-activation", "rpc launch activate blocked");
+
+        AssertEqual(uia.PerformClick("s1", null, 10, 20, null, null).Method, "non-intrusive-unsupported:missing-target-app", "click missing app");
+        AssertEqual(uia.PerformDoubleClick("s1", null, 10, 20, null, null).Method, "non-intrusive-unsupported:missing-target-app", "dblclick missing app");
+        AssertEqual(uia.PerformRightClick("s1", null, 10, 20, null, null).Method, "non-intrusive-unsupported:missing-target-app", "rightclick missing app");
+        AssertEqual(uia.PerformScroll("s1", null, 10, 20, null, 0, -40).Detail, "non-intrusive-unsupported:missing-target-app", "scroll missing app");
+        AssertEqual(uia.TypeText("s1", null, "hi", null).Reason, "non-intrusive-unsupported:missing-target-app", "type missing app");
+        AssertEqual(uia.PressKey("a", Array.Empty<string>(), "s1", null).Reason, "non-intrusive-unsupported:missing-target-app", "key missing app");
+        AssertEqual(uia.PerformDrag("s1", "Notepad", new PointD(1, 2), new PointD(30, 40)).Detail, "non-intrusive-unsupported:drag", "drag unsupported");
+
+        // scroll_into_view validation
+        AssertEqual(uia.PerformScroll("s1", "Notepad", null, null, null, 0, 0).Detail, "missing-scroll-delta", "dx=0 dy=0 no ref rejected");
+        AssertEqual(uia.PerformScroll("s1", null, null, null, "@v1", 0, 0).Detail, "non-intrusive-unsupported:ocr-target", "dx=0 dy=0 ocr ref rejected");
+
+        // Router short-circuits physical click BEFORE moving cursor & omits afterSnapshot on R1 halts
+        var physResp = router.Dispatch(new RpcRequest { Id = "cp1", Cmd = "click", SessionId = "s-pre", X = 900, Y = 700, Mode = "physical" });
+        AssertTrue(physResp.Ok && (string?)physResp.Data?["method"] == "blocked-physical-mode-disabled", "rpc click physical blocked");
+        var cur = comp.ListCursors().Find(c => c.SessionId == "s-pre");
+        AssertTrue(cur != null && Math.Abs(cur.X - 50.0) < 0.1, "cursor did not move on blocked physical click");
+
+        var dragBatch = router.Dispatch(new RpcRequest
+        {
+            Id = "bd1",
+            Cmd = "batch",
+            SessionId = "s-pre",
+            AppName = "Notepad",
+            Actions = new List<BatchActionDTO> { new() { Action = "drag", FromX = 10, FromY = 10, ToX = 200, ToY = 200 } },
+            AfterSnapshot = new AfterSnapshotRequestDTO { Mode = "auto" },
+        });
+        AssertTrue(dragBatch.Ok && (dragBatch.Data == null || !dragBatch.Data.ContainsKey("afterSnapshot")), "afterSnapshot omitted on non-intrusive drag halt");
     }
 
     private static void TestCursorRendererSvgAndOverlayEviction()
@@ -458,6 +548,7 @@ internal static class Program
         Run("WindowLockScheduler", TestWindowLockScheduler);
         Run("HumanTakeoverRefCount", TestHumanTakeoverRefCount);
         Run("UiaBridgeParityHelpersAndSecurity", TestUiaBridgeParityHelpersAndSecurity);
+        Run("WindowsStrictNonIntrusiveParityAndRefDiagnose", TestWindowsStrictNonIntrusiveParityAndRefDiagnose);
         Run("CursorRendererSvgAndOverlayEviction", TestCursorRendererSvgAndOverlayEviction);
         Run("SafetyGuard", TestSafetyGuard);
         Run("KeyboardKeyMap", TestKeyboardKeyMap);

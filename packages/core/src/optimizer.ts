@@ -1,4 +1,4 @@
-import type { AxElement } from './schema.js';
+import type { AxElement, HealingCandidate, SemanticAnchor } from './schema.js';
 
 export type SnapshotMode = 'compact' | 'diff' | 'topk' | 'raw' | 'auto';
 
@@ -87,6 +87,10 @@ const ROLE_ABBR: Record<string, string> = {
   incrementor: 'inc',
   disclosuretriangle: 'exp',
   segmentedcontrol: 'seg',
+  menubutton: 'mbtn',
+  menubaritem: 'mbar',
+  switch: 'sw',
+  colorwell: 'clr',
   ocr_text: 'ocr',
 };
 
@@ -94,8 +98,8 @@ const ROLE_INTENTS: Array<{ roles: string[]; keywords: string[] }> = [
   { roles: ['button'], keywords: ['버튼', '클릭', '누르', 'button', 'btn', 'click', 'press', 'submit', 'ok', 'save', '저장', '확인'] },
   { roles: ['textfield', 'searchfield', 'textarea', 'combobox'], keywords: ['입력', '검색', '창', '필드', 'search', 'input', 'type', 'field', 'query', 'text'] },
   { roles: ['ocr_text'], keywords: ['텍스트', '화면', '글자', 'ocr', 'text', 'label'] },
-  { roles: ['checkbox', 'radiobutton'], keywords: ['체크', '토글', '선택', 'check', 'checkbox', 'toggle', 'radio'] },
-  { roles: ['menuitem'], keywords: ['메뉴', 'menu', 'item'] },
+  { roles: ['checkbox', 'radiobutton', 'switch'], keywords: ['체크', '토글', '선택', 'check', 'checkbox', 'toggle', 'radio', 'switch'] },
+  { roles: ['menuitem', 'menubutton', 'menubaritem'], keywords: ['메뉴', 'menu', 'item'] },
   { roles: ['tab'], keywords: ['탭', 'tab'] },
   { roles: ['slider'], keywords: ['슬라이더', '볼륨', 'slider', 'range'] },
 ];
@@ -537,6 +541,143 @@ export function queryTopKElements(
     matches,
     dsl,
     ...computeStats(compressed.rawTokens, optimizedTokens),
+  };
+}
+
+export interface AnchorResolutionResult {
+  matched: boolean;
+  reason: 'matched' | 'no-elements' | 'below-min-score' | 'ambiguous-anchor';
+  ref?: string;
+  element?: AxElement;
+  score: number;
+  margin: number;
+  candidates: HealingCandidate[];
+}
+
+/** Build a reusable non-intrusive semantic anchor from a cached AX/UIA element. */
+export function createAnchorFromElement(el: AxElement): SemanticAnchor | null {
+  const roleLower = el.role.toLowerCase();
+  if (roleLower === 'securetextfield' || roleLower === 'ocr_text') {
+    return null;
+  }
+  const primary = (el.name || el.value || '').trim();
+  if (!primary) return null;
+
+  const valueHint =
+    el.value && el.value.trim() && el.value.trim() !== el.name.trim()
+      ? el.value.trim().slice(0, 120)
+      : undefined;
+
+  return {
+    query: primary.slice(0, 160),
+    role: roleLower,
+    ...(valueHint ? { valueHint } : {}),
+    ...(el.bounds ? { nearBounds: el.bounds } : {}),
+    minScore: 6,
+    minMargin: 1.5,
+  };
+}
+
+/**
+ * Pure, browser-safe multi-signal semantic anchor resolver.
+ * Never binds to `securetextfield` or `@vN` OCR targets (fail-closed).
+ */
+export function resolveSemanticAnchor(
+  elements: AxElement[],
+  anchor: SemanticAnchor,
+): AnchorResolutionResult {
+  const minScore = anchor.minScore ?? 6;
+  const minMargin = anchor.minMargin ?? 1.5;
+
+  const eligible = elements.filter((el) => {
+    const r = el.role.toLowerCase();
+    return r !== 'securetextfield' && r !== 'ocr_text' && !el.ref.startsWith('@v');
+  });
+
+  if (eligible.length === 0) {
+    return {
+      matched: false,
+      reason: 'no-elements',
+      score: 0,
+      margin: 0,
+      candidates: [],
+    };
+  }
+
+  const base = queryTopKElements(eligible, anchor.query, { k: 50 });
+  const targetRole = anchor.role?.trim().toLowerCase();
+  const valueHintLower = anchor.valueHint?.trim().toLowerCase();
+  const anchorCx = anchor.nearBounds
+    ? anchor.nearBounds.x + (anchor.nearBounds.width ?? 0) / 2
+    : null;
+  const anchorCy = anchor.nearBounds
+    ? anchor.nearBounds.y + (anchor.nearBounds.height ?? 0) / 2
+    : null;
+
+  const rescored = base.matches.map((m) => {
+    let score = m.score;
+    const roleLower = m.element.role.toLowerCase();
+    if (targetRole) {
+      score += roleLower === targetRole ? 4 : -4;
+    }
+    if (valueHintLower) {
+      const valLower = m.element.value.toLowerCase().trim();
+      if (valLower === valueHintLower) score += 3;
+      else if (valLower && valLower.includes(valueHintLower)) score += 1.5;
+    }
+    if (anchorCx !== null && anchorCy !== null && m.element.bounds) {
+      const elCx = m.element.bounds.x + m.element.bounds.width / 2;
+      const elCy = m.element.bounds.y + m.element.bounds.height / 2;
+      const dist = Math.hypot(elCx - anchorCx, elCy - anchorCy);
+      score += Math.max(0, 3 * (1 - dist / 400));
+    }
+    return {
+      ...m,
+      score: Math.round(score * 100) / 100,
+    };
+  });
+
+  rescored.sort((a, b) => b.score - a.score);
+  const top3: HealingCandidate[] = rescored.slice(0, 3).map((m) => ({
+    ref: m.ref,
+    score: m.score,
+    line: m.line,
+    role: m.element.role,
+    name: m.element.name,
+  }));
+
+  const top1 = rescored[0]!;
+  const top2 = rescored[1];
+  const margin = top2 ? Math.round((top1.score - top2.score) * 100) / 100 : top1.score;
+
+  if (top1.score < minScore) {
+    return {
+      matched: false,
+      reason: 'below-min-score',
+      score: top1.score,
+      margin,
+      candidates: top3,
+    };
+  }
+
+  if (top2 && top1.score - top2.score < minMargin) {
+    return {
+      matched: false,
+      reason: 'ambiguous-anchor',
+      score: top1.score,
+      margin,
+      candidates: top3,
+    };
+  }
+
+  return {
+    matched: true,
+    reason: 'matched',
+    ref: top1.ref,
+    element: top1.element,
+    score: top1.score,
+    margin,
+    candidates: top3,
   };
 }
 

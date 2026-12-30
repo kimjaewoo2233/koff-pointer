@@ -57,11 +57,13 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
 
 ## Safety, Non-Intrusive Policy & Environment Rules
 
-- **Non-intrusive macOS policy (Zero Physical Cursor & Zero Focus Stealing)**:
-  - Physical cursor warping/HID mouse/keyboard injection and foreground app activation stealing are disabled on macOS (`open -g -a` background launch when `activate` is omitted).
-  - `mode: "physical"` is disabled on macOS (`blocked-physical-mode-disabled`), and `launch_app` with `activate: true` is rejected (`blocked-foreground-activation`).
-  - `appName` is required on macOS for `key` (uses PID-targeted `postToPid`), `type` (when `ref` is omitted), and coordinate-based `click` / `double_click` / `right_click` / `scroll` (`non-intrusive-unsupported:missing-target-app`).
-  - Actions that cannot run non-intrusively via Accessibility / PID-targeted events (e.g. `drag`, clicking `@vN` OCR targets, or controls without AX actions) fail closed with `non-intrusive-unsupported:*` instead of hijacking the physical cursor or foreground window.
+- **Cross-platform non-intrusive policy (Zero Physical Cursor & Zero Focus Stealing on macOS & Windows)**:
+  - Physical cursor warping/HID mouse/keyboard injection and foreground app activation stealing are disabled on both macOS and Windows (`open -g -a` background launch on macOS, minimized launch on Windows when `activate` is omitted).
+  - `mode: "physical"` is disabled (`blocked-physical-mode-disabled`), and `launch_app` with `activate: true` is rejected (`blocked-foreground-activation`).
+  - `appName` is required for `key` (`postToPid` on macOS / `PostMessageW` on Windows), `type` (when `ref` is omitted), and coordinate-based `click` / `double_click` / `right_click` / `scroll` (`non-intrusive-unsupported:missing-target-app`).
+  - Semantic controls expand coverage without physical fallback (role-aware `AXShowMenu`/`ax-toggle`/`ax-disclose`/`ax-select`/`ax-range-step` on macOS; `Toggle`/`SelectionItem`/`ExpandCollapse`/`RangeValue`/`Scroll`/`ScrollItem` on Windows). Use `{ action: "scroll", ref: "@eN", dx: 0, dy: 0 }` for semantic `scroll_into_view`.
+  - Stale `@eN` refs in `pointer_batch` / CLI `batch` auto-heal once locally using cached semantic anchors (`healedSteps`) or return top-3 `healingContext` candidates on drift — never retrying on halt tokens.
+  - Actions that cannot run non-intrusively (e.g. `drag`, clicking `@vN` OCR targets, or controls without AX/UIA patterns) fail closed with `non-intrusive-unsupported:*`.
 - `AXSecureTextField` values are redacted as `[REDACTED]` and blocked from automated input unless `KOFF_POINTER_ALLOW_SECURE_INPUT=1` is set on the daemon.
 - Password managers (`1Password`, `Keychain Access`, `Passwords`, `Bitwarden`, `LastPass`) are denied by default; extend via `KOFF_POINTER_DENY_APPS` (override only with `KOFF_POINTER_DENY_OVERRIDE=1`).
 - Optional redacted JSONL audit trail via `KOFF_POINTER_AUDIT_LOG` (`0600`, `O_NOFOLLOW_ANY`, typed text masked as `[REDACTED:<len> chars]`).

@@ -221,6 +221,23 @@ export interface AgentPauseState {
   humanActive: boolean;
 }
 
+export const SemanticAnchorSchema = z.object({
+  query: z.string().trim().min(1).max(160),
+  role: z.string().trim().min(1).max(40).optional(),
+  valueHint: z.string().max(120).optional(),
+  nearBounds: z
+    .object({
+      x: z.number().finite(),
+      y: z.number().finite(),
+      width: z.number().finite().min(0).optional(),
+      height: z.number().finite().min(0).optional(),
+    })
+    .optional(),
+  minScore: z.number().finite().min(0).max(100).default(6),
+  minMargin: z.number().finite().min(0).max(50).default(1.5),
+});
+export type SemanticAnchor = z.infer<typeof SemanticAnchorSchema>;
+
 const BaseBatchFields = {
   label: z.string().max(40).optional(),
   preset: MotionPresetSchema.optional(),
@@ -243,6 +260,7 @@ const PointerTargetActionBase = {
   x: z.number().finite().optional(),
   y: z.number().finite().optional(),
   ref: z.string().optional(),
+  anchor: SemanticAnchorSchema.optional(),
   ...BaseBatchFields,
 };
 
@@ -273,6 +291,7 @@ const ScrollActionSchema = z.object({
   x: z.number().finite().optional(),
   y: z.number().finite().optional(),
   ref: z.string().optional(),
+  anchor: SemanticAnchorSchema.optional(),
   steps: z.number().int().min(1).max(20).optional(),
   ...BaseBatchFields,
 });
@@ -293,6 +312,7 @@ const TypeActionSchema = z.object({
   action: z.literal('type'),
   text: z.string(),
   ref: z.string().optional(),
+  anchor: SemanticAnchorSchema.optional(),
   ...BaseBatchFields,
 });
 
@@ -341,19 +361,19 @@ export const BatchActionSchema = z
       val.action === 'double_click' ||
       val.action === 'right_click'
     ) {
-      if (!hasValidRef(val.ref) && !hasValidCoordPair(val.x, val.y)) {
+      if (!hasValidRef(val.ref) && !hasValidCoordPair(val.x, val.y) && val.anchor === undefined) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: `Action "${val.action}" requires either a valid ref or finite (x, y) coordinates.`,
+          message: `Action "${val.action}" requires either a valid ref, finite (x, y) coordinates, or semantic anchor.`,
         });
       }
     } else if (val.action === 'scroll') {
       const dx = val.dx ?? 0;
       const dy = val.dy ?? 0;
-      if (dx === 0 && dy === 0) {
+      if (dx === 0 && dy === 0 && !hasValidRef(val.ref) && val.anchor === undefined) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          message: 'Action "scroll" requires at least one non-zero finite delta (dx or dy).',
+          message: 'Action "scroll" requires a non-zero delta (dx or dy), or a valid ref/anchor for scroll_into_view.',
         });
       }
       const hasPartialXY = (val.x !== undefined) !== (val.y !== undefined);
@@ -409,6 +429,31 @@ export interface AppWindowInfo {
   isFocused?: boolean;
 }
 
+export interface HealedStepInfo {
+  stepIndex: number;
+  oldRef?: string;
+  newRef: string;
+  query: string;
+  score: number;
+  margin: number;
+}
+
+export interface HealingCandidate {
+  ref: string;
+  score: number;
+  line: string;
+  role: string;
+  name: string;
+}
+
+export interface HealingContext {
+  failedStepIndex: number;
+  failedRef?: string;
+  reason: string;
+  query?: string;
+  candidates: HealingCandidate[];
+}
+
 export interface BatchResult {
   sessionId: string;
   total: number;
@@ -417,6 +462,8 @@ export interface BatchResult {
   totalMs: number;
   results: BatchStepResult[];
   afterSnapshot?: SnapshotResult & { error?: string };
+  healedSteps?: HealedStepInfo[];
+  healingContext?: HealingContext;
 }
 
 export interface DaemonStatus {

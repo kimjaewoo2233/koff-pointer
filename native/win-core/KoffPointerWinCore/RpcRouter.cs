@@ -102,8 +102,21 @@ public sealed class RpcRouter
         detail == "yielded-to-human" ||
         detail == "blocked-secure-field" ||
         detail == "blocked-secure-event-input" ||
+        detail == "blocked-physical-mode-disabled" ||
+        detail == "blocked-foreground-activation" ||
         detail == "focus-locked-by-other-session" ||
-        detail.StartsWith("blocked-by-safety-guard", StringComparison.Ordinal);
+        detail.StartsWith("blocked-by-safety-guard", StringComparison.Ordinal) ||
+        detail.StartsWith("non-intrusive-unsupported", StringComparison.Ordinal);
+
+    private static string ResolveRefFailureDetail(
+        RefStore refStore,
+        string? reference,
+        string sessionId,
+        string? appName,
+        string? windowId
+    ) => !string.IsNullOrWhiteSpace(reference)
+        ? refStore.DiagnoseMiss(reference, sessionId, appName, windowId)
+        : "missing coords/ref";
 
     private static Dictionary<string, object?> SnapshotPayload(string appName, string sid, SnapshotOutcome snap)
     {
@@ -264,7 +277,7 @@ public sealed class RpcRouter
         router.Register("hover", (req, sid, _) =>
         {
             var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref, req.TargetWidth ?? 44.0);
-            if (resolved == null) return RpcResponse.Failure(req.Id, "Missing hover coordinates or valid ref");
+            if (resolved == null) return RpcResponse.Failure(req.Id, ResolveRefFailureDetail(ctx.RefStore, req.Ref, sid, req.AppName, req.WindowId));
             AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? req.Ref ?? "hover");
             ctx.Compositor.TriggerHighlight(sid, resolved.Value.Bounds);
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
@@ -278,9 +291,25 @@ public sealed class RpcRouter
 
         router.Register("click", (req, sid, _) =>
         {
+            if (ctx.Coordinator.Takeover.State().Paused)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid, ["x"] = req.X ?? 0.0, ["y"] = req.Y ?? 0.0,
+                    ["clicked"] = false, ["method"] = "paused-by-human",
+                });
+            }
+            if (req.Mode == "physical")
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid, ["x"] = req.X ?? 0.0, ["y"] = req.Y ?? 0.0,
+                    ["clicked"] = false, ["method"] = "blocked-physical-mode-disabled",
+                });
+            }
             var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref, req.TargetWidth ?? 44.0);
-            if (resolved == null) return RpcResponse.Failure(req.Id, "Missing click coordinates or valid ref");
-            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "click");
+            if (resolved == null) return RpcResponse.Failure(req.Id, ResolveRefFailureDetail(ctx.RefStore, req.Ref, sid, req.AppName, req.WindowId));
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "click", requireTargetAppWhenNoRef: true);
             if (!pre.Allowed)
             {
                 return RpcResponse.Success(req.Id, new Dictionary<string, object?>
@@ -308,9 +337,25 @@ public sealed class RpcRouter
 
         router.Register("double_click", (req, sid, _) =>
         {
+            if (ctx.Coordinator.Takeover.State().Paused)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid, ["x"] = req.X ?? 0.0, ["y"] = req.Y ?? 0.0,
+                    ["clicked"] = false, ["method"] = "paused-by-human",
+                });
+            }
+            if (req.Mode == "physical")
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid, ["x"] = req.X ?? 0.0, ["y"] = req.Y ?? 0.0,
+                    ["clicked"] = false, ["method"] = "blocked-physical-mode-disabled",
+                });
+            }
             var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref);
-            if (resolved == null) return RpcResponse.Failure(req.Id, "Missing double_click coordinates or valid ref");
-            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "double_click");
+            if (resolved == null) return RpcResponse.Failure(req.Id, ResolveRefFailureDetail(ctx.RefStore, req.Ref, sid, req.AppName, req.WindowId));
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "double_click", requireTargetAppWhenNoRef: true);
             if (!pre.Allowed)
             {
                 return RpcResponse.Success(req.Id, new Dictionary<string, object?>
@@ -338,9 +383,25 @@ public sealed class RpcRouter
 
         router.Register("right_click", (req, sid, _) =>
         {
+            if (ctx.Coordinator.Takeover.State().Paused)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid, ["x"] = req.X ?? 0.0, ["y"] = req.Y ?? 0.0,
+                    ["clicked"] = false, ["method"] = "paused-by-human",
+                });
+            }
+            if (req.Mode == "physical")
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid, ["x"] = req.X ?? 0.0, ["y"] = req.Y ?? 0.0,
+                    ["clicked"] = false, ["method"] = "blocked-physical-mode-disabled",
+                });
+            }
             var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref);
-            if (resolved == null) return RpcResponse.Failure(req.Id, "Missing right_click coordinates or valid ref");
-            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "right_click");
+            if (resolved == null) return RpcResponse.Failure(req.Id, ResolveRefFailureDetail(ctx.RefStore, req.Ref, sid, req.AppName, req.WindowId));
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "right_click", requireTargetAppWhenNoRef: true);
             if (!pre.Allowed)
             {
                 return RpcResponse.Success(req.Id, new Dictionary<string, object?>
@@ -370,22 +431,40 @@ public sealed class RpcRouter
         {
             var dx = req.Dx ?? 0.0;
             var dy = req.Dy ?? 0.0;
-            if (dx == 0 && dy == 0) return RpcResponse.Failure(req.Id, "Missing non-zero dx/dy");
+            if (dx == 0 && dy == 0 && string.IsNullOrWhiteSpace(req.Ref)) return RpcResponse.Failure(req.Id, "Missing non-zero dx/dy");
+            if (ctx.Coordinator.Takeover.State().Paused)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["sessionId"] = sid, ["scrolled"] = false, ["detail"] = "paused-by-human" });
+            }
+            if (req.Mode == "physical")
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["sessionId"] = sid, ["scrolled"] = false, ["detail"] = "blocked-physical-mode-disabled" });
+            }
             double? sx = req.X;
             double? sy = req.Y;
             var resolved = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.X, req.Y, req.Ref);
+            if (!string.IsNullOrWhiteSpace(req.Ref) && resolved == null)
+            {
+                return RpcResponse.Failure(req.Id, ResolveRefFailureDetail(ctx.RefStore, req.Ref, sid, req.AppName, req.WindowId));
+            }
+            var pre = ctx.UiaBridge.PreflightTargetAllowed(
+                sid, req.AppName, req.Ref, req.WindowId,
+                resolved?.Point.X ?? req.X ?? 0.0,
+                resolved?.Point.Y ?? req.Y ?? 0.0,
+                "scroll",
+                requireTargetAppWhenNoRef: true
+            );
+            if (!pre.Allowed)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+                {
+                    ["sessionId"] = sid,
+                    ["scrolled"] = false,
+                    ["detail"] = pre.Reason ?? "blocked-by-safety-guard",
+                });
+            }
             if (resolved != null)
             {
-                var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, req.AppName, req.Ref, req.WindowId, resolved.Value.Point.X, resolved.Value.Point.Y, "scroll");
-                if (!pre.Allowed)
-                {
-                    return RpcResponse.Success(req.Id, new Dictionary<string, object?>
-                    {
-                        ["sessionId"] = sid,
-                        ["scrolled"] = false,
-                        ["detail"] = pre.Reason ?? "blocked-by-safety-guard",
-                    });
-                }
                 sx = resolved.Value.Point.X;
                 sy = resolved.Value.Point.Y;
                 AnimateAndWait(ctx.Compositor, sid, resolved.Value.Point, resolved.Value.Width, req.Preset, req.Label ?? "scroll");
@@ -402,6 +481,14 @@ public sealed class RpcRouter
 
         router.Register("drag", (req, sid, _) =>
         {
+            if (ctx.Coordinator.Takeover.State().Paused)
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["sessionId"] = sid, ["dragged"] = false, ["detail"] = "paused-by-human" });
+            }
+            if (req.Mode == "physical")
+            {
+                return RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["sessionId"] = sid, ["dragged"] = false, ["detail"] = "blocked-physical-mode-disabled" });
+            }
             var from = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.FromX, req.FromY, req.FromRef);
             var to = ResolveTarget(ctx.UiaBridge, sid, req.AppName, req.WindowId, req.ToX, req.ToY, req.ToRef);
             if (from == null || to == null) return RpcResponse.Failure(req.Id, "Missing drag from/to coordinates or refs");
@@ -516,7 +603,7 @@ public sealed class RpcRouter
         router.Register("launch_app", (req, _, _) =>
         {
             if (string.IsNullOrWhiteSpace(req.AppName)) return RpcResponse.Failure(req.Id, "Missing appName");
-            var res = ctx.UiaBridge.LaunchApp(req.AppName, req.Activate ?? true);
+            var res = ctx.UiaBridge.LaunchApp(req.AppName, req.Activate ?? false);
             return res.Launched
                 ? RpcResponse.Success(req.Id, new Dictionary<string, object?> { ["launched"] = true, ["appName"] = req.AppName })
                 : RpcResponse.Failure(req.Id, res.Reason ?? $"Failed to launch {req.AppName}");
@@ -558,7 +645,7 @@ public sealed class RpcRouter
         router.Register("press_key", (req, sid, _) =>
         {
             if (string.IsNullOrWhiteSpace(req.Key)) return RpcResponse.Failure(req.Id, "Missing key");
-            var res = ctx.UiaBridge.PressKey(req.Key, req.Modifiers ?? new List<string>(), sid);
+            var res = ctx.UiaBridge.PressKey(req.Key, req.Modifiers ?? new List<string>(), sid, req.AppName, req.WindowId);
             var payload = new Dictionary<string, object?> { ["pressed"] = res.Pressed };
             if (res.Reason != null) payload["reason"] = res.Reason;
             return RpcResponse.Success(req.Id, payload);
@@ -706,15 +793,17 @@ public sealed class RpcRouter
                             ok = true;
                             detail = $"hovered ({(int)r.Value.Point.X},{(int)r.Value.Point.Y})";
                         }
-                        else { ok = false; detail = "missing coords/ref"; }
+                        else { ok = false; detail = ResolveRefFailureDetail(ctx.RefStore, step.Ref, sid, app, wid); }
                         break;
                     }
                     case "click":
                     {
+                        if (ctx.Coordinator.Takeover.State().Paused) { ok = false; detail = "paused-by-human"; break; }
+                        if (step.Mode == "physical") { ok = false; detail = "blocked-physical-mode-disabled"; break; }
                         var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
-                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "click");
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "click", requireTargetAppWhenNoRef: true);
                             if (!pre.Allowed)
                             {
                                 ok = false;
@@ -730,15 +819,17 @@ public sealed class RpcRouter
                                 detail = c.Method;
                             }
                         }
-                        else { ok = false; detail = "missing coords/ref"; }
+                        else { ok = false; detail = ResolveRefFailureDetail(ctx.RefStore, step.Ref, sid, app, wid); }
                         break;
                     }
                     case "double_click":
                     {
+                        if (ctx.Coordinator.Takeover.State().Paused) { ok = false; detail = "paused-by-human"; break; }
+                        if (step.Mode == "physical") { ok = false; detail = "blocked-physical-mode-disabled"; break; }
                         var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
-                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "double_click");
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "double_click", requireTargetAppWhenNoRef: true);
                             if (!pre.Allowed)
                             {
                                 ok = false;
@@ -754,15 +845,17 @@ public sealed class RpcRouter
                                 detail = c.Method;
                             }
                         }
-                        else { ok = false; detail = "missing coords/ref"; }
+                        else { ok = false; detail = ResolveRefFailureDetail(ctx.RefStore, step.Ref, sid, app, wid); }
                         break;
                     }
                     case "right_click":
                     {
+                        if (ctx.Coordinator.Takeover.State().Paused) { ok = false; detail = "paused-by-human"; break; }
+                        if (step.Mode == "physical") { ok = false; detail = "blocked-physical-mode-disabled"; break; }
                         var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
                         if (r != null)
                         {
-                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "right_click");
+                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "right_click", requireTargetAppWhenNoRef: true);
                             if (!pre.Allowed)
                             {
                                 ok = false;
@@ -778,26 +871,40 @@ public sealed class RpcRouter
                                 detail = c.Method;
                             }
                         }
-                        else { ok = false; detail = "missing coords/ref"; }
+                        else { ok = false; detail = ResolveRefFailureDetail(ctx.RefStore, step.Ref, sid, app, wid); }
                         break;
                     }
                     case "scroll":
                     {
                         var dx = step.Dx ?? 0;
                         var dy = step.Dy ?? 0;
-                        if (dx == 0 && dy == 0) { ok = false; detail = "missing dx/dy"; break; }
+                        if (dx == 0 && dy == 0 && string.IsNullOrWhiteSpace(step.Ref)) { ok = false; detail = "missing dx/dy"; break; }
+                        if (ctx.Coordinator.Takeover.State().Paused) { ok = false; detail = "paused-by-human"; break; }
+                        if (step.Mode == "physical") { ok = false; detail = "blocked-physical-mode-disabled"; break; }
                         double? sx = step.X;
                         double? sy = step.Y;
                         var r = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.X, step.Y, step.Ref);
+                        if (!string.IsNullOrWhiteSpace(step.Ref) && r == null)
+                        {
+                            ok = false;
+                            detail = ResolveRefFailureDetail(ctx.RefStore, step.Ref, sid, app, wid);
+                            break;
+                        }
+                        var pre = ctx.UiaBridge.PreflightTargetAllowed(
+                            sid, app, step.Ref, wid,
+                            r?.Point.X ?? step.X ?? 0.0,
+                            r?.Point.Y ?? step.Y ?? 0.0,
+                            "scroll",
+                            requireTargetAppWhenNoRef: true
+                        );
+                        if (!pre.Allowed)
+                        {
+                            ok = false;
+                            detail = pre.Reason ?? "blocked-by-safety-guard";
+                            break;
+                        }
                         if (r != null)
                         {
-                            var pre = ctx.UiaBridge.PreflightTargetAllowed(sid, app, step.Ref, wid, r.Value.Point.X, r.Value.Point.Y, "scroll");
-                            if (!pre.Allowed)
-                            {
-                                ok = false;
-                                detail = pre.Reason ?? "blocked-by-safety-guard";
-                                break;
-                            }
                             sx = r.Value.Point.X;
                             sy = r.Value.Point.Y;
                             AnimateAndWait(ctx.Compositor, sid, r.Value.Point, r.Value.Width, step.Preset, step.Label ?? "scroll");
@@ -810,6 +917,8 @@ public sealed class RpcRouter
                     }
                     case "drag":
                     {
+                        if (ctx.Coordinator.Takeover.State().Paused) { ok = false; detail = "paused-by-human"; break; }
+                        if (step.Mode == "physical") { ok = false; detail = "blocked-physical-mode-disabled"; break; }
                         var from = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.FromX, step.FromY, step.FromRef);
                         var to = ResolveTarget(ctx.UiaBridge, sid, app, wid, step.ToX, step.ToY, step.ToRef);
                         if (from != null && to != null)
@@ -844,7 +953,7 @@ public sealed class RpcRouter
                     case "key":
                         if (!string.IsNullOrWhiteSpace(step.Key))
                         {
-                            var k = ctx.UiaBridge.PressKey(step.Key, step.Modifiers ?? new List<string>(), sid);
+                            var k = ctx.UiaBridge.PressKey(step.Key, step.Modifiers ?? new List<string>(), sid, app, wid);
                             ok = k.Pressed;
                             detail = k.Pressed ? $"key {step.Key}" : (k.Reason ?? "key failed");
                         }

@@ -269,6 +269,85 @@ public sealed class RefStore
         }
     }
 
+    public string DiagnoseMiss(
+        string reference,
+        string sessionId,
+        string? appName = null,
+        string? windowId = null,
+        double? nowMono = null
+    )
+    {
+        var now = nowMono ?? MonoNow();
+        var normWid = NormalizeWindowId(windowId);
+        string? normAppKey = null;
+        if (!string.IsNullOrWhiteSpace(appName))
+        {
+            var k = NormalizeAppKey(appName);
+            if (k.Length > 0) normAppKey = k;
+        }
+
+        lock (_lock)
+        {
+            EvictExpiredLocked(now);
+
+            // 1. Check same session + same app in a different windowId
+            if (normAppKey != null && normWid != null)
+            {
+                foreach (var entry in _entriesByScope.Values)
+                {
+                    if (entry.SessionId == sessionId &&
+                        entry.AppKey == normAppKey &&
+                        !string.Equals(entry.WindowId, normWid, StringComparison.Ordinal) &&
+                        entry.Targets.ContainsKey(reference))
+                    {
+                        return "window-mismatch";
+                    }
+                }
+            }
+
+            // 2. Check another session (matching appKey if appName was provided); never leak sessionIds or titles
+            foreach (var entry in _entriesByScope.Values)
+            {
+                if (entry.SessionId == sessionId) continue;
+                if (normAppKey != null && entry.AppKey != normAppKey) continue;
+                if (entry.Targets.ContainsKey(reference))
+                {
+                    return "session-mismatch";
+                }
+            }
+
+            // 3. Check whether the target scope exists at all (stale-ref vs invalid-ref)
+            if (normAppKey != null)
+            {
+                if (normWid != null)
+                {
+                    var exactKey = ScopeKey(sessionId, normAppKey, normWid);
+                    if (_entriesByScope.ContainsKey(exactKey))
+                    {
+                        return "stale-ref";
+                    }
+                }
+                else
+                {
+                    var baseKey = ScopeKey(sessionId, normAppKey, null);
+                    if (_entriesByScope.ContainsKey(baseKey) ||
+                        _latestWindowBySessionApp.ContainsKey(SessionAppKey(sessionId, normAppKey)))
+                    {
+                        return "stale-ref";
+                    }
+                }
+                return "invalid-ref";
+            }
+
+            if (_latestScopeBySession.TryGetValue(sessionId, out var latestKey) &&
+                _entriesByScope.ContainsKey(latestKey))
+            {
+                return "stale-ref";
+            }
+            return "invalid-ref";
+        }
+    }
+
     public void ClearSession(string sessionId)
     {
         var prefix = $"{sessionId}::";

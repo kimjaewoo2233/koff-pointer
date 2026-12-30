@@ -204,15 +204,23 @@ When two agents (`coder` and `researcher`) work concurrently on macOS:
 
 ---
 
-## 7. Non-Intrusive macOS Policy & Halt Tokens
+## 7. Cross-Platform Non-Intrusive Policy, Semantic Controls & Self-Healing
 
-On macOS, `koff-pointer` strictly enforces **zero physical cursor movement** and **zero foreground focus/activation stealing**:
+On both **macOS** and **Windows**, `koff-pointer` strictly enforces **zero physical cursor movement** and **zero foreground focus/activation stealing**:
 
-- **No physical pointer/HID fallback**: `mode: "physical"` is disabled (`blocked-physical-mode-disabled`), and global `.cghidEventTap` / `CGWarpMouseCursorPosition` calls are never used.
-- **No foreground activation stealing**: `launch_app` launches apps in the background (`open -g -a`) when `activate` is omitted; passing explicit `activate: true` fails closed (`blocked-foreground-activation`).
+- **No physical pointer/HID fallback**: `mode: "physical"` is disabled (`blocked-physical-mode-disabled`). macOS never calls `.cghidEventTap` / `CGWarpMouseCursorPosition`, and Windows never calls `SetCursorPos` / `SendInput` / `SetForegroundWindow` for action dispatch.
+- **No foreground activation stealing**: `launch_app` launches apps in the background (`open -g -a` on macOS, minimized on Windows) when `activate` is omitted; passing explicit `activate: true` fails closed (`blocked-foreground-activation`).
 - **Explicit target app scoping**: `key`, `type` (without `ref`), and coordinate-based `click` / `double_click` / `right_click` / `scroll` require `appName` (`non-intrusive-unsupported:missing-target-app` when missing).
-- **Fail-closed unsupported actions**: Actions that cannot complete via Accessibility (`AXUIElement`) or PID-targeted keyboard events (`CGEvent.postToPid`), such as `drag` or clicking `@vN` OCR targets, fail closed with `non-intrusive-unsupported:*` instead of falling back to physical mouse/focus hijacking.
-- **Halt tokens (`halted: true`, `retryable: false`)**: `pointer_batch` and MCP error normalization immediately halt on:
+- **Expanded semantic controls (Semantic++)**:
+  - **macOS (`AXBridge`)**: Role-aware action ordering (`AXPopUpButton`/`AXMenuButton`/`AXMenuBarItem`/`AXComboBox` → `AXShowMenu`, `AXSlider`/`AXIncrementor` → `AXIncrement`/`AXDecrement`), attribute fallbacks (`ax-toggle` for checkboxes/switches, `ax-disclose` for disclosure triangles/rows, `ax-select` for tabs/radio buttons/rows), `AXOpen` double-click fallback, `AXScrollToVisible` / `AXScrollArea` page-scroll fallback, and NFC + readback-verified `AXValue` typing.
+  - **Windows (`UiaBridge`)**: Role-aware UIA pattern ordering (`Toggle`, `SelectionItem`, `ExpandCollapse`, `Invoke`, `RangeValue`, `Value`, `Scroll`, `ScrollItem`), PID-filtered `AutomationElement.FromPoint`, non-intrusive `PostMessageW` (`WM_CHAR` / `WM_KEYDOWN` / `WM_KEYUP` / `WM_SYSKEY*`) keyboard fallback, and NFC + readback-verified `ValuePattern` typing.
+  - **Semantic `scroll_into_view`**: Pass `{ action: "scroll", ref: "@eN", dx: 0, dy: 0 }` (non-OCR AX/UIA ref) to scroll an element into view semantically (`ax-scroll-into-view` / `uia-scroll-into-view`).
+- **Local 0-token self-healing & `healingContext`**:
+  - `RefStore` diagnoses misses as `window-mismatch`, `session-mismatch`, `stale-ref`, or `invalid-ref` (without leaking other sessions' IDs or titles).
+  - `pointer_batch` and CLI `batch` run `executeSelfHealingBatch`: steps with explicit `anchor` pre-resolve locally, and a single stale-ref miss triggers one bounded local re-resolution + retry using the cached snapshot (`healedSteps`). On ambiguity or UI drift, the top-3 matches are returned in `healingContext` without blind retries.
+  - **Strict zero-retry halt boundary**: Self-healing never retries on any halt token, and `pointer_batch` / MCP error normalization immediately halt with `halted: true, retryable: false`.
+- **Fail-closed unsupported actions**: Actions that cannot complete non-intrusively (e.g. `drag`, clicking `@vN` OCR targets, or controls without AX/UIA patterns) fail closed with `non-intrusive-unsupported:*`.
+- **Halt tokens (`halted: true`, `retryable: false`)**:
   - `paused-by-human`, `yielded-to-human`
   - `blocked-secure-field`, `blocked-secure-event-input`, `blocked-by-safety-guard*`
   - `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `non-intrusive-unsupported:*`

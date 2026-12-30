@@ -230,6 +230,67 @@ public final class RefStore {
         return nil
     }
 
+    public func diagnoseMiss(
+        for ref: String,
+        sessionId: String,
+        appName: String? = nil,
+        windowId: String? = nil,
+        now: Double = CACurrentMediaTime()
+    ) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        evictExpiredLocked(now: now)
+
+        let normWid = Self.normalizeWindowId(windowId)
+        let normAppKey: String? = appName.flatMap { raw in
+            let k = Self.normalizeAppKey(raw)
+            return k.isEmpty ? nil : k
+        }
+
+        // 1. Check same session + same app in a different windowId
+        if let appKey = normAppKey, let wid = normWid {
+            for entry in entriesByScope.values {
+                if entry.sessionId == sessionId &&
+                   entry.appKey == appKey &&
+                   entry.windowId != wid &&
+                   entry.targets[ref] != nil {
+                    return "window-mismatch"
+                }
+            }
+        }
+
+        // 2. Check another session (matching appKey if appName was provided); never leak sessionIds or titles
+        for entry in entriesByScope.values {
+            guard entry.sessionId != sessionId else { continue }
+            if let appKey = normAppKey, entry.appKey != appKey { continue }
+            if entry.targets[ref] != nil {
+                return "session-mismatch"
+            }
+        }
+
+        // 3. Check whether the target scope exists at all (stale-ref vs invalid-ref)
+        if let appKey = normAppKey {
+            if let wid = normWid {
+                let exactKey = scopeKey(sessionId: sessionId, appKey: appKey, windowId: wid)
+                if entriesByScope[exactKey] != nil {
+                    return "stale-ref"
+                }
+            } else {
+                let baseKey = scopeKey(sessionId: sessionId, appKey: appKey, windowId: nil)
+                if entriesByScope[baseKey] != nil ||
+                   latestWindowBySessionApp[sessionAppKey(sessionId: sessionId, appKey: appKey)] != nil {
+                    return "stale-ref"
+                }
+            }
+            return "invalid-ref"
+        }
+
+        if let latestKey = latestScopeBySession[sessionId], entriesByScope[latestKey] != nil {
+            return "stale-ref"
+        }
+        return "invalid-ref"
+    }
+
     public func clearSession(_ sessionId: String) {
         let prefix = "\(sessionId)::"
         lock.lock()

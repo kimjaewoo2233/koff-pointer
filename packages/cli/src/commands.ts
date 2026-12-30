@@ -5,9 +5,11 @@ import {
   CursorShapeSchema,
   CursorSkinSchema,
   diffSnapshots,
+  executeSelfHealingBatch,
   KoffPointerClient,
   MotionPresetSchema,
   queryTopKElements,
+  resolveSemanticAnchor,
   resolveSkinPreset,
   SnapshotOptimizer,
   type SnapshotMode,
@@ -431,20 +433,70 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     return true;
   }
   if (sub === 'click') {
-    if (!arg1 || !arg2) throw new Error('Usage: koff-pointer app click <name> <@eN|@vN>');
     const sessionId = args.flag('--session') ?? 'default';
+    const windowId = args.flag('--window-id');
+    const anchorQuery = args.flag('--anchor');
+    const role = args.flag('--role');
+    const interactiveOnly = !args.has('--all');
+
+    if (anchorQuery) {
+      if (!arg1) {
+        throw new Error(
+          'Usage: koff-pointer app click <name> [<@eN|@vN>] [--anchor <query>] [--role <role>] [--window-id <wid>] [--all] [--session <id>]',
+        );
+      }
+      const snap = await client.snapshot(arg1, {
+        sessionId,
+        windowId,
+        interactiveOnly,
+        ocrFallback: false,
+      });
+      const resolved = resolveSemanticAnchor(snap.elements, {
+        query: anchorQuery,
+        ...(role ? { role } : {}),
+        minScore: 6,
+        minMargin: 1.5,
+      });
+      if (!resolved.matched || !resolved.ref) {
+        printJson({
+          clicked: false,
+          reason: resolved.reason,
+          query: anchorQuery,
+          candidates: resolved.candidates,
+        });
+        process.exitCode = 1;
+        return true;
+      }
+      printJson(
+        await client.click({
+          sessionId,
+          appName: arg1,
+          windowId,
+          ref: resolved.ref,
+          label: anchorQuery.slice(0, 40),
+        }),
+      );
+      return true;
+    }
+
+    if (!arg1 || !arg2) {
+      throw new Error(
+        'Usage: koff-pointer app click <name> <@eN|@vN> [--window-id <wid>] [--all] [--session <id>]',
+      );
+    }
     await client.snapshot(arg1, {
       sessionId,
-      interactiveOnly: true,
+      windowId,
+      interactiveOnly,
       ocrFallback: arg2.startsWith('@v'),
     });
-    printJson(await client.click({ sessionId, appName: arg1, ref: arg2, label: arg2 }));
+    printJson(await client.click({ sessionId, appName: arg1, windowId, ref: arg2, label: arg2 }));
     return true;
   }
   return false;
 };
 
-export const handleBatch: CliCommandHandler = async (args, { client }) => {
+export const handleBatch: CliCommandHandler = async (args, { client, optimizer }) => {
   const sessionId = args.flag('--session') ?? 'default';
   const appName = args.flag('--app');
   const windowId = args.flag('--window-id');
@@ -452,7 +504,7 @@ export const handleBatch: CliCommandHandler = async (args, { client }) => {
   const stepsRaw = args.flag('--steps');
   if (!stepsRaw) {
     throw new Error(
-      "Usage: koff-pointer batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] --steps '<json>'",
+      "Usage: koff-pointer batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] [--no-heal] --steps '<json>'",
     );
   }
   const parsedRaw = JSON.parse(stepsRaw);
@@ -461,12 +513,13 @@ export const handleBatch: CliCommandHandler = async (args, { client }) => {
   }
   const actions = parsedRaw.map((step) => BatchActionSchema.parse(step));
   printJson(
-    await client.batch({
+    await executeSelfHealingBatch(client, optimizer, {
       sessionId,
       appName,
       windowId,
       waitMs: waitMsFlag ? Number(waitMsFlag) : undefined,
       actions,
+      autoHeal: !args.has('--no-heal'),
     }),
   );
   return true;

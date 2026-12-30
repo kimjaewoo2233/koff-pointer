@@ -1107,4 +1107,77 @@ final class KoffPointerCoreTests: XCTestCase {
             XCTAssertNil(batchDragResp.data?["afterSnapshot"])
         }
     }
+
+    func testRefStoreDiagnoseMissWindowSessionStaleAndInvalid() {
+        let store = RefStore(ttlSec: 60.0, maxSessions: 8)
+        let b = BoundsDTO(x: 10, y: 20, width: 50, height: 30)
+
+        // No scopes exist -> invalid-ref
+        XCTAssertEqual(store.diagnoseMiss(for: "@e99", sessionId: "s1", appName: "Chrome", windowId: "w1", now: 100), "invalid-ref")
+
+        // Populate s1/Chrome#w1 with @v1 and s2/Chrome#w2 with @v2
+        store.mergeOcrEntries(sessionId: "s1", appName: "Chrome", ocrEntries: ["@v1": b], windowId: "w1", now: 100)
+        store.mergeOcrEntries(sessionId: "s2", appName: "Chrome", ocrEntries: ["@v2": b], windowId: "w2", now: 100)
+
+        // Same session + same app, different windowId has @v1 -> window-mismatch
+        XCTAssertEqual(store.diagnoseMiss(for: "@v1", sessionId: "s1", appName: "Chrome", windowId: "w2", now: 101), "window-mismatch")
+        // Other session has @v2 -> session-mismatch (must not leak sessionId)
+        let sessMiss = store.diagnoseMiss(for: "@v2", sessionId: "s1", appName: "Chrome", windowId: "w1", now: 101)
+        XCTAssertEqual(sessMiss, "session-mismatch")
+        XCTAssertFalse(sessMiss.contains("s2"))
+        // Requested scope exists without @v99 -> stale-ref
+        XCTAssertEqual(store.diagnoseMiss(for: "@v99", sessionId: "s1", appName: "Chrome", windowId: "w1", now: 101), "stale-ref")
+        // Uncached app -> invalid-ref
+        XCTAssertEqual(store.diagnoseMiss(for: "@v99", sessionId: "s1", appName: "UnseenApp", windowId: nil, now: 101), "invalid-ref")
+    }
+
+    func testAXBridgeSemanticActionOrderAndScrollIntoViewContracts() {
+        XCTAssertEqual(
+            AXBridge.semanticActionOrder(forRole: "AXPopUpButton"),
+            [kAXPressAction as String, kAXShowMenuAction as String, kAXPickAction as String, kAXConfirmAction as String]
+        )
+        XCTAssertEqual(
+            AXBridge.semanticActionOrder(forRole: "AXMenuButton"),
+            [kAXPressAction as String, kAXShowMenuAction as String, kAXPickAction as String, kAXConfirmAction as String]
+        )
+        XCTAssertEqual(
+            AXBridge.semanticActionOrder(forRole: "AXMenuItem"),
+            [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
+        )
+        XCTAssertEqual(
+            AXBridge.semanticActionOrder(forRole: "AXSlider"),
+            [kAXPressAction as String, kAXIncrementAction as String, kAXConfirmAction as String]
+        )
+        XCTAssertEqual(
+            AXBridge.semanticActionOrder(forRole: "AXButton"),
+            [kAXPressAction as String, kAXConfirmAction as String, kAXPickAction as String]
+        )
+
+        let (_, _, refStore, _, ax, _) = makeTestBridgeContext()
+        refStore.mergeOcrEntries(
+            sessionId: "s1",
+            appName: "CanvasApp",
+            ocrEntries: ["@v1": BoundsDTO(x: 20, y: 20, width: 50, height: 20)],
+            setLatest: true
+        )
+
+        // dx=0, dy=0 with nil ref and valid app -> missing-scroll-delta (or app-not-running if missing)
+        let missingAppScroll = ax.performScroll(sessionId: "s1", appName: nil, x: 10, y: 10, ref: nil, dx: 0, dy: 0)
+        XCTAssertFalse(missingAppScroll.ok)
+        XCTAssertEqual(missingAppScroll.detail, "non-intrusive-unsupported:missing-target-app")
+
+        // dx=0, dy=0 with OCR ref -> non-intrusive-unsupported:ocr-target
+        let ocrScrollIntoView = ax.performScroll(sessionId: "s1", appName: nil, x: nil, y: nil, ref: "@v1", dx: 0, dy: 0)
+        XCTAssertFalse(ocrScrollIntoView.ok)
+        XCTAssertEqual(ocrScrollIntoView.detail, "non-intrusive-unsupported:ocr-target")
+
+        // dx=0, dy=0 with unknown ref in populated scope -> stale-ref; in empty session -> invalid-ref
+        let staleRefScroll = ax.performScroll(sessionId: "s1", appName: nil, x: nil, y: nil, ref: "@e99", dx: 0, dy: 0)
+        XCTAssertFalse(staleRefScroll.ok)
+        XCTAssertEqual(staleRefScroll.detail, "stale-ref")
+
+        let badRefScroll = ax.performScroll(sessionId: "s-empty", appName: nil, x: nil, y: nil, ref: "@e99", dx: 0, dy: 0)
+        XCTAssertFalse(badRefScroll.ok)
+        XCTAssertEqual(badRefScroll.detail, "invalid-ref")
+    }
 }

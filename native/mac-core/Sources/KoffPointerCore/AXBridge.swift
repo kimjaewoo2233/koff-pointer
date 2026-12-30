@@ -176,8 +176,9 @@ private struct AxRefClickStrategy: ClickStrategy {
         guard case .ax(let el) = bridge.refStore.target(for: ref, sessionId: request.sessionId, appName: request.appName, windowId: request.windowId) else {
             return nil // Skip AX press for .ocr targets
         }
-        guard bridge.pressElementWalkingParents(el) else { return nil }
-        return ClickExecutionOutcome(clicked: true, method: "ax-ref")
+        let outcome = bridge.performSemanticClick(el, defaultMethod: "ax-ref")
+        guard outcome.clicked else { return nil }
+        return ClickExecutionOutcome(clicked: true, method: outcome.method)
     }
 }
 
@@ -197,8 +198,9 @@ private struct AxPositionClickStrategy: ClickStrategy {
             }
         }
         guard let pid = targetPid, pid > 0 else { return nil }
-        guard bridge.pressElementAtPosition(x: request.x, y: request.y, pid: pid) else { return nil }
-        return ClickExecutionOutcome(clicked: true, method: "ax-position")
+        let outcome = bridge.pressElementAtPosition(x: request.x, y: request.y, pid: pid)
+        guard outcome.clicked else { return nil }
+        return ClickExecutionOutcome(clicked: true, method: outcome.method)
     }
 }
 
@@ -280,8 +282,21 @@ public final class AXBridge {
         "AXButton", "AXTextField", "AXTextArea", "AXSearchField", "AXSecureTextField",
         "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXLink",
         "AXMenuItem", "AXSlider", "AXIncrementor", "AXTab", "AXDisclosureTriangle",
-        "AXSegmentedControl"
+        "AXSegmentedControl", "AXMenuButton", "AXMenuBarItem", "AXSwitch", "AXColorWell"
     ]
+
+    public static func semanticActionOrder(forRole role: String) -> [String] {
+        switch role {
+        case "AXPopUpButton", "AXMenuButton", "AXMenuBarItem", "AXComboBox":
+            return [kAXPressAction as String, kAXShowMenuAction as String, kAXPickAction as String, kAXConfirmAction as String]
+        case "AXMenuItem":
+            return [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
+        case "AXSlider", "AXIncrementor":
+            return [kAXPressAction as String, kAXIncrementAction as String, kAXConfirmAction as String]
+        default:
+            return [kAXPressAction as String, kAXConfirmAction as String, kAXPickAction as String]
+        }
+    }
 
     private let textInputRoles: Set<String> = [
         "AXTextField", "AXSearchField", "AXTextArea", "AXComboBox", "AXSecureTextField"
@@ -911,11 +926,86 @@ public final class AXBridge {
         return nil
     }
 
-    func pressElementAtPosition(x: Double, y: Double, pid: pid_t) -> Bool {
+    func pressElementAtPosition(x: Double, y: Double, pid: pid_t) -> (clicked: Bool, method: String) {
         guard let el = elementAtPosition(x: x, y: y, pid: pid) else {
-            return false
+            return (false, "")
         }
-        return pressElementWalkingParents(el)
+        return performSemanticClick(el, defaultMethod: "ax-position")
+    }
+
+    private func parentElement(of el: AXUIElement) -> AXUIElement? {
+        var parentRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success else {
+            return nil
+        }
+        return Self.castAXElement(parentRef)
+    }
+
+    private func isAttrSettable(_ el: AXUIElement, _ attr: String) -> Bool {
+        var settable: DarwinBoolean = false
+        return AXUIElementIsAttributeSettable(el, attr as CFString, &settable) == .success && settable.boolValue
+    }
+
+    func performSemanticClick(_ startEl: AXUIElement, defaultMethod: String) -> (clicked: Bool, method: String) {
+        _ = AXUIElementPerformAction(startEl, "AXScrollToVisible" as CFString)
+
+        var current: AXUIElement? = startEl
+        for _ in 0..<4 {
+            guard let el = current else { break }
+            let role = stringAttr(el, kAXRoleAttribute)
+            let actions = Self.semanticActionOrder(forRole: role)
+            for act in actions {
+                if AXUIElementPerformAction(el, act as CFString) == .success {
+                    if act == (kAXShowMenuAction as String) {
+                        return (true, "ax-show-menu")
+                    }
+                    if act == (kAXIncrementAction as String) {
+                        return (true, "ax-increment")
+                    }
+                    return (true, defaultMethod)
+                }
+            }
+            current = parentElement(of: el)
+        }
+
+        // Attribute-level non-intrusive semantic fallbacks (walk startEl + 2 parents)
+        current = startEl
+        for _ in 0..<3 {
+            guard let el = current else { break }
+            let role = stringAttr(el, kAXRoleAttribute)
+
+            if (role == "AXCheckBox" || role == "AXSwitch") && isAttrSettable(el, kAXValueAttribute) {
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
+                   let num = valRef as? NSNumber {
+                    let next = num.intValue == 0 ? 1 : 0
+                    if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
+                        return (true, "ax-toggle")
+                    }
+                }
+            }
+
+            if (role == "AXDisclosureTriangle" || role == "AXRow") && isAttrSettable(el, kAXDisclosingAttribute) {
+                var valRef: CFTypeRef?
+                let currentBool = (AXUIElementCopyAttributeValue(el, kAXDisclosingAttribute as CFString, &valRef) == .success)
+                    ? ((valRef as? Bool) ?? false)
+                    : false
+                let nextVal: CFBoolean = currentBool ? kCFBooleanFalse : kCFBooleanTrue
+                if AXUIElementSetAttributeValue(el, kAXDisclosingAttribute as CFString, nextVal) == .success {
+                    return (true, "ax-disclose")
+                }
+            }
+
+            if (role == "AXTab" || role == "AXRadioButton" || role == "AXRow") && isAttrSettable(el, kAXSelectedAttribute) {
+                if AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+                    return (true, "ax-select")
+                }
+            }
+
+            current = parentElement(of: el)
+        }
+
+        return (false, "")
     }
 
     private func performActionWalkingParents(_ startEl: AXUIElement, actions: [String]) -> Bool {
@@ -927,13 +1017,7 @@ public final class AXBridge {
                     return true
                 }
             }
-            var parentRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(el, kAXParentAttribute as CFString, &parentRef) == .success,
-               let p = Self.castAXElement(parentRef) {
-                current = p
-            } else {
-                break
-            }
+            current = parentElement(of: el)
         }
         return false
     }
@@ -943,7 +1027,7 @@ public final class AXBridge {
     }
 
     private func confirmElementWalkingParents(_ startEl: AXUIElement) -> Bool {
-        performActionWalkingParents(startEl, actions: [kAXConfirmAction as String])
+        performActionWalkingParents(startEl, actions: [kAXConfirmAction as String, "AXOpen"])
     }
 
     private func showMenuWalkingParents(_ startEl: AXUIElement) -> Bool {
@@ -1240,6 +1324,71 @@ public final class AXBridge {
         return false
     }
 
+    private func stepRangeElement(_ el: AXUIElement, dx: Double, dy: Double) -> Bool {
+        let delta = abs(dy) >= abs(dx) ? dy : dx
+        guard delta != 0.0 else { return false }
+        let positive = delta > 0.0
+
+        if isAttrSettable(el, kAXValueAttribute) {
+            var valRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
+               let num = valRef as? NSNumber {
+                var minVal: Double? = nil
+                var maxVal: Double? = nil
+                var minRef: CFTypeRef?
+                var maxRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXMinValueAttribute as CFString, &minRef) == .success,
+                   let mn = minRef as? NSNumber {
+                    minVal = mn.doubleValue
+                }
+                if AXUIElementCopyAttributeValue(el, kAXMaxValueAttribute as CFString, &maxRef) == .success,
+                   let mx = maxRef as? NSNumber {
+                    maxVal = mx.doubleValue
+                }
+                let rangeStep: Double
+                if let mn = minVal, let mx = maxVal, mx > mn {
+                    rangeStep = max(0.01, (mx - mn) * 0.05)
+                } else {
+                    rangeStep = 1.0
+                }
+                var nextVal = num.doubleValue + (positive ? rangeStep : -rangeStep)
+                if let mn = minVal { nextVal = max(mn, nextVal) }
+                if let mx = maxVal { nextVal = min(mx, nextVal) }
+                if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: nextVal)) == .success {
+                    return true
+                }
+            }
+        }
+
+        let act = positive ? (kAXIncrementAction as String) : (kAXDecrementAction as String)
+        return AXUIElementPerformAction(el, act as CFString) == .success
+    }
+
+    private func tryScrollAreaPageAction(from anchor: AXUIElement, dx: Double, dy: Double) -> Bool {
+        var current: AXUIElement? = anchor
+        for _ in 0..<6 {
+            guard let el = current else { break }
+            if stringAttr(el, kAXRoleAttribute) == "AXScrollArea" {
+                var didScroll = false
+                if dy != 0.0 {
+                    let vAct = dy < 0.0 ? "AXScrollDownByPage" : "AXScrollUpByPage"
+                    if AXUIElementPerformAction(el, vAct as CFString) == .success {
+                        didScroll = true
+                    }
+                }
+                if dx != 0.0 {
+                    let hAct = dx > 0.0 ? "AXScrollRightByPage" : "AXScrollLeftByPage"
+                    if AXUIElementPerformAction(el, hAct as CFString) == .success {
+                        didScroll = true
+                    }
+                }
+                if didScroll { return true }
+            }
+            current = parentElement(of: el)
+        }
+        return false
+    }
+
     private func axScroll(
         sessionId: String,
         appName: String?,
@@ -1250,7 +1399,7 @@ public final class AXBridge {
         targetPid: pid_t?,
         dx: Double,
         dy: Double
-    ) -> Bool {
+    ) -> (ok: Bool, method: String) {
         var anchor: AXUIElement? = nil
         if let ref = ref,
            case .ax(let el) = refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) {
@@ -1260,7 +1409,14 @@ public final class AXBridge {
         } else if let pid = targetPid {
             anchor = resolveScrollWindow(pid: pid, windowId: windowId)
         }
-        guard let root = anchor else { return false }
+        guard let root = anchor else { return (false, "") }
+
+        let rootRole = stringAttr(root, kAXRoleAttribute)
+        if rootRole == "AXSlider" || rootRole == "AXIncrementor" {
+            if stepRangeElement(root, dx: dx, dy: dy) {
+                return (true, "ax-range-step")
+            }
+        }
 
         var anyScrolled = false
         if dy != 0.0, let vBar = findScrollBar(from: root, vertical: true) {
@@ -1273,7 +1429,14 @@ public final class AXBridge {
                 anyScrolled = true
             }
         }
-        return anyScrolled
+        if anyScrolled {
+            return (true, "ax-scroll")
+        }
+
+        if tryScrollAreaPageAction(from: root, dx: dx, dy: dy) {
+            return (true, "ax-scroll")
+        }
+        return (false, "")
     }
 
     public func performScroll(
@@ -1322,22 +1485,74 @@ public final class AXBridge {
             targetPid = targetApp.processIdentifier
         }
 
+        var resolvedAxEl: AXUIElement? = nil
         if let ref = ref {
             guard let target = refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) else {
-                return (false, "invalid-ref")
+                return (false, refStore.diagnoseMiss(for: ref, sessionId: sessionId, appName: appName, windowId: windowId))
             }
             if target.isOcr {
                 return (false, "non-intrusive-unsupported:ocr-target")
+            }
+            if case .ax(let el) = target {
+                resolvedAxEl = el
             }
         } else if let pid = targetPid, !validateWindowIfProvided(pid: pid, windowId: windowId) {
             return (false, "window-not-found")
         }
 
+        // Semantic scroll_into_view when dx == 0 && dy == 0 with an AX ref
         if dx == 0.0 && dy == 0.0 {
-            return (false, "missing-scroll-delta")
+            guard let el = resolvedAxEl else {
+                return (false, "missing-scroll-delta")
+            }
+            let targetDesc = ref ?? appName ?? ""
+            if AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success {
+                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll-into-view")
+                return (true, "ax-scroll-into-view")
+            }
+            var pid = targetPid
+            if pid == nil {
+                var elPid: pid_t = 0
+                if AXUIElementGetPid(el, &elPid) == .success && elPid > 0 {
+                    pid = elPid
+                }
+            }
+            if let elBounds = boundsAttr(el),
+               let p = pid,
+               let winEl = resolveScrollWindow(pid: p, windowId: windowId),
+               let winBounds = boundsAttr(winEl) {
+                let winRect = CGRect(x: winBounds.x, y: winBounds.y, width: winBounds.width, height: winBounds.height)
+                let elRect = CGRect(x: elBounds.x, y: elBounds.y, width: elBounds.width, height: elBounds.height)
+                if winRect.contains(elRect) || winRect.intersects(elRect) {
+                    safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-already-visible")
+                    return (true, "ax-already-visible")
+                }
+                let elCenterY = elRect.midY
+                let winCenterY = winRect.midY
+                let elCenterX = elRect.midX
+                let winCenterX = winRect.midX
+                let needDy = winCenterY - elCenterY
+                let needDx = winCenterX - elCenterX
+                let fallback = axScroll(
+                    sessionId: sessionId,
+                    appName: appName,
+                    windowId: windowId,
+                    x: x,
+                    y: y,
+                    ref: ref,
+                    targetPid: pid,
+                    dx: needDx,
+                    dy: needDy
+                )
+                if fallback.ok {
+                    safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll-into-view")
+                    return (true, "ax-scroll-into-view")
+                }
+            }
+            return (false, "non-intrusive-unsupported:scroll-into-view")
         }
 
-        if axScroll(
+        let scrollRes = axScroll(
             sessionId: sessionId,
             appName: appName,
             windowId: windowId,
@@ -1347,10 +1562,11 @@ public final class AXBridge {
             targetPid: targetPid,
             dx: dx,
             dy: dy
-        ) {
+        )
+        if scrollRes.ok {
             let targetDesc = ref ?? appName ?? "(\(Int(x ?? 0)),\(Int(y ?? 0)))"
-            safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll")
-            return (true, "ax-scroll")
+            safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: scrollRes.method)
+            return (true, scrollRes.method)
         }
 
         if coordinator.takeover.state().humanActive {
@@ -1556,7 +1772,7 @@ public final class AXBridge {
 
         if let r = ref {
             guard let target = refStore.target(for: r, sessionId: sessionId, appName: appName, windowId: windowId) else {
-                return (false, "invalid-ref")
+                return (false, refStore.diagnoseMiss(for: r, sessionId: sessionId, appName: appName, windowId: windowId))
             }
             switch target {
             case .ocr:
@@ -1599,11 +1815,23 @@ public final class AXBridge {
         )
         if !secCheck.allowed { return (false, secCheck.reason) }
 
-        // Tier 1: direct AXValue write
+        let normalizedText = text.precomposedStringWithCanonicalMapping
+
+        // Tier 1: direct AXValue write with readback verification
         if let el = resolvedEl,
-           AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, text as CFString) == .success {
-            safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "ax-value", typedCharCount: text.count)
-            return (true, nil)
+           AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, normalizedText as CFString) == .success {
+            let role = stringAttr(el, kAXRoleAttribute)
+            var verified = true
+            if !isElSecure && !normalizedText.isEmpty && textInputRoles.contains(role) {
+                let readback = stringAttr(el, kAXValueAttribute).precomposedStringWithCanonicalMapping
+                if readback.isEmpty || (readback != normalizedText && !readback.contains(normalizedText)) {
+                    verified = false
+                }
+            }
+            if verified {
+                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "ax-value", typedCharCount: normalizedText.count)
+                return (true, nil)
+            }
         }
 
         // Tier 2: PID-scoped non-intrusive keyboard events (no focus/activation theft)
@@ -1612,7 +1840,7 @@ public final class AXBridge {
         }
 
         guard let src = CGEventSource(stateID: .privateState) else { return (false, "no-event-source") }
-        let utf16 = Array(text.utf16)
+        let utf16 = Array(normalizedText.utf16)
         let chunkSize = 16
         var offset = 0
         while offset < utf16.count {

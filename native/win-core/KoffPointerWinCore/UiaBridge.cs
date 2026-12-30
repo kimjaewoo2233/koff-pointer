@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -70,93 +72,43 @@ public static class KeyboardKeyMap
 }
 
 /// <summary>
-/// Windows UI Automation (UIA) bridge with zero-cursor semantic actions,
-/// bounded BFS + viewport-prioritized snapshots, and Win32 SendInput fallbacks.
+/// Windows UI Automation (UIA) bridge enforcing strict non-intrusive execution:
+/// zero physical cursor movement, zero foreground focus stealing, rich UIA semantic
+/// patterns, bounded BFS + viewport-prioritized snapshots, and HWND PostMessageW fallbacks.
 /// </summary>
 public sealed class UiaBridge
 {
-    private const uint INPUT_MOUSE = 0;
-    private const uint INPUT_KEYBOARD = 1;
-    private const uint MOUSEEVENTF_MOVE = 0x0001;
-    private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
-    private const uint MOUSEEVENTF_LEFTUP = 0x0004;
-    private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
-    private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
-    private const uint MOUSEEVENTF_WHEEL = 0x0800;
-    private const uint MOUSEEVENTF_HWHEEL = 0x1000;
-    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
-    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
-    private const uint KEYEVENTF_KEYUP = 0x0002;
-    private const uint KEYEVENTF_UNICODE = 0x0004;
-    private const int SM_XVIRTUALSCREEN = 76;
-    private const int SM_YVIRTUALSCREEN = 77;
-    private const int SM_CXVIRTUALSCREEN = 78;
-    private const int SM_CYVIRTUALSCREEN = 79;
+    private const uint WM_KEYDOWN = 0x0100;
+    private const uint WM_KEYUP = 0x0101;
+    private const uint WM_CHAR = 0x0102;
+    private const uint WM_SYSKEYDOWN = 0x0104;
+    private const uint WM_SYSKEYUP = 0x0105;
+    private const uint MAPVK_VK_TO_VSC = 0;
     private const double WheelDeltaPerStep = 120.0;
     private const double PixelsPerWheelNotch = 40.0;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct POINT { public int X; public int Y; }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct INPUT
-    {
-        public uint Type;
-        public InputUnion U;
-    }
-
-    [StructLayout(LayoutKind.Explicit)]
-    private struct InputUnion
-    {
-        [FieldOffset(0)] public MOUSEINPUT Mi;
-        [FieldOffset(0)] public KEYBDINPUT Ki;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct MOUSEINPUT
-    {
-        public int Dx;
-        public int Dy;
-        public uint MouseData;
-        public uint DwFlags;
-        public uint Time;
-        public IntPtr DwExtraInfo;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KEYBDINPUT
-    {
-        public ushort WVk;
-        public ushort WScan;
-        public uint DwFlags;
-        public uint Time;
-        public IntPtr DwExtraInfo;
-    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
-    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
-    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
-    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
     private static readonly HashSet<string> InteractiveRoles = new(StringComparer.OrdinalIgnoreCase)
     {
         "button", "textfield", "searchfield", "securetextfield", "textarea",
         "checkbox", "radiobutton", "popupbutton", "combobox", "link",
         "menuitem", "slider", "incrementor", "tab", "disclosuretriangle", "segmentedcontrol",
+        "menubutton", "menubaritem", "switch", "colorwell",
     };
 
     private static readonly HashSet<string> TextInputRoles = new(StringComparer.OrdinalIgnoreCase)
@@ -169,6 +121,7 @@ public sealed class UiaBridge
     private readonly RefStore _refStore;
     private readonly WindowsOcrBridge _ocrBridge;
     private readonly Func<bool> _focusedPasswordProbe;
+    private readonly Func<string, (int Pid, IntPtr Hwnd)?>? _targetAppResolver;
     private readonly SemaphoreSlim _waitForSemaphore = new(8, 8);
 
     public UiaBridge(
@@ -176,7 +129,8 @@ public sealed class UiaBridge
         SafetyGuard? safetyGuard = null,
         RefStore? refStore = null,
         WindowsOcrBridge? ocrBridge = null,
-        Func<bool>? focusedPasswordProbe = null
+        Func<bool>? focusedPasswordProbe = null,
+        Func<string, (int Pid, IntPtr Hwnd)?>? targetAppResolver = null
     )
     {
         _coordinator = coordinator ?? SessionCoordinator.Shared;
@@ -184,6 +138,29 @@ public sealed class UiaBridge
         _refStore = refStore ?? new RefStore();
         _ocrBridge = ocrBridge ?? new WindowsOcrBridge();
         _focusedPasswordProbe = focusedPasswordProbe ?? DefaultFocusedPasswordProbe;
+        _targetAppResolver = targetAppResolver;
+    }
+
+    public static IReadOnlyList<string> SemanticPatternOrder(string role) =>
+        (role ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "checkbox" or "switch" => new[] { "Toggle", "Invoke", "SelectionItem", "ExpandCollapse" },
+            "tab" or "radiobutton" => new[] { "SelectionItem", "Invoke", "Toggle", "ExpandCollapse" },
+            "combobox" or "popupbutton" or "menubutton" or "menubaritem" or "disclosuretriangle" => new[] { "ExpandCollapse", "Invoke", "SelectionItem", "Toggle" },
+            "slider" or "incrementor" => new[] { "RangeValue", "Invoke", "Toggle", "SelectionItem" },
+            _ => new[] { "Invoke", "Toggle", "SelectionItem", "ExpandCollapse" },
+        };
+
+    public static (IntPtr DownLParam, IntPtr UpLParam) BuildKeyMessageLParams(ushort vk, uint scanCode, bool isSysKey)
+    {
+        uint down = 1u | ((scanCode & 0xFFu) << 16);
+        uint up = 1u | ((scanCode & 0xFFu) << 16) | (1u << 30) | (1u << 31);
+        if (isSysKey)
+        {
+            down |= 1u << 29;
+            up |= 1u << 29;
+        }
+        return (new IntPtr(unchecked((int)down)), new IntPtr(unchecked((int)up)));
     }
 
     private static bool DefaultFocusedPasswordProbe()
@@ -305,8 +282,9 @@ public sealed class UiaBridge
         return apps.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
     }
 
-    public (bool Launched, string? Reason) LaunchApp(string name, bool activate = true)
+    public (bool Launched, string? Reason) LaunchApp(string name, bool activate = false)
     {
+        if (activate) return (false, "blocked-foreground-activation");
         var safety = _safetyGuard.CheckAppQueryAllowed(name, "launch_app");
         if (!safety.Allowed) return (false, safety.Reason);
 
@@ -316,7 +294,7 @@ public sealed class UiaBridge
             {
                 FileName = name,
                 UseShellExecute = true,
-                WindowStyle = activate ? ProcessWindowStyle.Normal : ProcessWindowStyle.Minimized,
+                WindowStyle = ProcessWindowStyle.Minimized,
             };
             Process.Start(psi);
             return (true, null);
@@ -325,6 +303,51 @@ public sealed class UiaBridge
         {
             return (false, ex.Message);
         }
+    }
+
+    private (int Pid, IntPtr Hwnd)? ResolveTargetApp(string? appName, string? windowId = null)
+    {
+        if (string.IsNullOrWhiteSpace(appName)) return null;
+        if (_targetAppResolver != null)
+        {
+            var injected = _targetAppResolver(appName);
+            if (injected == null) return null;
+            if (!string.IsNullOrWhiteSpace(windowId))
+            {
+                if (!TryParseWindowHandle(windowId, out var parsed) ||
+                    (injected.Value.Hwnd != IntPtr.Zero && parsed != injected.Value.Hwnd))
+                {
+                    return null;
+                }
+                return (injected.Value.Pid, parsed);
+            }
+            return injected;
+        }
+
+        var trimmedWid = windowId?.Trim();
+        if (!string.IsNullOrEmpty(trimmedWid))
+        {
+            if (!TryParseWindowHandle(trimmedWid, out var parsedHwnd) || !IsWindow(parsedHwnd))
+            {
+                return null;
+            }
+            GetWindowThreadProcessId(parsedHwnd, out var ownerPid);
+            if (ownerPid == 0) return null;
+            var matchingPids = new HashSet<int>(ResolveMatchingPids(appName));
+            if (!matchingPids.Contains((int)ownerPid)) return null;
+            return ((int)ownerPid, parsedHwnd);
+        }
+
+        using var proc = ResolveTargetProcess(appName);
+        if (proc == null) return null;
+        return (proc.Id, proc.MainWindowHandle);
+    }
+
+    private HashSet<int> ResolveTargetPidSet(string appName, int fallbackPid)
+    {
+        var set = new HashSet<int>(ResolveMatchingPids(appName));
+        if (fallbackPid > 0) set.Add(fallbackPid);
+        return set;
     }
 
     private static Process? ResolveTargetProcess(string? appName)
@@ -382,6 +405,7 @@ public sealed class UiaBridge
             if (ct == ControlType.Hyperlink) return "link";
             if (ct == ControlType.Slider) return "slider";
             if (ct == ControlType.Spinner) return "incrementor";
+            if (ct == ControlType.SplitButton) return "menubutton";
             if (ct == ControlType.Text) return "statictext";
             return ct.ProgrammaticName.Replace("ControlType.", "").ToLowerInvariant();
         }
@@ -413,13 +437,55 @@ public sealed class UiaBridge
         {
             if (el.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp)
             {
-                return vp.Current.Value ?? string.Empty;
+                var v = vp.Current.Value ?? string.Empty;
+                if (v.Length > 0) return v;
             }
         }
-        catch
+        catch { }
+        try
         {
-            // ignore
+            if (el.TryGetCurrentPattern(TogglePattern.Pattern, out var tog) && tog is TogglePattern tp)
+            {
+                return tp.Current.ToggleState switch
+                {
+                    ToggleState.On => "on",
+                    ToggleState.Off => "off",
+                    ToggleState.Indeterminate => "indeterminate",
+                    _ => string.Empty,
+                };
+            }
         }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out var rng) && rng is RangeValuePattern rvp)
+            {
+                return rvp.Current.Value.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sel) && sel is SelectionItemPattern sip)
+            {
+                return sip.Current.IsSelected ? "selected" : string.Empty;
+            }
+        }
+        catch { }
+        try
+        {
+            if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ecp)
+            {
+                return ecp.Current.ExpandCollapseState switch
+                {
+                    ExpandCollapseState.Expanded => "expanded",
+                    ExpandCollapseState.Collapsed => "collapsed",
+                    ExpandCollapseState.PartiallyExpanded => "partial",
+                    _ => string.Empty,
+                };
+            }
+        }
+        catch { }
         return string.Empty;
     }
 
@@ -731,13 +797,30 @@ public sealed class UiaBridge
         string? windowId,
         double x,
         double y,
-        string action
+        string action,
+        bool requireTargetAppWhenNoRef = false
     )
     {
+        if (_coordinator.Takeover.State().Paused)
+        {
+            return SafetyCheckResult.Denied("paused-by-human");
+        }
         if (!string.IsNullOrWhiteSpace(appName))
         {
             var appCheck = _safetyGuard.CheckAppQueryAllowed(appName, action);
             if (!appCheck.Allowed) return appCheck;
+
+            var target = ResolveTargetApp(appName);
+            if (target == null)
+            {
+                return SafetyCheckResult.Denied("app-not-running");
+            }
+            var pidCheck = _safetyGuard.CheckPidAllowed(target.Value.Pid, action);
+            if (!pidCheck.Allowed) return pidCheck;
+        }
+        else if (requireTargetAppWhenNoRef && string.IsNullOrWhiteSpace(reference))
+        {
+            return SafetyCheckResult.Denied("non-intrusive-unsupported:missing-target-app");
         }
         if (!string.IsNullOrWhiteSpace(reference) &&
             _refStore.GetTarget(reference, sessionId, appName, windowId) is CachedTarget.Uia uiaTarget)
@@ -765,34 +848,114 @@ public sealed class UiaBridge
         return SafetyCheckResult.Ok;
     }
 
-    private static bool TrySemanticInvoke(AutomationElement el)
+    private static AutomationElement? ElementAtPointForPids(double x, double y, HashSet<int> allowedPids)
     {
+        try
+        {
+            var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+            if (el == null) return null;
+            if (allowedPids.Count > 0 && !allowedPids.Contains(el.Current.ProcessId))
+            {
+                return null;
+            }
+            return el;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool IsWindowForegroundForPid(int pid)
+    {
+        if (pid <= 0) return false;
+        var fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero) return false;
+        GetWindowThreadProcessId(fg, out var fgPid);
+        return (int)fgPid == pid;
+    }
+
+    private static IntPtr ResolveElementHwnd(AutomationElement? el, IntPtr fallbackHwnd)
+    {
+        if (el != null)
+        {
+            var current = el;
+            var walker = TreeWalker.ControlViewWalker;
+            for (var i = 0; i < 6 && current != null; i++)
+            {
+                try
+                {
+                    var native = current.Current.NativeWindowHandle;
+                    if (native != 0) return new IntPtr(native);
+                    current = walker.GetParent(current);
+                }
+                catch
+                {
+                    break;
+                }
+            }
+        }
+        return fallbackHwnd;
+    }
+
+    private static (bool Clicked, string Method) TrySemanticInvoke(AutomationElement el, string defaultMethod)
+    {
+        try
+        {
+            if (el.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var sipObj) && sipObj is ScrollItemPattern sip)
+            {
+                sip.ScrollIntoView();
+            }
+        }
+        catch { }
+
         var current = el;
         var walker = TreeWalker.ControlViewWalker;
         for (var i = 0; i < 4 && current != null; i++)
         {
             try
             {
-                if (current.TryGetCurrentPattern(InvokePattern.Pattern, out var inv) && inv is InvokePattern ip)
+                var isPwd = false;
+                try { isPwd = current.Current.IsPassword; } catch { }
+                var role = MapRole(current, isPwd);
+                foreach (var patName in SemanticPatternOrder(role))
                 {
-                    ip.Invoke();
-                    return true;
-                }
-                if (current.TryGetCurrentPattern(TogglePattern.Pattern, out var tog) && tog is TogglePattern tp)
-                {
-                    tp.Toggle();
-                    return true;
-                }
-                if (current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sel) && sel is SelectionItemPattern sp)
-                {
-                    sp.Select();
-                    return true;
-                }
-                if (current.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ep)
-                {
-                    if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ep.Expand();
-                    else ep.Collapse();
-                    return true;
+                    switch (patName)
+                    {
+                        case "Invoke":
+                            if (current.TryGetCurrentPattern(InvokePattern.Pattern, out var inv) && inv is InvokePattern ip)
+                            {
+                                ip.Invoke();
+                                return (true, defaultMethod);
+                            }
+                            break;
+                        case "Toggle":
+                            if (current.TryGetCurrentPattern(TogglePattern.Pattern, out var tog) && tog is TogglePattern tp)
+                            {
+                                tp.Toggle();
+                                return (true, "uia-toggle");
+                            }
+                            break;
+                        case "SelectionItem":
+                            if (current.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var sel) && sel is SelectionItemPattern sp)
+                            {
+                                sp.Select();
+                                return (true, "uia-select");
+                            }
+                            break;
+                        case "ExpandCollapse":
+                            if (current.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ep)
+                            {
+                                if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                                {
+                                    ep.Expand();
+                                    return (true, "uia-expand");
+                                }
+                                ep.Collapse();
+                                return (true, "uia-collapse");
+                            }
+                            break;
+                    }
                 }
                 current = walker.GetParent(current);
             }
@@ -801,7 +964,7 @@ public sealed class UiaBridge
                 break;
             }
         }
-        return false;
+        return (false, string.Empty);
     }
 
     public ClickExecutionOutcome PerformClick(
@@ -818,129 +981,366 @@ public sealed class UiaBridge
         {
             return new ClickExecutionOutcome(false, "paused-by-human");
         }
+        if (mode == "physical")
+        {
+            return new ClickExecutionOutcome(false, "blocked-physical-mode-disabled");
+        }
         if (!string.IsNullOrWhiteSpace(appName))
         {
             var s = _safetyGuard.CheckAppQueryAllowed(appName, "click");
             if (!s.Allowed) return new ClickExecutionOutcome(false, s.Reason ?? "blocked-by-safety-guard");
         }
 
-        if (reference != null && _refStore.GetTarget(reference, sessionId, appName, windowId) is CachedTarget.Uia uiaTarget)
+        var ptCheck = CheckPointAllowed(x, y, "click");
+        if (!ptCheck.Allowed) return new ClickExecutionOutcome(false, ptCheck.Reason ?? "blocked-by-safety-guard");
+
+        var trimmedApp = appName?.Trim() ?? string.Empty;
+        (int Pid, IntPtr Hwnd)? resolvedApp = null;
+        if (trimmedApp.Length > 0)
         {
-            var s = _safetyGuard.CheckElementAllowed(uiaTarget.Element, "click");
-            if (!s.Allowed) return new ClickExecutionOutcome(false, s.Reason ?? "blocked-by-safety-guard");
-
-            if (mode != "physical")
+            resolvedApp = ResolveTargetApp(trimmedApp, windowId);
+            if (resolvedApp == null)
             {
-                var isPwd = false;
-                string role = "";
-                try
-                {
-                    isPwd = uiaTarget.Element.Current.IsPassword;
-                    role = MapRole(uiaTarget.Element, isPwd);
-                }
-                catch { }
+                var appExists = ResolveTargetApp(trimmedApp) != null;
+                return new ClickExecutionOutcome(false, appExists ? "window-not-found" : "app-not-running");
+            }
+            var pidCheck = _safetyGuard.CheckPidAllowed(resolvedApp.Value.Pid, "click");
+            if (!pidCheck.Allowed) return new ClickExecutionOutcome(false, pidCheck.Reason ?? "blocked-by-safety-guard");
+        }
+        else if (reference == null)
+        {
+            return new ClickExecutionOutcome(false, "non-intrusive-unsupported:missing-target-app");
+        }
 
-                if (TextInputRoles.Contains(role) || isPwd)
+        AutomationElement? targetEl = null;
+        var defaultMethod = "uia-ref";
+        var focusMethod = "uia-focus";
+        if (reference != null)
+        {
+            var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
+            if (cached == null)
+            {
+                return new ClickExecutionOutcome(false, _refStore.DiagnoseMiss(reference, sessionId, appName, windowId));
+            }
+            if (cached is CachedTarget.Ocr)
+            {
+                return new ClickExecutionOutcome(false, "non-intrusive-unsupported:ocr-target");
+            }
+            if (cached is CachedTarget.Uia uiaTarget)
+            {
+                targetEl = uiaTarget.Element;
+            }
+        }
+        else if (resolvedApp != null)
+        {
+            defaultMethod = "uia-position";
+            focusMethod = "uia-focus-position";
+            var allowedPids = ResolveTargetPidSet(trimmedApp, resolvedApp.Value.Pid);
+            targetEl = ElementAtPointForPids(x, y, allowedPids);
+        }
+
+        if (targetEl != null)
+        {
+            var elCheck = _safetyGuard.CheckElementAllowed(targetEl, "click");
+            if (!elCheck.Allowed) return new ClickExecutionOutcome(false, elCheck.Reason ?? "blocked-by-safety-guard");
+
+            var isPwd = false;
+            var elPid = resolvedApp?.Pid ?? 0;
+            string role = "";
+            try
+            {
+                isPwd = targetEl.Current.IsPassword;
+                if (elPid == 0) elPid = targetEl.Current.ProcessId;
+                role = MapRole(targetEl, isPwd);
+            }
+            catch { }
+
+            if (TextInputRoles.Contains(role) || isPwd)
+            {
+                var sec = _safetyGuard.CheckSecureInputAllowed(isPwd, "focus", sessionId);
+                if (!sec.Allowed) return new ClickExecutionOutcome(false, sec.Reason ?? "blocked-secure-field");
+
+                if (IsWindowForegroundForPid(elPid))
                 {
-                    var sec = _safetyGuard.CheckSecureInputAllowed(isPwd, "focus", sessionId);
-                    if (!sec.Allowed) return new ClickExecutionOutcome(false, sec.Reason ?? "blocked-secure-field");
                     try
                     {
-                        uiaTarget.Element.SetFocus();
-                        _safetyGuard.RecordAudit("click", sessionId, reference, "uia-focus");
-                        return new ClickExecutionOutcome(true, "uia-focus");
+                        targetEl.SetFocus();
+                        _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", focusMethod);
+                        return new ClickExecutionOutcome(true, focusMethod);
                     }
                     catch { }
                 }
-
-                if (TrySemanticInvoke(uiaTarget.Element))
+                else
                 {
-                    _safetyGuard.RecordAudit("click", sessionId, reference, "uia-ref");
-                    return new ClickExecutionOutcome(true, "uia-ref");
+                    try
+                    {
+                        if (targetEl.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp && !vp.Current.IsReadOnly)
+                        {
+                            _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-value-ready");
+                            return new ClickExecutionOutcome(true, "uia-value-ready");
+                        }
+                    }
+                    catch { }
                 }
+            }
+
+            var inv = TrySemanticInvoke(targetEl, defaultMethod);
+            if (inv.Clicked)
+            {
+                _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", inv.Method);
+                return new ClickExecutionOutcome(true, inv.Method);
             }
         }
 
-        var ptRes = CheckPointAllowed(x, y, "click");
-        if (!ptRes.Allowed) return new ClickExecutionOutcome(false, ptRes.Reason ?? "blocked-by-safety-guard");
-        if (mode != "physical" && _coordinator.Takeover.State().HumanActive)
+        if (_coordinator.Takeover.State().HumanActive)
         {
             return new ClickExecutionOutcome(false, "yielded-to-human");
         }
-
-        return SendMouseClick((int)Math.Round(x), (int)Math.Round(y), rightButton: false, doubleClick: false, mode == "physical", sessionId, reference);
+        _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "non-intrusive-unsupported:click");
+        return new ClickExecutionOutcome(false, "non-intrusive-unsupported:click");
     }
 
     public ClickExecutionOutcome PerformDoubleClick(string sessionId, string? appName, double x, double y, string? reference, string? mode, string? windowId = null)
     {
         if (_coordinator.Takeover.State().Paused) return new ClickExecutionOutcome(false, "paused-by-human");
-        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, x, y, "double_click");
+        if (mode == "physical") return new ClickExecutionOutcome(false, "blocked-physical-mode-disabled");
+        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, x, y, "double_click", requireTargetAppWhenNoRef: true);
         if (!pre.Allowed) return new ClickExecutionOutcome(false, pre.Reason ?? "blocked-by-safety-guard");
-        if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return new ClickExecutionOutcome(false, "yielded-to-human");
-        return SendMouseClick((int)Math.Round(x), (int)Math.Round(y), rightButton: false, doubleClick: true, mode == "physical", sessionId, reference);
+
+        AutomationElement? targetEl = null;
+        var trimmedApp = appName?.Trim() ?? string.Empty;
+        if (reference != null)
+        {
+            var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
+            if (cached == null) return new ClickExecutionOutcome(false, _refStore.DiagnoseMiss(reference, sessionId, appName, windowId));
+            if (cached is CachedTarget.Ocr) return new ClickExecutionOutcome(false, "non-intrusive-unsupported:ocr-target");
+            if (cached is CachedTarget.Uia uiaTarget) targetEl = uiaTarget.Element;
+        }
+        else if (trimmedApp.Length > 0)
+        {
+            var appInfo = ResolveTargetApp(trimmedApp, windowId);
+            if (appInfo == null) return new ClickExecutionOutcome(false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
+            targetEl = ElementAtPointForPids(x, y, ResolveTargetPidSet(trimmedApp, appInfo.Value.Pid));
+        }
+
+        if (targetEl != null)
+        {
+            var current = targetEl;
+            var walker = TreeWalker.ControlViewWalker;
+            for (var i = 0; i < 4 && current != null; i++)
+            {
+                try
+                {
+                    if (current.TryGetCurrentPattern(InvokePattern.Pattern, out var inv) && inv is InvokePattern ip)
+                    {
+                        ip.Invoke();
+                        _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-invoke");
+                        return new ClickExecutionOutcome(true, "uia-invoke");
+                    }
+                    if (current.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ep)
+                    {
+                        if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ep.Expand();
+                        else ep.Collapse();
+                        _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-expand");
+                        return new ClickExecutionOutcome(true, "uia-expand");
+                    }
+                    current = walker.GetParent(current);
+                }
+                catch { break; }
+            }
+        }
+
+        if (_coordinator.Takeover.State().HumanActive) return new ClickExecutionOutcome(false, "yielded-to-human");
+        _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "non-intrusive-unsupported:double_click");
+        return new ClickExecutionOutcome(false, "non-intrusive-unsupported:double_click");
     }
 
     public ClickExecutionOutcome PerformRightClick(string sessionId, string? appName, double x, double y, string? reference, string? mode, string? windowId = null)
     {
         if (_coordinator.Takeover.State().Paused) return new ClickExecutionOutcome(false, "paused-by-human");
-        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, x, y, "right_click");
+        if (mode == "physical") return new ClickExecutionOutcome(false, "blocked-physical-mode-disabled");
+        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, x, y, "right_click", requireTargetAppWhenNoRef: true);
         if (!pre.Allowed) return new ClickExecutionOutcome(false, pre.Reason ?? "blocked-by-safety-guard");
-        if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return new ClickExecutionOutcome(false, "yielded-to-human");
-        return SendMouseClick((int)Math.Round(x), (int)Math.Round(y), rightButton: true, doubleClick: false, mode == "physical", sessionId, reference);
+
+        AutomationElement? targetEl = null;
+        var trimmedApp = appName?.Trim() ?? string.Empty;
+        if (reference != null)
+        {
+            var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
+            if (cached == null) return new ClickExecutionOutcome(false, _refStore.DiagnoseMiss(reference, sessionId, appName, windowId));
+            if (cached is CachedTarget.Ocr) return new ClickExecutionOutcome(false, "non-intrusive-unsupported:ocr-target");
+            if (cached is CachedTarget.Uia uiaTarget) targetEl = uiaTarget.Element;
+        }
+        else if (trimmedApp.Length > 0)
+        {
+            var appInfo = ResolveTargetApp(trimmedApp, windowId);
+            if (appInfo == null) return new ClickExecutionOutcome(false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
+            targetEl = ElementAtPointForPids(x, y, ResolveTargetPidSet(trimmedApp, appInfo.Value.Pid));
+        }
+
+        if (targetEl != null)
+        {
+            var current = targetEl;
+            var walker = TreeWalker.ControlViewWalker;
+            for (var i = 0; i < 4 && current != null; i++)
+            {
+                try
+                {
+                    if (current.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ep)
+                    {
+                        if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ep.Expand();
+                        else ep.Collapse();
+                        _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-expand");
+                        return new ClickExecutionOutcome(true, "uia-expand");
+                    }
+                    current = walker.GetParent(current);
+                }
+                catch { break; }
+            }
+        }
+
+        if (_coordinator.Takeover.State().HumanActive) return new ClickExecutionOutcome(false, "yielded-to-human");
+        _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", "non-intrusive-unsupported:right_click");
+        return new ClickExecutionOutcome(false, "non-intrusive-unsupported:right_click");
     }
 
-    private ClickExecutionOutcome SendMouseClick(
-        int x,
-        int y,
-        bool rightButton,
-        bool doubleClick,
-        bool physical,
-        string sessionId,
-        string? reference
-    )
+    private static bool TryStepRangeValue(AutomationElement el, double dx, double dy)
     {
-        if (!_coordinator.FocusGuard.TryEnter(sessionId))
-        {
-            return new ClickExecutionOutcome(false, "focus-locked-by-other-session");
-        }
-        GetCursorPos(out var saved);
-        _coordinator.Takeover.BeginSyntheticInput();
+        var delta = Math.Abs(dy) >= Math.Abs(dx) ? dy : dx;
+        if (delta == 0.0) return false;
         try
         {
-            SetCursorPos(x, y);
-            var downFlag = rightButton ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-            var upFlag = rightButton ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
-            var clicks = doubleClick ? 2 : 1;
-            for (var i = 0; i < clicks; i++)
+            if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out var pat) && pat is RangeValuePattern rvp && !rvp.Current.IsReadOnly)
             {
-                var inputs = new[]
+                var min = rvp.Current.Minimum;
+                var max = rvp.Current.Maximum;
+                var step = rvp.Current.SmallChange;
+                if (!double.IsFinite(step) || step <= 0.0)
                 {
-                    new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = downFlag } } },
-                    new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = upFlag } } },
-                };
-                SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
-                if (i == 0 && doubleClick) Thread.Sleep(35);
-            }
-            if (!physical)
-            {
-                Thread.Sleep(4);
-                SetCursorPos(saved.X, saved.Y);
+                    step = (max > min) ? Math.Max(0.01, (max - min) * 0.05) : 1.0;
+                }
+                var next = rvp.Current.Value + (delta > 0 ? step : -step);
+                if (double.IsFinite(min)) next = Math.Max(min, next);
+                if (double.IsFinite(max)) next = Math.Min(max, next);
+                rvp.SetValue(next);
+                return true;
             }
         }
-        finally
+        catch { }
+        return false;
+    }
+
+    private static ScrollPattern? FindScrollPattern(AutomationElement anchor)
+    {
+        var current = anchor;
+        var walker = TreeWalker.ControlViewWalker;
+        for (var i = 0; i < 8 && current != null; i++)
         {
-            _coordinator.Takeover.EndSyntheticInput();
-            _coordinator.FocusGuard.Exit(sessionId);
+            try
+            {
+                if (current.TryGetCurrentPattern(ScrollPattern.Pattern, out var pat) && pat is ScrollPattern sp)
+                {
+                    if (sp.Current.VerticallyScrollable || sp.Current.HorizontallyScrollable)
+                    {
+                        return sp;
+                    }
+                }
+                current = walker.GetParent(current);
+            }
+            catch { break; }
         }
 
-        var method = physical ? "physical" : "sendinput-restored";
-        _safetyGuard.RecordAudit(
-            doubleClick ? "double_click" : rightButton ? "right_click" : "click",
-            sessionId,
-            reference ?? $"({x},{y})",
-            method
-        );
-        return new ClickExecutionOutcome(true, method);
+        // Bounded BFS with cycle guard inside anchor (max 250 visited, depth 10)
+        var queue = new Queue<(AutomationElement El, int Depth)>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        seen.Add(BuildElementVisitKey(anchor));
+        queue.Enqueue((anchor, 0));
+        var visited = 0;
+        while (queue.Count > 0 && visited < 250)
+        {
+            var (el, depth) = queue.Dequeue();
+            visited++;
+            try
+            {
+                if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out var pat) && pat is ScrollPattern sp)
+                {
+                    if (sp.Current.VerticallyScrollable || sp.Current.HorizontallyScrollable)
+                    {
+                        return sp;
+                    }
+                }
+                if (depth < 10)
+                {
+                    var child = walker.GetFirstChild(el);
+                    while (child != null)
+                    {
+                        var key = BuildElementVisitKey(child);
+                        if (seen.Add(key))
+                        {
+                            queue.Enqueue((child, depth + 1));
+                        }
+                        child = walker.GetNextSibling(child);
+                    }
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static bool ApplyUiaScroll(ScrollPattern sp, double dx, double dy)
+    {
+        var didScroll = false;
+        try
+        {
+            var canV = dy != 0.0 && sp.Current.VerticallyScrollable;
+            var canH = dx != 0.0 && sp.Current.HorizontallyScrollable;
+            if (canV || canH)
+            {
+                var nextH = sp.Current.HorizontalScrollPercent;
+                var nextV = sp.Current.VerticalScrollPercent;
+                if (canH && nextH >= 0)
+                {
+                    var stepH = Math.Max(2.0, Math.Min(50.0, Math.Abs(dx) / 6.0));
+                    nextH = Math.Max(0.0, Math.Min(100.0, nextH + (dx > 0 ? stepH : -stepH)));
+                }
+                if (canV && nextV >= 0)
+                {
+                    var stepV = Math.Max(2.0, Math.Min(50.0, Math.Abs(dy) / 6.0));
+                    // dy < 0 scrolls down -> vertical scroll percent increases
+                    nextV = Math.Max(0.0, Math.Min(100.0, nextV + (dy < 0 ? stepV : -stepV)));
+                }
+                try
+                {
+                    sp.SetScrollPercent(
+                        canH && nextH >= 0 ? nextH : ScrollPattern.NoScroll,
+                        canV && nextV >= 0 ? nextV : ScrollPattern.NoScroll
+                    );
+                    didScroll = true;
+                }
+                catch
+                {
+                    if (canV)
+                    {
+                        var vAmt = Math.Abs(dy) >= 240.0
+                            ? (dy < 0 ? ScrollAmount.LargeIncrement : ScrollAmount.LargeDecrement)
+                            : (dy < 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement);
+                        sp.ScrollVertical(vAmt);
+                        didScroll = true;
+                    }
+                    if (canH)
+                    {
+                        var hAmt = Math.Abs(dx) >= 240.0
+                            ? (dx > 0 ? ScrollAmount.LargeIncrement : ScrollAmount.LargeDecrement)
+                            : (dx > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement);
+                        sp.ScrollHorizontal(hAmt);
+                        didScroll = true;
+                    }
+                }
+            }
+        }
+        catch { }
+        return didScroll;
     }
 
     public (bool Ok, string Detail) PerformScroll(
@@ -957,75 +1357,104 @@ public sealed class UiaBridge
     )
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+        if (mode == "physical") return (false, "blocked-physical-mode-disabled");
         if (!string.IsNullOrWhiteSpace(appName))
         {
             var s = _safetyGuard.CheckAppQueryAllowed(appName, "scroll");
             if (!s.Allowed) return (false, s.Reason ?? "blocked-by-safety-guard");
         }
-        if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return (false, "yielded-to-human");
-
-        GetCursorPos(out var saved);
-        var movedCursor = x.HasValue && y.HasValue;
-        var tx = movedCursor ? (int)Math.Round(x!.Value) : saved.X;
-        var ty = movedCursor ? (int)Math.Round(y!.Value) : saved.Y;
-        var pre = PreflightTargetAllowed(sessionId, appName, reference, windowId, tx, ty, "scroll");
-        if (!pre.Allowed) return (false, pre.Reason ?? "blocked-by-safety-guard");
-
-        if (!_coordinator.FocusGuard.TryEnter(sessionId))
+        if (x.HasValue && y.HasValue)
         {
-            return (false, "focus-locked-by-other-session");
+            var ptCheck = CheckPointAllowed(x.Value, y.Value, "scroll");
+            if (!ptCheck.Allowed) return (false, ptCheck.Reason ?? "blocked-by-safety-guard");
         }
 
-        var stepDeltas = ComputeWheelStepDeltas(dx, dy, steps);
-        var totalSteps = stepDeltas.Count;
-
-        _coordinator.Takeover.BeginSyntheticInput();
-        try
+        var trimmedApp = appName?.Trim() ?? string.Empty;
+        if (reference == null && trimmedApp.Length == 0)
         {
-            if (movedCursor)
+            return (false, "non-intrusive-unsupported:missing-target-app");
+        }
+
+        (int Pid, IntPtr Hwnd)? resolvedApp = null;
+        if (trimmedApp.Length > 0)
+        {
+            resolvedApp = ResolveTargetApp(trimmedApp, windowId);
+            if (resolvedApp == null)
             {
-                SetCursorPos(tx, ty);
-                Thread.Sleep(6);
+                return (false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
             }
+            var pidCheck = _safetyGuard.CheckPidAllowed(resolvedApp.Value.Pid, "scroll");
+            if (!pidCheck.Allowed) return (false, pidCheck.Reason ?? "blocked-by-safety-guard");
+        }
 
-            for (var i = 0; i < totalSteps; i++)
+        AutomationElement? anchor = null;
+        if (reference != null)
+        {
+            var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
+            if (cached == null)
             {
-                if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-                var (stepX, stepY) = stepDeltas[i];
+                return (false, _refStore.DiagnoseMiss(reference, sessionId, appName, windowId));
+            }
+            if (cached is CachedTarget.Ocr)
+            {
+                return (false, "non-intrusive-unsupported:ocr-target");
+            }
+            if (cached is CachedTarget.Uia uiaTarget)
+            {
+                var elCheck = _safetyGuard.CheckElementAllowed(uiaTarget.Element, "scroll");
+                if (!elCheck.Allowed) return (false, elCheck.Reason ?? "blocked-by-safety-guard");
+                anchor = uiaTarget.Element;
+            }
+        }
+        else if (resolvedApp != null)
+        {
+            if (x.HasValue && y.HasValue)
+            {
+                anchor = ElementAtPointForPids(x.Value, y.Value, ResolveTargetPidSet(trimmedApp, resolvedApp.Value.Pid));
+            }
+            if (anchor == null && resolvedApp.Value.Hwnd != IntPtr.Zero)
+            {
+                try { anchor = AutomationElement.FromHandle(resolvedApp.Value.Hwnd); } catch { }
+            }
+        }
 
-                if (stepY != 0)
+        // Semantic scroll_into_view when dx == 0 && dy == 0 with a UIA ref
+        if (dx == 0.0 && dy == 0.0)
+        {
+            if (reference == null || anchor == null)
+            {
+                return (false, "missing-scroll-delta");
+            }
+            try
+            {
+                if (anchor.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var sipObj) && sipObj is ScrollItemPattern sip)
                 {
-                    var inp = new[]
-                    {
-                        new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = MOUSEEVENTF_WHEEL, MouseData = unchecked((uint)stepY) } } },
-                    };
-                    SendInput(1, inp, Marshal.SizeOf<INPUT>());
+                    sip.ScrollIntoView();
+                    _safetyGuard.RecordAudit("scroll", sessionId, reference, "uia-scroll-into-view");
+                    return (true, "uia-scroll-into-view");
                 }
-                if (stepX != 0)
-                {
-                    var inp = new[]
-                    {
-                        new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = MOUSEEVENTF_HWHEEL, MouseData = unchecked((uint)stepX) } } },
-                    };
-                    SendInput(1, inp, Marshal.SizeOf<INPUT>());
-                }
-                if (i + 1 < totalSteps) Thread.Sleep(12);
             }
-
-            if (movedCursor && mode != "physical")
-            {
-                Thread.Sleep(4);
-                SetCursorPos(saved.X, saved.Y);
-            }
+            catch { }
+            return (false, "non-intrusive-unsupported:scroll-into-view");
         }
-        finally
+
+        if (anchor != null)
         {
-            _coordinator.Takeover.EndSyntheticInput();
-            _coordinator.FocusGuard.Exit(sessionId);
+            if (TryStepRangeValue(anchor, dx, dy))
+            {
+                _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "uia-range-step");
+                return (true, "uia-range-step");
+            }
+            var sp = FindScrollPattern(anchor);
+            if (sp != null && ApplyUiaScroll(sp, dx, dy))
+            {
+                _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "uia-scroll");
+                return (true, "uia-scroll");
+            }
         }
 
-        _safetyGuard.RecordAudit("scroll", sessionId, reference ?? $"({tx},{ty})", "ok");
-        return (true, $"scrolled ({(int)Math.Round(dx)},{(int)Math.Round(dy)}) in {totalSteps} steps");
+        if (_coordinator.Takeover.State().HumanActive) return (false, "yielded-to-human");
+        return (false, "non-intrusive-unsupported:scroll");
     }
 
     public (bool Ok, string Detail) PerformDrag(
@@ -1039,91 +1468,27 @@ public sealed class UiaBridge
     )
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+        if (mode == "physical") return (false, "blocked-physical-mode-disabled");
         if (!string.IsNullOrWhiteSpace(appName))
         {
             var s = _safetyGuard.CheckAppQueryAllowed(appName, "drag");
             if (!s.Allowed) return (false, s.Reason ?? "blocked-by-safety-guard");
+            var target = ResolveTargetApp(appName, windowId);
+            if (target == null)
+            {
+                return (false, ResolveTargetApp(appName) != null ? "window-not-found" : "app-not-running");
+            }
+            var pidCheck = _safetyGuard.CheckPidAllowed(target.Value.Pid, "drag");
+            if (!pidCheck.Allowed) return (false, pidCheck.Reason ?? "blocked-by-safety-guard");
         }
         var g1 = CheckPointAllowed(fromPt.X, fromPt.Y, "drag-start");
         if (!g1.Allowed) return (false, g1.Reason ?? "blocked-by-safety-guard");
         var g2 = CheckPointAllowed(toPt.X, toPt.Y, "drag-end");
         if (!g2.Allowed) return (false, g2.Reason ?? "blocked-by-safety-guard");
-        if (mode != "physical" && _coordinator.Takeover.State().HumanActive) return (false, "yielded-to-human");
+        if (_coordinator.Takeover.State().HumanActive) return (false, "yielded-to-human");
 
-        if (!_coordinator.FocusGuard.TryEnter(sessionId))
-        {
-            return (false, "focus-locked-by-other-session");
-        }
-
-        GetCursorPos(out var saved);
-        var vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        var vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        var vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        var vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        var totalSteps = Math.Max(6, Math.Min(40, steps));
-        var downSent = false;
-
-        void SendAbsoluteMove(double px, double py)
-        {
-            var (ax, ay) = ToVirtualAbsoluteCoords(px, py, vx, vy, vw, vh);
-            var move = new[]
-            {
-                new INPUT
-                {
-                    Type = INPUT_MOUSE,
-                    U = new InputUnion
-                    {
-                        Mi = new MOUSEINPUT
-                        {
-                            Dx = ax,
-                            Dy = ay,
-                            DwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                        }
-                    }
-                }
-            };
-            SendInput(1, move, Marshal.SizeOf<INPUT>());
-        }
-
-        _coordinator.Takeover.BeginSyntheticInput();
-        try
-        {
-            SendAbsoluteMove(fromPt.X, fromPt.Y);
-            var down = new[] { new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = MOUSEEVENTF_LEFTDOWN } } } };
-            SendInput(1, down, Marshal.SizeOf<INPUT>());
-            downSent = true;
-            Thread.Sleep(18);
-
-            for (var i = 1; i <= totalSteps; i++)
-            {
-                if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-                var t = MotionPhysics.MinimumJerk((double)i / totalSteps);
-                var cx = fromPt.X + (toPt.X - fromPt.X) * t;
-                var cy = fromPt.Y + (toPt.Y - fromPt.Y) * t;
-                var mid = CheckPointAllowed(cx, cy, "drag-mid");
-                if (!mid.Allowed) return (false, mid.Reason ?? "blocked-by-safety-guard");
-                SendAbsoluteMove(cx, cy);
-                Thread.Sleep(8);
-            }
-        }
-        finally
-        {
-            if (downSent)
-            {
-                var up = new[] { new INPUT { Type = INPUT_MOUSE, U = new InputUnion { Mi = new MOUSEINPUT { DwFlags = MOUSEEVENTF_LEFTUP } } } };
-                SendInput(1, up, Marshal.SizeOf<INPUT>());
-            }
-            if (mode != "physical")
-            {
-                Thread.Sleep(4);
-                SetCursorPos(saved.X, saved.Y);
-            }
-            _coordinator.Takeover.EndSyntheticInput();
-            _coordinator.FocusGuard.Exit(sessionId);
-        }
-
-        _safetyGuard.RecordAudit("drag", sessionId, $"({(int)fromPt.X},{(int)fromPt.Y})->({(int)toPt.X},{(int)toPt.Y})", "ok");
-        return (true, $"dragged ({(int)fromPt.X},{(int)fromPt.Y})->({(int)toPt.X},{(int)toPt.Y})");
+        _safetyGuard.RecordAudit("drag", sessionId, $"({(int)fromPt.X},{(int)fromPt.Y})->({(int)toPt.X},{(int)toPt.Y})", "non-intrusive-unsupported:drag");
+        return (false, "non-intrusive-unsupported:drag");
     }
 
     public WaitForOutcome WaitForCondition(
@@ -1237,89 +1602,160 @@ public sealed class UiaBridge
     public (bool Typed, string? Reason) TypeText(string sessionId, string? reference, string text, string? appName = null, string? windowId = null)
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-        if (!string.IsNullOrWhiteSpace(appName))
+        var trimmedApp = appName?.Trim() ?? string.Empty;
+        if (trimmedApp.Length > 0)
         {
-            var s = _safetyGuard.CheckAppQueryAllowed(appName, "type_text");
+            var s = _safetyGuard.CheckAppQueryAllowed(trimmedApp, "type_text");
             if (!s.Allowed) return (false, s.Reason);
         }
 
-        if (reference != null && _refStore.GetTarget(reference, sessionId, appName, windowId) is CachedTarget.Uia uiaTarget)
+        AutomationElement? uiaEl = null;
+        IntPtr targetHwnd = IntPtr.Zero;
+        int targetPid = 0;
+
+        if (reference != null)
         {
-            var appCheck = _safetyGuard.CheckElementAllowed(uiaTarget.Element, "type_text");
-            if (!appCheck.Allowed) return (false, appCheck.Reason);
-
-            var isPwd = false;
-            try { isPwd = uiaTarget.Element.Current.IsPassword; } catch { }
-            var sec = _safetyGuard.CheckSecureInputAllowed(isPwd, "type_text", sessionId);
-            if (!sec.Allowed) return (false, sec.Reason);
-
-            try
+            var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
+            if (cached == null)
             {
-                if (uiaTarget.Element.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp && !vp.Current.IsReadOnly)
-                {
-                    vp.SetValue(text);
-                    _safetyGuard.RecordAudit("type_text", sessionId, reference, "uia-value", text.Length);
-                    return (true, null);
-                }
+                return (false, _refStore.DiagnoseMiss(reference, sessionId, appName, windowId));
             }
-            catch { }
+            if (cached is CachedTarget.Ocr)
+            {
+                return (false, "non-intrusive-unsupported:ocr-target");
+            }
+            if (cached is CachedTarget.Uia uiaTarget)
+            {
+                uiaEl = uiaTarget.Element;
+                var appCheck = _safetyGuard.CheckElementAllowed(uiaEl, "type_text");
+                if (!appCheck.Allowed) return (false, appCheck.Reason);
+
+                var isPwd = false;
+                try
+                {
+                    isPwd = uiaEl.Current.IsPassword;
+                    targetPid = uiaEl.Current.ProcessId;
+                }
+                catch { }
+                var sec = _safetyGuard.CheckSecureInputAllowed(isPwd, "type_text", sessionId);
+                if (!sec.Allowed) return (false, sec.Reason);
+
+                targetHwnd = ResolveElementHwnd(uiaEl, IntPtr.Zero);
+            }
         }
         else
         {
-            var fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero)
+            if (trimmedApp.Length == 0)
             {
-                GetWindowThreadProcessId(fg, out var fgPid);
-                if (fgPid > 0)
-                {
-                    var fgCheck = _safetyGuard.CheckPidAllowed((int)fgPid, "type_text");
-                    if (!fgCheck.Allowed) return (false, fgCheck.Reason);
-                }
+                return (false, "non-intrusive-unsupported:missing-target-app");
             }
+            var resolvedApp = ResolveTargetApp(trimmedApp, windowId);
+            if (resolvedApp == null)
+            {
+                return (false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
+            }
+            targetPid = resolvedApp.Value.Pid;
+            targetHwnd = resolvedApp.Value.Hwnd;
+            var pidCheck = _safetyGuard.CheckPidAllowed(targetPid, "type_text");
+            if (!pidCheck.Allowed) return (false, pidCheck.Reason);
+
             var focusedPwd = _focusedPasswordProbe();
             var sec = _safetyGuard.CheckSecureInputAllowed(focusedPwd, "type_text", sessionId);
             if (!sec.Allowed) return (false, sec.Reason ?? "blocked-secure-field");
         }
 
-        if (!_coordinator.FocusGuard.TryEnter(sessionId))
+        var normalizedText = text.Normalize(NormalizationForm.FormC);
+
+        // Tier 1: direct UIA ValuePattern / RangeValuePattern with readback verification
+        if (uiaEl != null)
         {
-            return (false, "focus-locked-by-other-session");
-        }
-        try
-        {
-            foreach (var ch in text)
+            try
             {
-                if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-                var inputs = new[]
+                if (uiaEl.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp && !vp.Current.IsReadOnly)
                 {
-                    new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = 0, WScan = ch, DwFlags = KEYEVENTF_UNICODE } } },
-                    new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = 0, WScan = ch, DwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } },
-                };
-                SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+                    vp.SetValue(normalizedText);
+                    var verified = true;
+                    var isPwd = false;
+                    try { isPwd = uiaEl.Current.IsPassword; } catch { }
+                    if (!isPwd && normalizedText.Length > 0)
+                    {
+                        var readback = (vp.Current.Value ?? string.Empty).Normalize(NormalizationForm.FormC);
+                        if (readback.Length == 0 || (!string.Equals(readback, normalizedText, StringComparison.Ordinal) && !readback.Contains(normalizedText, StringComparison.Ordinal)))
+                        {
+                            verified = false;
+                        }
+                    }
+                    if (verified)
+                    {
+                        _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "uia-value", normalizedText.Length);
+                        return (true, null);
+                    }
+                }
             }
-        }
-        finally
-        {
-            _coordinator.FocusGuard.Exit(sessionId);
+            catch { }
+
+            try
+            {
+                if (uiaEl.TryGetCurrentPattern(RangeValuePattern.Pattern, out var rpat) &&
+                    rpat is RangeValuePattern rvp &&
+                    !rvp.Current.IsReadOnly &&
+                    double.TryParse(normalizedText, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedNum))
+                {
+                    var clamped = Math.Max(rvp.Current.Minimum, Math.Min(rvp.Current.Maximum, parsedNum));
+                    rvp.SetValue(clamped);
+                    _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "uia-range-value", normalizedText.Length);
+                    return (true, null);
+                }
+            }
+            catch { }
         }
 
-        _safetyGuard.RecordAudit("type_text", sessionId, reference ?? "focused", "ok", text.Length);
+        // Tier 2: non-intrusive HWND PostMessageW(WM_CHAR) (zero SendInput, zero focus hijacking)
+        if (targetHwnd == IntPtr.Zero && trimmedApp.Length > 0)
+        {
+            var resolvedApp = ResolveTargetApp(trimmedApp, windowId);
+            if (resolvedApp != null) targetHwnd = resolvedApp.Value.Hwnd;
+        }
+        if (targetHwnd == IntPtr.Zero)
+        {
+            return (false, "non-intrusive-unsupported:type-target-hwnd");
+        }
+
+        foreach (var ch in normalizedText)
+        {
+            if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+            PostMessageW(targetHwnd, WM_CHAR, new IntPtr(ch), IntPtr.Zero);
+        }
+
+        _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "post-message", normalizedText.Length);
         return (true, null);
     }
 
-    public (bool Pressed, string? Reason) PressKey(string key, IReadOnlyList<string> modifiers, string sessionId)
+    public (bool Pressed, string? Reason) PressKey(
+        string key,
+        IReadOnlyList<string> modifiers,
+        string sessionId,
+        string? appName = null,
+        string? windowId = null
+    )
     {
         if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
-        var fg = GetForegroundWindow();
-        if (fg != IntPtr.Zero)
+        var trimmedApp = appName?.Trim() ?? string.Empty;
+        if (trimmedApp.Length == 0)
         {
-            GetWindowThreadProcessId(fg, out var fgPid);
-            if (fgPid > 0)
-            {
-                var fgCheck = _safetyGuard.CheckPidAllowed((int)fgPid, "press_key");
-                if (!fgCheck.Allowed) return (false, fgCheck.Reason);
-            }
+            return (false, "non-intrusive-unsupported:missing-target-app");
         }
+        var queryCheck = _safetyGuard.CheckAppQueryAllowed(trimmedApp, "press_key");
+        if (!queryCheck.Allowed) return (false, queryCheck.Reason);
+
+        var resolvedApp = ResolveTargetApp(trimmedApp, windowId);
+        if (resolvedApp == null)
+        {
+            return (false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
+        }
+        var pidCheck = _safetyGuard.CheckPidAllowed(resolvedApp.Value.Pid, "press_key");
+        if (!pidCheck.Allowed) return (false, pidCheck.Reason);
+
         var focusedPwd = _focusedPasswordProbe();
         var sec = _safetyGuard.CheckSecureInputAllowed(focusedPwd, "press_key", sessionId);
         if (!sec.Allowed) return (false, sec.Reason ?? "blocked-secure-field");
@@ -1329,56 +1765,61 @@ public sealed class UiaBridge
             return (false, $"unknown-key:{key}");
         }
 
-        if (!_coordinator.FocusGuard.TryEnter(sessionId))
+        var targetHwnd = resolvedApp.Value.Hwnd;
+        if (targetHwnd == IntPtr.Zero)
         {
-            return (false, "focus-locked-by-other-session");
+            return (false, "non-intrusive-unsupported:key-target-hwnd");
         }
-        try
-        {
-            var modVks = new List<ushort>();
-            foreach (var m in modifiers)
-            {
-                switch (m.Trim().ToLowerInvariant())
-                {
-                    case "ctrl":
-                    case "control":
-                        modVks.Add(0x11);
-                        break;
-                    case "shift":
-                        modVks.Add(0x10);
-                        break;
-                    case "alt":
-                    case "option":
-                        modVks.Add(0x12);
-                        break;
-                    case "win":
-                    case "meta":
-                    case "cmd":
-                    case "command":
-                        modVks.Add(0x5B);
-                        break;
-                }
-            }
 
-            var inputs = new List<INPUT>();
-            foreach (var mv in modVks)
-            {
-                inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = mv } } });
-            }
-            inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = vk } } });
-            inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = vk, DwFlags = KEYEVENTF_KEYUP } } });
-            for (var i = modVks.Count - 1; i >= 0; i--)
-            {
-                inputs.Add(new INPUT { Type = INPUT_KEYBOARD, U = new InputUnion { Ki = new KEYBDINPUT { WVk = modVks[i], DwFlags = KEYEVENTF_KEYUP } } });
-            }
-
-            SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>());
-        }
-        finally
+        var modVks = new List<ushort>();
+        var hasAlt = false;
+        foreach (var m in modifiers)
         {
-            _coordinator.FocusGuard.Exit(sessionId);
+            switch (m.Trim().ToLowerInvariant())
+            {
+                case "ctrl":
+                case "control":
+                    modVks.Add(0x11);
+                    break;
+                case "shift":
+                    modVks.Add(0x10);
+                    break;
+                case "alt":
+                case "option":
+                    modVks.Add(0x12);
+                    hasAlt = true;
+                    break;
+                case "win":
+                case "meta":
+                case "cmd":
+                case "command":
+                    modVks.Add(0x5B);
+                    break;
+            }
         }
-        _safetyGuard.RecordAudit("press_key", sessionId, "", "ok", key: key, modifiers: modifiers);
+
+        foreach (var mv in modVks)
+        {
+            var mScan = MapVirtualKeyW(mv, MAPVK_VK_TO_VSC);
+            var (mDown, _) = BuildKeyMessageLParams(mv, mScan, isSysKey: mv == 0x12);
+            PostMessageW(targetHwnd, mv == 0x12 ? WM_SYSKEYDOWN : WM_KEYDOWN, new IntPtr(mv), mDown);
+        }
+
+        var scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        var (downL, upL) = BuildKeyMessageLParams(vk, scan, isSysKey: hasAlt);
+        PostMessageW(targetHwnd, hasAlt ? WM_SYSKEYDOWN : WM_KEYDOWN, new IntPtr(vk), downL);
+        Thread.Sleep(12);
+        PostMessageW(targetHwnd, hasAlt ? WM_SYSKEYUP : WM_KEYUP, new IntPtr(vk), upL);
+
+        for (var i = modVks.Count - 1; i >= 0; i--)
+        {
+            var mv = modVks[i];
+            var mScan = MapVirtualKeyW(mv, MAPVK_VK_TO_VSC);
+            var (_, mUp) = BuildKeyMessageLParams(mv, mScan, isSysKey: mv == 0x12);
+            PostMessageW(targetHwnd, mv == 0x12 ? WM_SYSKEYUP : WM_KEYUP, new IntPtr(mv), mUp);
+        }
+
+        _safetyGuard.RecordAudit("press_key", sessionId, trimmedApp, "post-message", key: key, modifiers: modifiers);
         return (true, null);
     }
 }
