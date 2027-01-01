@@ -341,6 +341,8 @@ internal static class Program
         AssertTrue(UiaBridge.IsCursorRiskUiaProvider("MSAA Proxy (unmanaged: OLEACC.dll)", "Close", ""), "MSAA Close flagged");
         AssertTrue(UiaBridge.IsCursorRiskUiaProvider("MSAA Proxy", "", "#32768"), "MSAA popup menu flagged");
         AssertTrue(!UiaBridge.IsCursorRiskUiaProvider("Microsoft: WinForms Provider", "btnSave", "Button"), "normal WinForms safe");
+        AssertTrue(UiaBridge.IsCursorRiskUiaProvider(null, "Close", "", ""), "WPF UIA fallback NonClient Close flagged");
+        AssertTrue(!UiaBridge.IsCursorRiskUiaProvider(null, "Close", "Button", "WPF"), "WPF app Close button not flagged");
 
         // PhysicalCursorGuard warp tripwire
         var targetBounds = new BoundsDTO(400, 300, 120, 40);

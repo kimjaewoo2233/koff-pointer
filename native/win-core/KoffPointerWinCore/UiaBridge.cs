@@ -131,31 +131,64 @@ public sealed class UiaBridge
 
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
 
+    private static readonly AutomationProperty? ProviderDescriptionProperty = TryLookupAutomationProperty(30107);
+
+    private static AutomationProperty? TryLookupAutomationProperty(int propertyId)
+    {
+        try
+        {
+            return AutomationProperty.LookupById(propertyId);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Detects legacy MSAA / non-client UIA proxies whose Invoke() synthesizes physical mouse clicks.
     /// </summary>
-    public static bool IsCursorRiskUiaProvider(string? providerDescription, string? automationId, string? className)
+    public static bool IsCursorRiskUiaProvider(
+        string? providerDescription,
+        string? automationId,
+        string? className,
+        string? frameworkId = null
+    )
     {
         var desc = providerDescription ?? string.Empty;
+        var aid = (automationId ?? string.Empty).Trim();
+        var cls = (className ?? string.Empty).Trim();
+        var fw = (frameworkId ?? string.Empty).Trim();
+
+        if (cls == "#32768")
+        {
+            return true;
+        }
         if (desc.IndexOf("NonClient", StringComparison.OrdinalIgnoreCase) >= 0 ||
             desc.IndexOf("non-client", StringComparison.OrdinalIgnoreCase) >= 0)
         {
             return true;
         }
+
+        var isCaptionSystemId =
+            string.Equals(aid, "Minimize", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "Maximize", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "Restore", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "Close", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "SystemMenuBar", StringComparison.OrdinalIgnoreCase);
+
         var isLegacyProxy = desc.IndexOf("MSAA Proxy", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             desc.IndexOf("OLEACC", StringComparison.OrdinalIgnoreCase) >= 0;
-        if (isLegacyProxy)
+        if (isLegacyProxy && isCaptionSystemId)
         {
-            var aid = (automationId ?? string.Empty).Trim();
-            var cls = (className ?? string.Empty).Trim();
-            if (string.Equals(aid, "Minimize", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(aid, "Maximize", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(aid, "Close", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(aid, "SystemMenuBar", StringComparison.OrdinalIgnoreCase) ||
-                cls == "#32768")
-            {
-                return true;
-            }
+            return true;
+        }
+
+        // Fallback when WPF UIAutomationClient omits ProviderDescription (30107):
+        // Windows NonClient Area Provider reports empty FrameworkId and empty ClassName on caption controls.
+        if (string.IsNullOrEmpty(desc) && string.IsNullOrEmpty(fw) && string.IsNullOrEmpty(cls) && isCaptionSystemId)
+        {
+            return true;
         }
         return false;
     }
@@ -216,8 +249,14 @@ public sealed class UiaBridge
     {
         try
         {
+            string? providerDesc = null;
+            if (ProviderDescriptionProperty != null)
+            {
+                var raw = el.GetCurrentPropertyValue(ProviderDescriptionProperty, true);
+                if (raw is string s) providerDesc = s;
+            }
             var cur = el.Current;
-            return IsCursorRiskUiaProvider(cur.ProviderDescription, cur.AutomationId, cur.ClassName);
+            return IsCursorRiskUiaProvider(providerDesc, cur.AutomationId, cur.ClassName, cur.FrameworkId);
         }
         catch
         {
