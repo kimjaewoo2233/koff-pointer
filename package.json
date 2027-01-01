@@ -16,6 +16,8 @@
     "setup": "node packages/cli/dist/cli.js setup",
     "self-update": "node packages/cli/dist/cli.js update",
     "update:check": "node packages/cli/dist/cli.js update --check",
+    "version:bump": "node scripts/bump-version.mjs",
+    "package:release": "node scripts/package-release.mjs",
     "studio": "node apps/studio/server.mjs"
   }
 }

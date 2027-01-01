@@ -214,6 +214,10 @@ export const handleUpdate: CliCommandHandler = async (args, { client }) => {
   const noSetup = args.has('--no-setup');
   const force = args.has('--force');
   const branch = args.flag('--branch');
+  const targetVersion = args.flag('--target-version');
+  const channelFlag = args.flag('--channel');
+  const channel =
+    args.has('--edge') || channelFlag === 'edge' ? 'edge' : 'stable';
 
   const result = await runSelfUpdate({
     checkOnly,
@@ -221,6 +225,8 @@ export const handleUpdate: CliCommandHandler = async (args, { client }) => {
     noSetup,
     force,
     branch,
+    channel,
+    targetVersion,
     socketPath: client.getSocketPath(),
     onProgress: jsonMode
       ? undefined
@@ -237,11 +243,16 @@ export const handleUpdate: CliCommandHandler = async (args, { client }) => {
   if (result.mode === 'check') {
     if (result.check.upToDate) {
       process.stdout.write(
-        `Up to date: v${result.check.currentVersion} (${result.check.currentCommit}) on ${result.check.branch}.\n`,
+        `Up to date: v${result.check.currentVersion} (${result.check.currentCommit}) [channel: ${result.check.channel}, install: ${result.check.installKind}].\n`,
       );
+      if (result.check.edgeAheadCommits && result.check.edgeAheadCommits > 0) {
+        process.stdout.write(
+          `Note: ${result.check.edgeAheadCommits} unreleased commit(s) are on origin/${result.check.branch} (use: koff-pointer update --edge).\n`,
+        );
+      }
     } else {
       process.stdout.write(
-        `Update available: v${result.check.currentVersion} (${result.check.currentCommit}) -> v${result.check.latestVersion} (${result.check.latestCommit}), ${result.check.commitsBehind} commit(s) behind.\n`,
+        `Update available: v${result.check.currentVersion} (${result.check.currentCommit}) -> v${result.check.latestVersion} (${result.check.latestCommit}) [channel: ${result.check.channel}].\n`,
       );
       if (result.check.changelog.length > 0) {
         process.stdout.write('\nChanges:\n');
@@ -249,20 +260,21 @@ export const handleUpdate: CliCommandHandler = async (args, { client }) => {
           process.stdout.write(`  - ${line}\n`);
         }
       }
-      process.stdout.write('\nRun: koff-pointer update (or pnpm self-update)\n');
+      process.stdout.write('\nRun: koff-pointer update\n');
     }
     return true;
   }
 
   if (result.mode === 'noop') {
     process.stdout.write(
-      `Already up to date: v${result.toVersion} (${result.toCommit}). Use --rebuild to force a rebuild.\n`,
+      `Already up to date: v${result.toVersion} (${result.toCommit}) [channel: ${result.check.channel}]. Use --rebuild to force or --edge for latest main.\n`,
     );
     return true;
   }
 
+  const shaNote = result.check.checksumVerified ? ', SHA-256 verified' : '';
   process.stdout.write(
-    `\nUpdated koff-pointer: v${result.fromVersion} (${result.fromCommit}) -> v${result.toVersion} (${result.toCommit}) [${result.commitsApplied} commit(s)]\n`,
+    `\nUpdated koff-pointer: v${result.fromVersion} (${result.fromCommit}) -> v${result.toVersion} (${result.toCommit}) [${result.method}${shaNote}]\n`,
   );
   if (result.check.changelog.length > 0) {
     process.stdout.write('\nApplied changes:\n');
@@ -704,6 +716,7 @@ export const CLI_COMMANDS: Record<string, CliCommandHandler> = {
   doctor: handleDoctor,
   setup: handleSetup,
   update: handleUpdate,
+  upgrade: handleUpdate,
   version: handleVersion,
   cursor: handleCursor,
   session: handleSession,

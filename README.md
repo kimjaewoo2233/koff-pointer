@@ -140,22 +140,26 @@ curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scr
 irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
 ```
 
-### Updating an Existing Installation
+### Updating an Existing Installation (GitHub Releases + SHA-256)
 
-`setup --apply` also installs a managed CLI shim in `~/.local/bin/koff-pointer` (plus `koff-pointer.cmd` on Windows), so existing users can check and update in one command:
+`koff-pointer` follows the standard prebuilt binary release model (**GitHub Releases** + **`SHA256SUMS.txt` verification** + **atomic swap & rollback**), so end users do not need Swift, `.NET 8 SDK`, `pnpm`, or `git` for upgrades:
 
 ```bash
-# Check for updates without modifying anything
+# Check for updates without modifying anything (default channel: stable SemVer release)
 koff-pointer update --check
 
-# Stop stale daemon -> git pull --ff-only -> rebuild native + TS -> refresh MCP/SKILL.md
-koff-pointer update
+# Download latest verified release binary, atomically swap, and refresh MCP/SKILL.md
+koff-pointer update          # alias: koff-pointer upgrade
 
-# Or from inside the cloned repo (no PATH needed)
+# Pin a specific release version or track latest unreleased main commits
+koff-pointer update --target-version 0.5.1
+koff-pointer update --edge
+
+# From inside a source git clone
 pnpm self-update
 ```
 
-You can also re-run the 1-line `install.sh` / `install.ps1` command above anytime, or run `koff-pointer doctor --check-update` to check update status during health checks.
+`install.sh` / `install.ps1` automatically prefer prebuilt release archives (falling back to source builds with `--from-source` or when no release asset exists), and the CLI performs a non-blocking **24h cached update check** (`KOFF_POINTER_NO_UPDATE_CHECK=1` to disable). Maintainers cut new releases via `pnpm version:bump <patch|minor|major>` followed by pushing a `v*.*.*` git tag (handled automatically by `.github/workflows/release.yml`).
 
 ### 1-Prompt AI Agent Onboarding
 

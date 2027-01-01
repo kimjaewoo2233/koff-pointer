@@ -384,7 +384,7 @@ describe('@koff-pointer/mcp server & halt contract', () => {
     });
     const lines = stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.equal(lines.length, 2);
-    assert.equal(lines[0].result.serverInfo.version, '0.5.1');
+    assert.equal(lines[0].result.serverInfo.version, SERVER_INFO.version);
     assert.equal(lines[1].result.tools.length, 6);
   });
 

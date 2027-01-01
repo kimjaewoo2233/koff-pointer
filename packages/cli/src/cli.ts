@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
 import { CLI_COMMANDS, CliArgs } from './commands.js';
+import { maybeTriggerBackgroundUpdateCheck, readCachedUpdateNotice } from './update-notifier.js';
+import { readLocalVersionInfo } from './updater.js';
 
 function printHelp(): void {
   process.stdout.write(`koff-pointer v0.5.1 — Cross-Platform (macOS & Windows) 120Hz Virtual Cursor & Token-Frugal Agent CLI
@@ -8,7 +10,7 @@ function printHelp(): void {
 Commands:
   status
   version [--json]
-  update [--check] [--rebuild] [--no-setup] [--force] [--branch <name>] [--json]
+  update|upgrade [--check] [--edge] [--channel <stable|edge>] [--target-version <X.Y.Z>] [--rebuild] [--no-setup] [--force] [--json]
   daemon <start|stop|status>
   doctor [--check-update] [--json]
   setup [--apply] [--uninstall] [--dry-run] [--targets <csv>] [--socket <path>] [--json]
@@ -73,6 +75,25 @@ async function main(): Promise<void> {
   if (!handled) {
     printHelp();
     process.exitCode = 1;
+  }
+
+  if (
+    handled &&
+    !args.has('--json') &&
+    group !== 'update' &&
+    group !== 'upgrade' &&
+    group !== 'version'
+  ) {
+    const info = readLocalVersionInfo();
+    if (process.stderr.isTTY) {
+      const notice = readCachedUpdateNotice(info.version);
+      if (notice) {
+        process.stderr.write(
+          `\nUpdate available: v${notice.currentVersion} -> v${notice.latestVersion}. Run: koff-pointer update\n`,
+        );
+      }
+    }
+    maybeTriggerBackgroundUpdateCheck();
   }
 }
 

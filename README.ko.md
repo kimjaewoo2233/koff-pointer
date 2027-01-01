@@ -138,22 +138,26 @@ curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scr
 irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
 ```
 
-### 기존 설치본 간편 업데이트
+### 기존 설치본 업데이트 (GitHub Releases + SHA-256 표준 방식)
 
-`setup --apply` 실행 시 `~/.local/bin/koff-pointer` (Windows는 `koff-pointer.cmd` 포함) CLI 심(shim)이 함께 등록되므로, 이미 설치한 사용자는 아래 명령 한 줄로 업데이트를 확인하고 적용할 수 있습니다.
+`koff-pointer`는 실무 오픈소스 표준(`uv`, `deno`, `gh`, `biome` 등)과 동일한 **GitHub Releases 사전 빌드 바이너리 + `SHA256SUMS.txt` 무결성 검증 + 원자적 교체/롤백** 방식을 사용합니다.
 
 ```bash
-# 변경 없이 새 버전/커밋 확인만 하기
+# 변경 없이 최신 안정 버전 확인만 하기
 koff-pointer update --check
 
-# 기존 데몬 종료 -> git pull --ff-only -> 네이티브·TS 재빌드 -> MCP/SKILL.md 자동 갱신
-koff-pointer update
+# SHA-256 검증된 사전 빌드 바이너리로 원자적 업데이트 + MCP/SKILL.md 자동 갱신
+koff-pointer update          # 별칭: koff-pointer upgrade
 
-# 저장소 폴더 안에서 바로 실행 (PATH 미등록 환경)
+# 특정 릴리즈 버전 고정 또는 최신 main 브랜치 커밋(--edge) 추적
+koff-pointer update --target-version 0.5.1
+koff-pointer update --edge
+
+# 소스 클론 저장소 내부에서 실행
 pnpm self-update
 ```
 
-또는 위의 1줄 `install.sh` / `install.ps1` 설치 명령을 다시 실행하거나, `koff-pointer doctor --check-update`로 상태 점검과 동시에 업데이트 여부를 확인할 수 있습니다.
+`install.sh` / `install.ps1`는 기본적으로 사전 빌드 릴리즈를 우선 설치하며(`--from-source` 또는 릴리즈 자산 미존재 시 소스 빌드로 자동 폴백), CLI는 **24시간 캐시 기반 논블로킹 업데이트 알림**을 제공합니다(`KOFF_POINTER_NO_UPDATE_CHECK=1`로 비활성화). 메인테이너는 `pnpm version:bump <patch|minor|major>` 후 `v*.*.*` 태그를 푸시하면 `.github/workflows/release.yml`이 macOS(`arm64`/`x64`)·Windows(`x64` self-contained) 아카이브와 `SHA256SUMS.txt`를 자동으로 배포합니다.
 
 ### AI 에이전트에게 한 문장으로 설치·등록 맡기기
 
