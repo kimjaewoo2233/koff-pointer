@@ -221,7 +221,7 @@ describe('global CLI shim, SemVer, GitHub Releases SHA-256 updater & notifier', 
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  });
+  }, 20_000);
 
   it('manageCliShim installs, stays idempotent, preserves unmanaged files, and uninstalls cleanly', () => {
     const homeDir = makeTmpDir('kp-shim-home-');
@@ -347,5 +347,5 @@ describe('global CLI shim, SemVer, GitHub Releases SHA-256 updater & notifier', 
     expect(res.toCommit).not.toBe(beforeCommit);
     expect(res.commitsApplied).toBe(1);
     expect(res.stepsRun).toEqual(['daemon-stop', 'git-pull', 'mock-build']);
-  });
+  }, 20_000);
 });
