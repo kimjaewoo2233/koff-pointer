@@ -7,8 +7,10 @@ function printHelp(): void {
 
 Commands:
   status
+  version [--json]
+  update [--check] [--rebuild] [--no-setup] [--force] [--branch <name>] [--json]
   daemon <start|stop|status>
-  doctor [--json]
+  doctor [--check-update] [--json]
   setup [--apply] [--uninstall] [--dry-run] [--targets <csv>] [--socket <path>] [--json]
   cursor list
   cursor demo [--multi] [--session <id>]
@@ -43,6 +45,15 @@ async function main(): Promise<void> {
 
   if (!group || group === 'help' || group === '--help' || group === '-h') {
     printHelp();
+    return;
+  }
+
+  if (group === '--version' || group === '-v') {
+    const ctx = {
+      client: new KoffPointerClient(),
+      optimizer: new SnapshotOptimizer(),
+    };
+    await CLI_COMMANDS.version!(new CliArgs(['version', ...args.raw.slice(1)]), ctx);
     return;
   }
 

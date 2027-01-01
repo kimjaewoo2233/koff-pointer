@@ -138,6 +138,23 @@ curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scr
 irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
 ```
 
+### 기존 설치본 간편 업데이트
+
+`setup --apply` 실행 시 `~/.local/bin/koff-pointer` (Windows는 `koff-pointer.cmd` 포함) CLI 심(shim)이 함께 등록되므로, 이미 설치한 사용자는 아래 명령 한 줄로 업데이트를 확인하고 적용할 수 있습니다.
+
+```bash
+# 변경 없이 새 버전/커밋 확인만 하기
+koff-pointer update --check
+
+# 기존 데몬 종료 -> git pull --ff-only -> 네이티브·TS 재빌드 -> MCP/SKILL.md 자동 갱신
+koff-pointer update
+
+# 저장소 폴더 안에서 바로 실행 (PATH 미등록 환경)
+pnpm self-update
+```
+
+또는 위의 1줄 `install.sh` / `install.ps1` 설치 명령을 다시 실행하거나, `koff-pointer doctor --check-update`로 상태 점검과 동시에 업데이트 여부를 확인할 수 있습니다.
+
 ### AI 에이전트에게 한 문장으로 설치·등록 맡기기
 
 저장소에 [AGENTS.md](./AGENTS.md), [CLAUDE.md](./CLAUDE.md), [llms.txt](./llms.txt), [skills/koff-pointer/SKILL.md](./skills/koff-pointer/SKILL.md)가 포함되어 있어 아래 프롬프트만 입력하면 에이전트가 도메인과 설정 경로를 즉시 파악하고 등록까지 마칩니다:

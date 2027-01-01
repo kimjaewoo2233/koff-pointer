@@ -19,6 +19,7 @@ import {
 import { runDoctor } from './doctor.js';
 import { runSetup } from './setup.js';
 import { loadCachedSnapshot, saveCachedSnapshot } from './snapshot-cache.js';
+import { readLocalVersionInfo, runSelfUpdate } from './updater.js';
 
 const SUPPORTED_SNAPSHOT_FORMATS = new Set(['json', 'compact', 'diff', 'topk', 'raw', 'auto']);
 
@@ -119,7 +120,7 @@ export const handleDaemon: CliCommandHandler = async (args, { client }) => {
 };
 
 export const handleDoctor: CliCommandHandler = async (args) => {
-  const report = await runDoctor();
+  const report = await runDoctor({ checkUpdate: args.has('--check-update') });
   if (args.has('--json')) {
     printJson(report);
   } else {
@@ -180,9 +181,98 @@ export const handleSetup: CliCommandHandler = async (args, { client }) => {
       `  [${t.action.toUpperCase()}] ${t.label} -> ${t.configPath} (${t.message})\n`,
     );
   }
+  if (result.cliShim) {
+    process.stdout.write(
+      `  cli:    ${result.cliShim.action} (${result.cliShim.shimPath})\n`,
+    );
+    if (result.mode === 'apply' && !result.cliShim.inPath) {
+      process.stdout.write(
+        `  tip:    Add ${result.cliShim.shimDir} to your PATH to run 'koff-pointer update' from anywhere.\n`,
+      );
+    }
+  }
   if (result.mode === 'dry-run') {
     process.stdout.write('\nDry-run only. Re-run with --apply to write changes.\n');
   }
+  return true;
+};
+
+export const handleVersion: CliCommandHandler = async (args) => {
+  const info = readLocalVersionInfo();
+  if (args.has('--json')) {
+    printJson(info);
+    return true;
+  }
+  process.stdout.write(`koff-pointer v${info.version} (${info.commit})\n`);
+  return true;
+};
+
+export const handleUpdate: CliCommandHandler = async (args, { client }) => {
+  const jsonMode = args.has('--json');
+  const checkOnly = args.has('--check');
+  const rebuild = args.has('--rebuild');
+  const noSetup = args.has('--no-setup');
+  const force = args.has('--force');
+  const branch = args.flag('--branch');
+
+  const result = await runSelfUpdate({
+    checkOnly,
+    rebuild,
+    noSetup,
+    force,
+    branch,
+    socketPath: client.getSocketPath(),
+    onProgress: jsonMode
+      ? undefined
+      : (msg) => {
+          process.stdout.write(`[koff-pointer] ${msg}\n`);
+        },
+  });
+
+  if (jsonMode) {
+    printJson(result);
+    return true;
+  }
+
+  if (result.mode === 'check') {
+    if (result.check.upToDate) {
+      process.stdout.write(
+        `Up to date: v${result.check.currentVersion} (${result.check.currentCommit}) on ${result.check.branch}.\n`,
+      );
+    } else {
+      process.stdout.write(
+        `Update available: v${result.check.currentVersion} (${result.check.currentCommit}) -> v${result.check.latestVersion} (${result.check.latestCommit}), ${result.check.commitsBehind} commit(s) behind.\n`,
+      );
+      if (result.check.changelog.length > 0) {
+        process.stdout.write('\nChanges:\n');
+        for (const line of result.check.changelog) {
+          process.stdout.write(`  - ${line}\n`);
+        }
+      }
+      process.stdout.write('\nRun: koff-pointer update (or pnpm self-update)\n');
+    }
+    return true;
+  }
+
+  if (result.mode === 'noop') {
+    process.stdout.write(
+      `Already up to date: v${result.toVersion} (${result.toCommit}). Use --rebuild to force a rebuild.\n`,
+    );
+    return true;
+  }
+
+  process.stdout.write(
+    `\nUpdated koff-pointer: v${result.fromVersion} (${result.fromCommit}) -> v${result.toVersion} (${result.toCommit}) [${result.commitsApplied} commit(s)]\n`,
+  );
+  if (result.check.changelog.length > 0) {
+    process.stdout.write('\nApplied changes:\n');
+    for (const line of result.check.changelog) {
+      process.stdout.write(`  - ${line}\n`);
+    }
+  }
+  process.stdout.write(
+    '\nNative daemon will auto-reload on next call. Restart AI client apps if MCP schemas or SKILL.md changed.\n',
+  );
   return true;
 };
 
@@ -613,6 +703,8 @@ export const CLI_COMMANDS: Record<string, CliCommandHandler> = {
   daemon: handleDaemon,
   doctor: handleDoctor,
   setup: handleSetup,
+  update: handleUpdate,
+  version: handleVersion,
   cursor: handleCursor,
   session: handleSession,
   app: handleApp,

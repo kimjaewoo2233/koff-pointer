@@ -42,6 +42,16 @@ export interface SetupActionReport {
   message: string;
 }
 
+export interface CliShimReport {
+  shimDir: string;
+  shimPath: string;
+  cmdShimPath?: string;
+  action: 'install' | 'update' | 'remove' | 'noop' | 'skip';
+  applied: boolean;
+  inPath: boolean;
+  message: string;
+}
+
 export interface SetupResult {
   mode: 'dry-run' | 'apply' | 'uninstall';
   readiness: {
@@ -53,6 +63,7 @@ export interface SetupResult {
     skillReady: boolean;
   };
   targets: SetupActionReport[];
+  cliShim?: CliShimReport;
 }
 
 export interface RunSetupOptions {
@@ -335,6 +346,151 @@ export function detectSetupTargets(
   ];
 }
 
+const CLI_SHIM_MARKER = 'managed-by: koff-pointer';
+
+function isDirInPath(dirPath: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): boolean {
+  const rawPath = env.PATH ?? env.Path ?? '';
+  if (!rawPath) return false;
+  const sep = platform === 'win32' ? ';' : ':';
+  const normalizedTarget = path.resolve(dirPath).replace(/[\\/]+$/, '');
+  return rawPath
+    .split(sep)
+    .map((entry) => entry.trim().replace(/^"|"$/g, '').replace(/[\\/]+$/, ''))
+    .filter(Boolean)
+    .some((entry) =>
+      platform === 'win32'
+        ? entry.toLowerCase() === normalizedTarget.toLowerCase()
+        : entry === normalizedTarget,
+    );
+}
+
+function buildPosixShimContent(cliJsPath: string): string {
+  const escaped = cliJsPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `#!/usr/bin/env bash\n# ${CLI_SHIM_MARKER}\nexec node "${escaped}" "$@"\n`;
+}
+
+function buildWindowsCmdShimContent(cliJsPath: string): string {
+  return `@echo off\r\nREM ${CLI_SHIM_MARKER}\r\nnode "${cliJsPath}" %*\r\n`;
+}
+
+export function manageCliShim(options: {
+  mode: 'dry-run' | 'apply' | 'uninstall';
+  projectRoot: string;
+  homeDir: string;
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+}): CliShimReport {
+  const { mode, projectRoot, homeDir, platform, env } = options;
+  const shimDir = path.join(homeDir, '.local', 'bin');
+  const cliJsPath = path.join(projectRoot, 'packages', 'cli', 'dist', 'cli.js');
+  const shimPath = path.join(shimDir, 'koff-pointer');
+  const cmdShimPath = platform === 'win32' ? path.join(shimDir, 'koff-pointer.cmd') : undefined;
+  const inPath = isDirInPath(shimDir, env, platform);
+
+  const files: Array<{ filePath: string; content: string; executable: boolean }> = [
+    { filePath: shimPath, content: buildPosixShimContent(cliJsPath), executable: platform !== 'win32' },
+  ];
+  if (cmdShimPath) {
+    files.push({ filePath: cmdShimPath, content: buildWindowsCmdShimContent(cliJsPath), executable: false });
+  }
+
+  for (const f of files) {
+    if (fs.existsSync(f.filePath)) {
+      const existing = fs.readFileSync(f.filePath, 'utf8');
+      if (!existing.includes(CLI_SHIM_MARKER)) {
+        return {
+          shimDir,
+          shimPath,
+          ...(cmdShimPath ? { cmdShimPath } : {}),
+          action: 'skip',
+          applied: false,
+          inPath,
+          message: `existing file at ${f.filePath} is not managed by koff-pointer`,
+        };
+      }
+    }
+  }
+
+  if (mode === 'uninstall') {
+    const existingFiles = files.filter((f) => fs.existsSync(f.filePath));
+    if (existingFiles.length === 0) {
+      return {
+        shimDir,
+        shimPath,
+        ...(cmdShimPath ? { cmdShimPath } : {}),
+        action: 'noop',
+        applied: false,
+        inPath,
+        message: 'already absent',
+      };
+    }
+    for (const f of existingFiles) {
+      fs.unlinkSync(f.filePath);
+    }
+    return {
+      shimDir,
+      shimPath,
+      ...(cmdShimPath ? { cmdShimPath } : {}),
+      action: 'remove',
+      applied: true,
+      inPath,
+      message: 'removed managed CLI shim',
+    };
+  }
+
+  if (!fs.existsSync(cliJsPath)) {
+    return {
+      shimDir,
+      shimPath,
+      ...(cmdShimPath ? { cmdShimPath } : {}),
+      action: 'skip',
+      applied: false,
+      inPath,
+      message: 'built CLI entrypoint packages/cli/dist/cli.js not found',
+    };
+  }
+
+  const anyExists = files.some((f) => fs.existsSync(f.filePath));
+  const allMatch = files.every((f) => fs.existsSync(f.filePath) && fs.readFileSync(f.filePath, 'utf8') === f.content);
+  if (allMatch) {
+    return {
+      shimDir,
+      shimPath,
+      ...(cmdShimPath ? { cmdShimPath } : {}),
+      action: 'noop',
+      applied: false,
+      inPath,
+      message: 'already up to date',
+    };
+  }
+
+  const action: CliShimReport['action'] = anyExists ? 'update' : 'install';
+  let applied = false;
+  if (mode === 'apply') {
+    fs.mkdirSync(shimDir, { recursive: true });
+    for (const f of files) {
+      if (f.executable) {
+        fs.writeFileSync(f.filePath, f.content, { encoding: 'utf8', mode: 0o755 });
+        fs.chmodSync(f.filePath, 0o755);
+      } else {
+        fs.writeFileSync(f.filePath, f.content, 'utf8');
+      }
+    }
+    applied = true;
+  }
+
+  const past = action === 'update' ? 'updated' : 'installed';
+  return {
+    shimDir,
+    shimPath,
+    ...(cmdShimPath ? { cmdShimPath } : {}),
+    action,
+    applied,
+    inPath,
+    message: mode === 'dry-run' ? `would ${action} global CLI shim` : `${past} global CLI shim`,
+  };
+}
+
 export function runSetup(options: RunSetupOptions = {}): SetupResult {
   const mode: SetupResult['mode'] = options.uninstall
     ? 'uninstall'
@@ -558,5 +714,9 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
     });
   }
 
-  return { mode, readiness, targets: reports };
+  const cliShim = allowSet
+    ? undefined
+    : manageCliShim({ mode, projectRoot, homeDir, platform, env });
+
+  return { mode, readiness, targets: reports, ...(cliShim ? { cliShim } : {}) };
 }

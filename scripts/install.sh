@@ -50,6 +50,16 @@ require_cmd pnpm "Install pnpm 10+: npm install -g pnpm@10"
 if [[ -f "./package.json" && -d "./native/mac-core" ]]; then
   TARGET_DIR="$(pwd)"
   echo "[koff-pointer] Installing in existing repository: $TARGET_DIR"
+  if [[ -d "$TARGET_DIR/.git" ]]; then
+    CUR_BRANCH="$(git -C "$TARGET_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+    DIRTY="$(git -C "$TARGET_DIR" status --porcelain --untracked-files=no 2>/dev/null || echo "")"
+    if [[ "$CUR_BRANCH" == "main" && -z "$DIRTY" ]]; then
+      echo "[koff-pointer] Updating clean main checkout..."
+      git -C "$TARGET_DIR" pull --ff-only
+    else
+      echo "[koff-pointer] Local edits or non-main branch detected; building current checkout without git pull."
+    fi
+  fi
 else
   TARGET_DIR="$INSTALL_DIR"
   if [[ -d "$TARGET_DIR/.git" ]]; then
@@ -85,3 +95,4 @@ node packages/cli/dist/cli.js doctor || true
 
 echo ""
 echo "[koff-pointer] Done! Restart Claude Code / Codex / Antigravity / Cursor / Claude Desktop to load the MCP tools."
+echo "[koff-pointer] Future updates: koff-pointer update (or 'pnpm self-update' in $TARGET_DIR)"

@@ -9,6 +9,7 @@ import {
   type DaemonStatus,
 } from '@koff-pointer/core';
 import { detectSetupTargets } from './setup.js';
+import { checkForUpdate } from './updater.js';
 
 const CONFLICTING_PHYSICAL_MCP_NAMES = [
   'agent-desktop',
@@ -105,6 +106,7 @@ export interface RunDoctorOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   expectedVersion?: string;
+  checkUpdate?: boolean;
   clientFactory?: (socketPath: string) => Pick<KoffPointerClient, 'status'>;
 }
 
@@ -445,6 +447,31 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           fixHint: 'Disable or restrict physical mouse MCP tools so agents cannot fall back to moving your real cursor',
         });
       }
+    }
+  }
+
+  if (options.checkUpdate) {
+    try {
+      const upd = await checkForUpdate({ repoDir: projectRoot });
+      checks.push({
+        id: 'remote-update',
+        label: 'Remote update check',
+        status: upd.upToDate ? 'ok' : 'warn',
+        detail: upd.upToDate
+          ? `up to date (v${upd.currentVersion}, ${upd.currentCommit})`
+          : `update available: v${upd.currentVersion} (${upd.currentCommit}) -> v${upd.latestVersion} (${upd.latestCommit}), ${upd.commitsBehind} commit(s) behind`,
+        ...(upd.upToDate
+          ? {}
+          : { fixHint: 'Run: koff-pointer update (or pnpm self-update)' }),
+      });
+    } catch (err) {
+      checks.push({
+        id: 'remote-update',
+        label: 'Remote update check',
+        status: 'warn',
+        detail: `failed to check remote updates: ${err instanceof Error ? err.message : String(err)}`,
+        fixHint: 'Run: koff-pointer update --check',
+      });
     }
   }
 

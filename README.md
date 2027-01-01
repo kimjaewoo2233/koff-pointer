@@ -140,6 +140,23 @@ curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scr
 irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
 ```
 
+### Updating an Existing Installation
+
+`setup --apply` also installs a managed CLI shim in `~/.local/bin/koff-pointer` (plus `koff-pointer.cmd` on Windows), so existing users can check and update in one command:
+
+```bash
+# Check for updates without modifying anything
+koff-pointer update --check
+
+# Stop stale daemon -> git pull --ff-only -> rebuild native + TS -> refresh MCP/SKILL.md
+koff-pointer update
+
+# Or from inside the cloned repo (no PATH needed)
+pnpm self-update
+```
+
+You can also re-run the 1-line `install.sh` / `install.ps1` command above anytime, or run `koff-pointer doctor --check-update` to check update status during health checks.
+
 ### 1-Prompt AI Agent Onboarding
 
 Paste this prompt into **Claude Code**, **Codex**, or **Antigravity** — the repo ships [AGENTS.md](./AGENTS.md), [CLAUDE.md](./CLAUDE.md), [llms.txt](./llms.txt), and [skills/koff-pointer/SKILL.md](./skills/koff-pointer/SKILL.md) so agents understand the domain and install/register cleanly:

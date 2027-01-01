@@ -60,6 +60,9 @@ When a user asks you to install or register `koff-pointer` on their machine:
    ```
    On macOS, confirm `accessibilityGranted: true` (and `screenRecordingGranted: true` if using Vision OCR). The daemon auto-starts on first CLI/MCP call.
 
+4. **Update an existing installation**:
+   Run `koff-pointer update` (or `pnpm self-update` inside the repo) to fast-forward `origin/main`, rebuild the native daemon and TS packages, re-apply MCP + `SKILL.md` + CLI shim, and stop any stale daemon. Use `koff-pointer update --check` (or `doctor --check-update`) for a read-only check.
+
 ---
 
 ## 3. Token-Frugal Runtime Rules (Operating Desktop Apps)

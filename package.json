@@ -14,6 +14,8 @@
     "daemon": "node packages/cli/dist/cli.js daemon start",
     "mcp": "node packages/mcp/dist/server.js",
     "setup": "node packages/cli/dist/cli.js setup",
+    "self-update": "node packages/cli/dist/cli.js update",
+    "update:check": "node packages/cli/dist/cli.js update --check",
     "studio": "node apps/studio/server.mjs"
   }
 }
