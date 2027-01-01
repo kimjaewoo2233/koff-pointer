@@ -71,8 +71,8 @@ describe('global CLI shim & self-updater', () => {
       mode: 'apply',
       projectRoot,
       homeDir,
-      platform: 'darwin',
-      env: { PATH: `/usr/bin:${path.join(homeDir, '.local', 'bin')}` },
+      platform: process.platform,
+      env: { PATH: `${path.sep}usr${path.sep}bin${path.delimiter}${path.join(homeDir, '.local', 'bin')}` },
     });
     expect(installed.action).toBe('install');
     expect(installed.applied).toBe(true);
