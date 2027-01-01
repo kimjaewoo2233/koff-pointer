@@ -30,7 +30,7 @@ Auto-configures both MCP and `SKILL.md` non-destructively:
 
 ## 6 MCP Tools (`@koff-pointer/mcp`, stdio JSON-RPC 2.0)
 
-- `pointer_status` — Daemon version (`0.5.2`), permissions, displays, active cursors, locks, pause state, token telemetry.
+- `pointer_status` — Daemon version (`0.5.3`), permissions, displays, active cursors, locks, pause state, token telemetry.
 - `pointer_skin` — Configure session cursor skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`).
 - `pointer_snapshot` — BFS + viewport-prioritized scan (`mode: "auto"|"compact"|"diff"|"topk"|"raw"`, `ocrFallback`, `windowId`, `maxDepth: 1..24`, `maxVisited`).
 - `pointer_batch` — Atomic 11-action sequence `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` with optional `app#windowId` lock & `waitMs`.

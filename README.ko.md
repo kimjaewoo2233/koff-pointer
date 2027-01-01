@@ -150,7 +150,7 @@ koff-pointer update --check
 koff-pointer update          # 별칭: koff-pointer upgrade
 
 # 특정 릴리즈 버전 고정 또는 최신 main 브랜치 커밋(--edge) 추적
-koff-pointer update --target-version 0.5.1
+koff-pointer update --target-version 0.5.3
 koff-pointer update --edge
 
 # 소스 클론 저장소 내부에서 실행
@@ -329,7 +329,7 @@ node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-p
 - [SPEC.md](./SPEC.md) — 아키텍처 불변 규칙, 물리 수식, 로드맵 (`v0.1` ~ `v0.5+`)
 - [docs/BENCHMARK.md](./docs/BENCHMARK.md) — `agent-desktop v1.4.1` 대비 3개 앱 복합 워크플로우 실측 벤치마크
 - [docs/MCP.md](./docs/MCP.md) — 압축 DSL 문법, MCP 도구 명세, 멀티 세션 락 레시피
-- [CHANGELOG.md](./CHANGELOG.md) — 릴리즈 변경 이력 (`0.1.0` ~ `0.5.0`)
+- [CHANGELOG.md](./CHANGELOG.md) — 릴리즈 변경 이력 (`0.1.0` ~ `0.5.3`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — 개발 환경, 코드 경계 규칙, PR 가이드
 - [SECURITY.md](./SECURITY.md) — 로컬 소켓 격리, `SafetyGuard`, 권한 범위, 보안 취약점 제보 절차
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — 커뮤니티 행동 강령

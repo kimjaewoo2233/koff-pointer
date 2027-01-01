@@ -152,7 +152,7 @@ koff-pointer update --check
 koff-pointer update          # alias: koff-pointer upgrade
 
 # Pin a specific release version or track latest unreleased main commits
-koff-pointer update --target-version 0.5.1
+koff-pointer update --target-version 0.5.3
 koff-pointer update --edge
 
 # From inside a source git clone
@@ -331,7 +331,7 @@ When running via MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), macOS 
 - [SPEC.md](./SPEC.md) — Architecture invariants, kinematics math, and roadmap (`v0.1` to `v0.5+`)
 - [docs/BENCHMARK.md](./docs/BENCHMARK.md) — Full 3-app complex workflow benchmark vs. `agent-desktop v1.4.1`
 - [docs/MCP.md](./docs/MCP.md) — Compact DSL specification, MCP tools, and multi-session locking recipes
-- [CHANGELOG.md](./CHANGELOG.md) — Release history (`0.1.0` to `0.5.0`)
+- [CHANGELOG.md](./CHANGELOG.md) — Release history (`0.1.0` to `0.5.3`)
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — Development workflow and contributor guidelines
 - [SECURITY.md](./SECURITY.md) — Local socket isolation, `SafetyGuard`, permission scope, and vulnerability reporting
 - [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) — Community standards

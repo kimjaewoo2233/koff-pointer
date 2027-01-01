@@ -5,7 +5,7 @@ import { maybeTriggerBackgroundUpdateCheck, readCachedUpdateNotice } from './upd
 import { readLocalVersionInfo } from './updater.js';
 
 function printHelp(): void {
-  process.stdout.write(`koff-pointer v0.5.2 — Cross-Platform (macOS & Windows) 120Hz Virtual Cursor & Token-Frugal Agent CLI
+  process.stdout.write(`koff-pointer v0.5.3 — Cross-Platform (macOS & Windows) 120Hz Virtual Cursor & Token-Frugal Agent CLI
 
 Commands:
   status

@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 import QuartzCore
 
-public let KOFF_POINTER_DAEMON_VERSION = "0.5.2"
+public let KOFF_POINTER_DAEMON_VERSION = "0.5.3"
 public let KOFF_POINTER_NON_INTRUSIVE_POLICY_VERSION = 2
 
 private let cachedDaemonBinaryMeta: (path: String, fingerprint: String) = {
