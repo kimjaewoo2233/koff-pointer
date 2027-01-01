@@ -153,7 +153,7 @@ describe('KoffPointerClient non-intrusive RPC contract', () => {
               })}\n`,
             );
           } else if (parsed.cmd === 'shutdown') {
-            conn.write(`${JSON.stringify({ id: parsed.id, ok: true, data: { stopping: true } })}\n`);
+            conn.end(`${JSON.stringify({ id: parsed.id, ok: true, data: { stopping: true } })}\n`);
             server.close();
           }
           nl = buf.indexOf('\n');
@@ -167,12 +167,23 @@ describe('KoffPointerClient non-intrusive RPC contract', () => {
     });
     openServers.push(server);
 
-    const fakeBin = path.join(os.tmpdir(), `kp-fake-missing-${crypto.randomUUID().slice(0, 8)}`);
-    // When server closes on shutdown, ensureDaemonRunning attempts spawn and times out if fakeBin missing
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-fakebin-'));
+    cleanupPaths.push(binDir);
+    let fakeBin: string;
+    if (process.platform === 'win32') {
+      fakeBin = path.join(binDir, 'noop-daemon.exe');
+      fs.writeFileSync(fakeBin, 'not-a-valid-pe');
+    } else {
+      fakeBin = path.join(binDir, 'noop-daemon.sh');
+      fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.chmodSync(fakeBin, 0o755);
+    }
+
+    // Use a real dummy executable so resolveDaemonBinary(fakeBin) never falls back to a compiled native binary.
     await expect(
       ensureDaemonRunning(socketPath, {
         daemonBin: fakeBin,
-        startupTimeoutMs: 400,
+        startupTimeoutMs: 250,
         verifyCurrent: true,
       }),
     ).rejects.toThrow();

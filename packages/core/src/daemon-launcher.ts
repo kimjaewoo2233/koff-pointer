@@ -249,10 +249,6 @@ export async function ensureDaemonRunning(
         return { started: false, socketPath };
       }
 
-      if (!binaryPath) {
-        return { started: false, socketPath };
-      }
-
       restarted = true;
       await sendShutdownOnce(socketPath);
       const stopDeadline = Date.now() + 2000;
@@ -268,6 +264,7 @@ export async function ensureDaemonRunning(
       );
     }
 
+    let spawnError: Error | null = null;
     const child = spawn(binaryPath, [], {
       detached: true,
       stdio: 'ignore',
@@ -277,12 +274,16 @@ export async function ensureDaemonRunning(
         KOFF_POINTER_SOCKET: socketPath,
       },
     });
+    child.once('error', (err) => {
+      spawnError = err instanceof Error ? err : new Error(String(err));
+    });
     child.unref();
 
     const timeoutMs = options.startupTimeoutMs ?? 4500;
     const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
+      if (spawnError) throw spawnError;
       if (await canConnectSocket(socketPath, 200)) {
         return { started: true, ...(restarted ? { restarted: true } : {}), socketPath, binaryPath };
       }
