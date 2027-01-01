@@ -714,9 +714,10 @@ export function runSetup(options: RunSetupOptions = {}): SetupResult {
     });
   }
 
-  const cliShim = allowSet
-    ? undefined
-    : manageCliShim({ mode, projectRoot, homeDir, platform, env });
+  const cliShim =
+    allowSet && mode === 'uninstall'
+      ? undefined
+      : manageCliShim({ mode, projectRoot, homeDir, platform, env });
 
   return { mode, readiness, targets: reports, ...(cliShim ? { cliShim } : {}) };
 }

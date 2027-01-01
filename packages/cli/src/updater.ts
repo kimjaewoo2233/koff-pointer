@@ -672,13 +672,14 @@ function runCommandChecked(
   cmd: string,
   args: string[],
   cwd: string,
-  options: { shell?: boolean; label?: string } = {},
+  options: { shell?: boolean; label?: string; env?: NodeJS.ProcessEnv } = {},
 ): void {
   const res = spawnSync(cmd, args, {
     cwd,
     stdio: 'pipe',
     encoding: 'utf8',
     shell: Boolean(options.shell),
+    env: options.env ?? process.env,
   });
   if (res.error) {
     throw new Error(`${options.label ?? cmd} failed: ${res.error.message}`);
@@ -824,8 +825,15 @@ async function performBinaryReleaseUpdate(
     swapped = true;
     stepsRun.push('atomic-swap');
 
+    const cliEntry = path.join(installDir, 'packages', 'cli', 'dist', 'cli.js');
+    // Always smoke-check the swapped CLI before deleting backupDir (even with --no-setup)
+    runCommandChecked(process.execPath, [cliEntry, '--version'], os.tmpdir(), {
+      label: 'cli --version smoke check',
+      env: { ...(options.env ?? process.env), KOFF_POINTER_NO_UPDATE_CHECK: '1' },
+    });
+    stepsRun.push('smoke-check');
+
     if (!options.noSetup) {
-      const cliEntry = path.join(installDir, 'packages', 'cli', 'dist', 'cli.js');
       onProgress?.('Refreshing AI agent registrations (MCP + SKILL.md + CLI shim)...');
       runCommandChecked(process.execPath, [cliEntry, 'setup', '--apply', '--json'], installDir, {
         label: 'setup --apply',

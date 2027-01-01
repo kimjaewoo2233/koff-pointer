@@ -1,8 +1,12 @@
+import * as fs from 'node:fs';
+import * as net from 'node:net';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_SOCKET_PATH,
   KoffPointerClient,
+  probeSocketState,
   resolveDaemonBinary,
   resolveDefaultSocketPath,
 } from '../index.js';
@@ -52,5 +56,67 @@ describe('daemon-launcher & cross-platform client options', () => {
     const c2 = new KoffPointerClient({ socketPath: '/tmp/test-b.sock', autoStart: false });
     expect(c1).toBeInstanceOf(KoffPointerClient);
     expect(c2).toBeInstanceOf(KoffPointerClient);
+  });
+
+  it('prefers standalone release root (4 levels up) over cwd when running inside node_modules', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-rel-resolve-'));
+    try {
+      const relBin =
+        process.platform === 'win32'
+          ? path.join('native', 'win-core', 'bin', 'koff-pointer-daemon.exe')
+          : path.join('native', 'mac-core', 'bin', 'koff-pointer-daemon');
+
+      const releaseRoot = path.join(tmpRoot, 'release-install');
+      const releaseModuleDir = path.join(releaseRoot, 'node_modules', '@koff-pointer', 'core', 'dist');
+      const releaseBinary = path.join(releaseRoot, relBin);
+      fs.mkdirSync(releaseModuleDir, { recursive: true });
+      fs.mkdirSync(path.dirname(releaseBinary), { recursive: true });
+      fs.writeFileSync(releaseBinary, '#!/bin/sh\n', { mode: 0o755 });
+
+      const otherRepo = path.join(tmpRoot, 'other-repo');
+      const otherBinary = path.join(otherRepo, relBin);
+      fs.mkdirSync(path.dirname(otherBinary), { recursive: true });
+      fs.writeFileSync(otherBinary, '#!/bin/sh\n', { mode: 0o755 });
+
+      const resolved = resolveDaemonBinary(undefined, {
+        platform: process.platform,
+        env: {},
+        cwd: otherRepo,
+        moduleDir: releaseModuleDir,
+      });
+      expect(resolved).toBe(path.resolve(releaseBinary));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('probeSocketState distinguishes offline missing socket from online server', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-probe-'));
+    try {
+      const missingSock =
+        process.platform === 'win32'
+          ? `\\\\.\\pipe\\kp-missing-${process.pid}-${Date.now()}`
+          : path.join(tmpRoot, 'missing.sock');
+      const offline = await probeSocketState(missingSock, 200);
+      expect(offline.state).toBe('offline');
+
+      const liveSock =
+        process.platform === 'win32'
+          ? `\\\\.\\pipe\\kp-live-${process.pid}-${Date.now()}`
+          : path.join(tmpRoot, 'live.sock');
+      const server = net.createServer();
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(liveSock, () => resolve());
+      });
+      try {
+        const online = await probeSocketState(liveSock, 500);
+        expect(online.state).toBe('online');
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

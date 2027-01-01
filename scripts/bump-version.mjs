@@ -109,40 +109,80 @@ const textReplacements = [
     pattern: /Daemon version \(`[^`]+`\)/,
     replacement: `Daemon version (\`${nextVersion}\`)`,
   },
+  {
+    rel: 'llms.txt',
+    pattern: /Daemon version \(`[^`]+`\)/,
+    replacement: `Daemon version (\`${nextVersion}\`)`,
+  },
+  {
+    rel: 'README.md',
+    pattern: /--target-version \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/,
+    replacement: `--target-version ${nextVersion}`,
+  },
+  {
+    rel: 'README.md',
+    pattern: /`0\.1\.0` to `[^`]+`/,
+    replacement: `\`0.1.0\` to \`${nextVersion}\``,
+  },
+  {
+    rel: 'README.ko.md',
+    pattern: /--target-version \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/,
+    replacement: `--target-version ${nextVersion}`,
+  },
+  {
+    rel: 'README.ko.md',
+    pattern: /`0\.1\.0` ~ `[^`]+`/,
+    replacement: `\`0.1.0\` ~ \`${nextVersion}\``,
+  },
 ];
 
-const planned = [];
+// Accumulate edits per file so multiple replacements on the same file never clobber earlier edits.
+const stagedFiles = new Map();
+const plannedLogs = [];
+
+function loadStaged(rel) {
+  let entry = stagedFiles.get(rel);
+  if (!entry) {
+    const full = path.join(rootDir, rel);
+    entry = { full, content: fs.readFileSync(full, 'utf8') };
+    stagedFiles.set(rel, entry);
+  }
+  return entry;
+}
 
 for (const rel of pkgFiles) {
-  const full = path.join(rootDir, rel);
-  const raw = fs.readFileSync(full, 'utf8');
-  const next = raw.replace(
+  const entry = loadStaged(rel);
+  const next = entry.content.replace(
     new RegExp(`("version"\\s*:\\s*")${currentVersion.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(")`),
     `$1${nextVersion}$2`,
   );
-  if (next === raw) {
+  if (next === entry.content) {
     throw new Error(`Could not locate version "${currentVersion}" in ${rel}`);
   }
-  planned.push({ rel, full, next });
+  entry.content = next;
+  plannedLogs.push(rel);
 }
 
 for (const item of textReplacements) {
-  const full = path.join(rootDir, item.rel);
-  const raw = fs.readFileSync(full, 'utf8');
-  if (!item.pattern.test(raw)) {
+  const entry = loadStaged(item.rel);
+  if (!item.pattern.test(entry.content)) {
     throw new Error(`Pattern ${item.pattern} did not match in ${item.rel}`);
   }
-  const next = raw.replace(item.pattern, item.replacement);
-  planned.push({ rel: item.rel, full, next });
+  entry.content = entry.content.replace(item.pattern, item.replacement);
+  if (!plannedLogs.includes(item.rel)) {
+    plannedLogs.push(item.rel);
+  }
 }
 
 process.stdout.write(
   `${dryRun ? '[dry-run] ' : ''}Bumping koff-pointer version: ${currentVersion} -> ${nextVersion}\n`,
 );
-for (const entry of planned) {
-  process.stdout.write(`  - ${entry.rel}\n`);
-  if (!dryRun) {
-    fs.writeFileSync(entry.full, entry.next, 'utf8');
+for (const rel of plannedLogs) {
+  process.stdout.write(`  - ${rel}\n`);
+}
+if (!dryRun) {
+  for (const entry of stagedFiles.values()) {
+    fs.writeFileSync(entry.full, entry.content, 'utf8');
   }
 }
 

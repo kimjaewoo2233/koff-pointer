@@ -10,6 +10,7 @@ import {
   isHaltReason,
   KoffPointerClient,
   MotionPresetSchema,
+  probeSocketState,
   queryTopKElements,
   resolveSemanticAnchor,
   resolveSkinPreset,
@@ -74,7 +75,11 @@ export const handleDaemon: CliCommandHandler = async (args, { client }) => {
     try {
       const status = await passive.status();
       printJson({ running: true, ...status });
-    } catch {
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'EPERM' || code === 'EACCES') {
+        throw err;
+      }
       printJson({ running: false, socketPath });
     }
     return true;
@@ -88,8 +93,13 @@ export const handleDaemon: CliCommandHandler = async (args, { client }) => {
 
   if (sub === 'stop') {
     const started = Date.now();
-    const alive = await canConnectSocket(socketPath);
-    if (!alive) {
+    const probe = await probeSocketState(socketPath);
+    if (probe.state === 'denied') {
+      throw new Error(
+        `Cannot stop koff-pointer daemon at ${socketPath}: ${probe.message ?? probe.code ?? 'permission denied'}`,
+      );
+    }
+    if (probe.state === 'offline') {
       printJson({ stopped: false, alreadyStopped: true, socketPath });
       return true;
     }

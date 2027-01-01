@@ -70,7 +70,10 @@ function createReleaseArchive(stageDir: string, archivePath: string, version: st
     path.join(stageDir, 'RELEASE.json'),
     JSON.stringify({ name: 'koff-pointer', version, commit: `v${version}`, platform, channel: 'stable' }, null, 2),
   );
-  fs.writeFileSync(path.join(stageDir, 'packages', 'cli', 'dist', 'cli.js'), '// cli v' + version + '\n');
+  fs.writeFileSync(
+    path.join(stageDir, 'packages', 'cli', 'dist', 'cli.js'),
+    `process.stdout.write('koff-pointer v${version}\\n');\n`,
+  );
   fs.writeFileSync(path.join(stageDir, 'packages', 'mcp', 'dist', 'server.js'), '// mcp v' + version + '\n');
 
   if (platform === 'win32') {
@@ -217,11 +220,83 @@ describe('global CLI shim, SemVer, GitHub Releases SHA-256 updater & notifier', 
       expect(upgraded.fromVersion).toBe('0.5.1');
       expect(upgraded.toVersion).toBe('0.6.0');
       expect(upgraded.check.checksumVerified).toBe(true);
+      expect(upgraded.stepsRun).toContain('smoke-check');
       expect(JSON.parse(fs.readFileSync(path.join(installDir, 'RELEASE.json'), 'utf8')).version).toBe('0.6.0');
+
+      // 3) Valid checksum but corrupt CLI must fail smoke check and roll back even with --no-setup
+      const badStageDir = makeTmpDir('kp-relbad-');
+      const badAssetName = resolveReleaseAssetName('0.6.1', platform, arch);
+      const badArchivePath = path.join(workRoot, badAssetName);
+      createReleaseArchive(badStageDir, badArchivePath, '0.6.1', platform);
+      fs.writeFileSync(
+        path.join(badStageDir, 'packages', 'cli', 'dist', 'cli.js'),
+        "process.stderr.write('CORRUPT_CLI_BOOM\\n'); process.exit(1);\n",
+      );
+      if (platform === 'win32') {
+        const srcEsc = badStageDir.replace(/'/g, "''");
+        const dstEsc = badArchivePath.replace(/'/g, "''");
+        const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; if (Test-Path -LiteralPath '${dstEsc}') { Remove-Item -LiteralPath '${dstEsc}' -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory('${srcEsc}', '${dstEsc}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`;
+        spawnSync('powershell', ['-NoProfile', '-Command', psCmd], { encoding: 'utf8' });
+      } else {
+        spawnSync('tar', ['-czf', badArchivePath, '-C', badStageDir, '.'], { encoding: 'utf8' });
+      }
+      const badBuf = fs.readFileSync(badArchivePath);
+      const badSha = crypto.createHash('sha256').update(badBuf).digest('hex');
+
+      const badServer = http.createServer((req, res) => {
+        const bAddr = badServer.address();
+        const bBase = typeof bAddr === 'object' && bAddr ? `http://127.0.0.1:${bAddr.port}` : '';
+        if (req.url === '/repos/test/koff-pointer/releases/latest') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              tag_name: 'v0.6.1',
+              html_url: `${bBase}/releases/v0.6.1`,
+              assets: [
+                { name: badAssetName, browser_download_url: `${bBase}/dl/${badAssetName}` },
+                { name: 'SHA256SUMS.txt', browser_download_url: `${bBase}/dl/SHA256SUMS.txt` },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url === '/dl/SHA256SUMS.txt') {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end(`${badSha}  ${badAssetName}\n`);
+          return;
+        }
+        if (req.url === `/dl/${badAssetName}`) {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+          res.end(badBuf);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => badServer.listen(0, '127.0.0.1', () => resolve()));
+      const bAddr = badServer.address();
+      const badApiBaseUrl = typeof bAddr === 'object' && bAddr ? `http://127.0.0.1:${bAddr.port}` : '';
+      try {
+        await expect(
+          runSelfUpdate({
+            repoDir: installDir,
+            apiBaseUrl: badApiBaseUrl,
+            repoSlug: 'test/koff-pointer',
+            platform,
+            arch,
+            noSetup: true,
+            socketPath: offlineSock,
+          }),
+        ).rejects.toThrow(/CORRUPT_CLI_BOOM/);
+        expect(JSON.parse(fs.readFileSync(path.join(installDir, 'RELEASE.json'), 'utf8')).version).toBe('0.6.0');
+        expect(fs.readFileSync(path.join(installDir, 'packages', 'cli', 'dist', 'cli.js'), 'utf8')).toContain('koff-pointer v0.6.0');
+      } finally {
+        await new Promise<void>((resolve) => badServer.close(() => resolve()));
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
-  }, 20_000);
+  }, 30_000);
 
   it('manageCliShim installs, stays idempotent, preserves unmanaged files, and uninstalls cleanly', () => {
     const homeDir = makeTmpDir('kp-shim-home-');

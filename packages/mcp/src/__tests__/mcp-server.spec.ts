@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -386,6 +388,39 @@ describe('@koff-pointer/mcp server & halt contract', () => {
     assert.equal(lines.length, 2);
     assert.equal(lines[0].result.serverInfo.version, SERVER_INFO.version);
     assert.equal(lines[1].result.tools.length, 6);
+  });
+
+  it('responds cleanly when invoked through a symlink path (e.g. /tmp -> /private/tmp)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-mcp-sym-'));
+    const symPath = path.join(tmpDir, 'server-link.js');
+    try {
+      try {
+        fs.symlinkSync(SERVER_ENTRY, symPath, 'file');
+      } catch (err) {
+        if (process.platform === 'win32' && (err as NodeJS.ErrnoException).code === 'EPERM') {
+          return;
+        }
+        throw err;
+      }
+      const stdout = await new Promise<string>((resolve, reject) => {
+        const child = spawn(process.execPath, [symPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+        let buf = '';
+        child.stdout.on('data', (chunk) => {
+          buf += chunk.toString('utf8');
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+          if (code !== 0) reject(new Error(`MCP via symlink exited with code ${code}`));
+          else resolve(buf);
+        });
+        child.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
+        child.stdin.end();
+      });
+      const parsed = JSON.parse(stdout.trim());
+      assert.equal(parsed.result.serverInfo.version, SERVER_INFO.version);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('pointer_batch auto-heals stale ref from cached pointer_snapshot once and returns healedSteps', async () => {

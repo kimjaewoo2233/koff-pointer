@@ -147,6 +147,7 @@ export function resolveDaemonBinary(
     platform?: NodeJS.Platform;
     env?: NodeJS.ProcessEnv;
     cwd?: string;
+    moduleDir?: string;
   } = {},
 ): string | null {
   const platform = options.platform ?? process.platform;
@@ -158,14 +159,21 @@ export function resolveDaemonBinary(
     candidates.push(path.resolve(env.KOFF_POINTER_DAEMON_BIN));
   }
 
-  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const moduleDir = options.moduleDir ?? path.dirname(fileURLToPath(import.meta.url));
   const relBinary =
     platform === 'win32'
       ? path.join('native', 'win-core', 'bin', 'koff-pointer-daemon.exe')
       : path.join('native', 'mac-core', 'bin', 'koff-pointer-daemon');
 
+  // Standalone release bundles place @koff-pointer/core at <root>/node_modules/@koff-pointer/core/dist (4 levels deep),
+  // whereas monorepo builds live at <root>/packages/core/dist (3 levels deep).
+  const isNodeModulesLayout = moduleDir.split(path.sep).includes('node_modules');
+  const releaseRootCandidate = path.resolve(moduleDir, '../../../..', relBinary);
+  const monorepoRootCandidate = path.resolve(moduleDir, '../../..', relBinary);
   candidates.push(
-    path.resolve(moduleDir, '../../..', relBinary),
+    ...(isNodeModulesLayout
+      ? [releaseRootCandidate, monorepoRootCandidate]
+      : [monorepoRootCandidate, releaseRootCandidate]),
     path.resolve(cwd, relBinary),
   );
 
@@ -175,26 +183,47 @@ export function resolveDaemonBinary(
   return null;
 }
 
+export interface SocketProbeResult {
+  state: 'online' | 'offline' | 'denied';
+  code?: string;
+  message?: string;
+}
+
 /**
- * Fast Unix socket / Windows Named Pipe liveness probe without sending an RPC payload.
+ * Probe Unix socket / Windows Named Pipe distinguishing permission denials (`EPERM`/`EACCES`)
+ * from an offline or missing endpoint.
  */
-export function canConnectSocket(socketPath: string, timeoutMs = 250): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
+export function probeSocketState(socketPath: string, timeoutMs = 250): Promise<SocketProbeResult> {
+  return new Promise<SocketProbeResult>((resolve) => {
     const socket = net.createConnection(socketPath);
     let settled = false;
 
-    const finish = (ok: boolean) => {
+    const finish = (res: SocketProbeResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.destroy();
-      resolve(ok);
+      resolve(res);
     };
 
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    socket.once('connect', () => finish(true));
-    socket.once('error', () => finish(false));
+    const timer = setTimeout(() => finish({ state: 'offline', code: 'ETIMEDOUT' }), timeoutMs);
+    socket.once('connect', () => finish({ state: 'online' }));
+    socket.once('error', (err) => {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'EPERM' || code === 'EACCES') {
+        finish({ state: 'denied', code, message: err.message });
+      } else {
+        finish({ state: 'offline', code, message: err.message });
+      }
+    });
   });
+}
+
+/**
+ * Fast Unix socket / Windows Named Pipe liveness probe without sending an RPC payload.
+ */
+export async function canConnectSocket(socketPath: string, timeoutMs = 250): Promise<boolean> {
+  return (await probeSocketState(socketPath, timeoutMs)).state === 'online';
 }
 
 function delay(ms: number): Promise<void> {

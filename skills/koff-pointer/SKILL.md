@@ -3,7 +3,7 @@ name: koff-pointer
 description: Control native macOS & Windows desktop applications with 120Hz human-like virtual cursors, zero-cursor AX/UIA control, on-device Vision OCR fallback (macOS), window-scoped locks, SafetyGuard protection, and ~20x fewer tokens via the koff-pointer MCP server or CLI.
 ---
 
-# koff-pointer (v0.5.1)
+# koff-pointer (v0.5.2)
 
 Operate native **macOS 14+** and **Windows 10/11** desktop applications through **120Hz click-through virtual cursors**, **zero-cursor AX / UI Automation focus & press**, and **on-device Apple Vision OCR fallback** for Canvas/Metal apps on macOS (e.g., Blender). The native daemon (`koff-pointer-daemon` / `koff-pointer-daemon.exe`) **starts automatically** on the first MCP or CLI call when built with `pnpm build:native`.
 

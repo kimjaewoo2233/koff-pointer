@@ -117,6 +117,8 @@ describe('setup (cross-platform MCP + Skill) & daemon CLI', () => {
     expect(fs.existsSync(path.join(home, '.claude', 'skills', 'koff-pointer', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(home, '.codex', 'config.toml'))).toBe(true);
     expect(fs.existsSync(path.join(home, '.codex', 'skills', 'koff-pointer', 'SKILL.md'))).toBe(true);
+    expect(res.cliShim).toBeDefined();
+    expect(fs.existsSync(res.cliShim!.shimPath)).toBe(true);
   });
 
   it('rejects socket paths exceeding 103 UTF-8 bytes on POSIX', () => {

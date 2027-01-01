@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import * as fs from 'node:fs';
 import * as readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
 import {
   createDefaultToolRegistry,
@@ -141,10 +142,16 @@ function startStdioServer(): void {
   });
 }
 
-const isEntrypoint =
-  typeof process.argv[1] === 'string' &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+export function isDirectEntrypoint(metaUrl: string, argv1: string | undefined): boolean {
+  if (typeof argv1 !== 'string' || !argv1) return false;
+  if (metaUrl === pathToFileURL(argv1).href) return true;
+  try {
+    return fs.realpathSync(fileURLToPath(metaUrl)) === fs.realpathSync(argv1);
+  } catch {
+    return false;
+  }
+}
 
-if (isEntrypoint) {
+if (isDirectEntrypoint(import.meta.url, process.argv[1])) {
   startStdioServer();
 }

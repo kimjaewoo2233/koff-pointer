@@ -87,6 +87,12 @@ try {
       throw new Error(`Expected Windows daemon binary not found: ${winExe}`);
     }
     copyDirDereference(winBinDir, path.join(stageDir, 'native', 'win-core', 'bin'));
+    // Strip debug symbol files from release bundles
+    for (const entry of fs.readdirSync(path.join(stageDir, 'native', 'win-core', 'bin'))) {
+      if (entry.toLowerCase().endsWith('.pdb')) {
+        fs.unlinkSync(path.join(stageDir, 'native', 'win-core', 'bin', entry));
+      }
+    }
   }
 
   // TypeScript workspace packages
@@ -150,6 +156,34 @@ try {
   }
   process.stdout.write(`Smoke OK: ${smoke.stdout.trim()}\n`);
 
+  // Verify standalone @koff-pointer/core resolves the bundled daemon inside stageDir (never cwd)
+  const stagedCoreEntry = path.join(stageDir, 'node_modules', '@koff-pointer', 'core', 'dist', 'index.js');
+  const resolveCheckScript = `
+    import { pathToFileURL } from 'node:url';
+    import * as fs from 'node:fs';
+    import * as path from 'node:path';
+    const mod = await import(pathToFileURL(process.argv[1]).href);
+    const resolved = mod.resolveDaemonBinary(undefined, { platform: process.argv[2], cwd: process.argv[3], env: {} });
+    const stageReal = fs.realpathSync(process.argv[4]);
+    const resReal = resolved ? fs.realpathSync(resolved) : null;
+    if (!resReal || !resReal.startsWith(stageReal + path.sep)) {
+      console.error('Staged daemon resolution failed:', { resolved, stageReal });
+      process.exit(1);
+    }
+    console.log(resolved);
+  `;
+  const daemonSmoke = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', resolveCheckScript, stagedCoreEntry, targetPlatform, os.tmpdir(), stageDir],
+    { cwd: os.tmpdir(), encoding: 'utf8' },
+  );
+  if (daemonSmoke.status !== 0) {
+    throw new Error(
+      `Staged daemon resolution smoke check failed (status=${daemonSmoke.status}):\nstdout=${daemonSmoke.stdout}\nstderr=${daemonSmoke.stderr}`,
+    );
+  }
+  process.stdout.write(`Daemon resolve OK: ${daemonSmoke.stdout.trim()}\n`);
+
   // Create archive
   fs.mkdirSync(outDir, { recursive: true });
   if (fs.existsSync(archivePath)) fs.unlinkSync(archivePath);
@@ -164,12 +198,28 @@ try {
   } else {
     const srcEsc = stageDir.replace(/'/g, "''");
     const dstEsc = archivePath.replace(/'/g, "''");
-    const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; if (Test-Path -LiteralPath '${dstEsc}') { Remove-Item -LiteralPath '${dstEsc}' -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory('${srcEsc}', '${dstEsc}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`;
+    // Build zip explicitly with POSIX '/' entry separators for cross-platform unzip compatibility
+    const psCmd = [
+      'Add-Type -AssemblyName System.IO.Compression',
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      `$root = (Get-Item -LiteralPath '${srcEsc}').FullName`,
+      `$dst = '${dstEsc}'`,
+      'if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Force }',
+      '$zip = [System.IO.Compression.ZipFile]::Open($dst, [System.IO.Compression.ZipArchiveMode]::Create)',
+      'try {',
+      '  Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object {',
+      "    $rel = $_.FullName.Substring($root.Length).TrimStart('\\', '/').Replace('\\', '/')",
+      '    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null',
+      '  }',
+      '} finally {',
+      '  $zip.Dispose()',
+      '}',
+    ].join('; ');
     const zipRes = spawnSync('powershell', ['-NoProfile', '-Command', psCmd], {
       stdio: 'inherit',
     });
     if (zipRes.status !== 0) {
-      throw new Error(`ZipFile.CreateFromDirectory failed with exit code ${zipRes.status}`);
+      throw new Error(`ZipFile POSIX-entry packaging failed with exit code ${zipRes.status}`);
     }
   }
 

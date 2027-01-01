@@ -4,11 +4,11 @@
 
 ## One-Line Install & Auto-Register (MCP + SKILL.md)
 
-- **macOS** (requires Node 20+, pnpm 10+, Xcode Command Line Tools / Swift 5.9+):
+- **macOS** (requires Node 20+; downloads SHA-256 verified prebuilt binary by default):
   ```bash
   curl -fsSL https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.sh | bash
   ```
-- **Windows PowerShell** (requires Node 20+, pnpm 10+, .NET 8+ SDK):
+- **Windows PowerShell** (requires Node 20+; downloads SHA-256 verified prebuilt binary by default):
   ```powershell
   irm https://raw.githubusercontent.com/kimjaewoo2233/koff-pointer/main/scripts/install.ps1 | iex
   ```
@@ -30,7 +30,7 @@ Auto-configures both MCP and `SKILL.md` non-destructively:
 
 ## 6 MCP Tools (`@koff-pointer/mcp`, stdio JSON-RPC 2.0)
 
-- `pointer_status` — Daemon version (`0.5.0`), permissions, displays, active cursors, locks, pause state, token telemetry.
+- `pointer_status` — Daemon version (`0.5.2`), permissions, displays, active cursors, locks, pause state, token telemetry.
 - `pointer_skin` — Configure session cursor skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`).
 - `pointer_snapshot` — BFS + viewport-prioritized scan (`mode: "auto"|"compact"|"diff"|"topk"|"raw"`, `ocrFallback`, `windowId`, `maxDepth: 1..24`, `maxVisited`).
 - `pointer_batch` — Atomic 11-action sequence `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` with optional `app#windowId` lock & `waitMs`.

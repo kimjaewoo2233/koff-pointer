@@ -160,6 +160,19 @@ describe('koff-pointer physics, skin presets & v0.4 schemas', () => {
       'utf8',
     );
     expect(winRouter).toContain(`DaemonVersion = "${rootVersion}"`);
+
+    const mcpTools = fs.readFileSync(path.join(ROOT_DIR, 'packages/mcp/src/tools.ts'), 'utf8');
+    expect(mcpTools).toContain(`Return 120Hz daemon status (v${rootVersion})`);
+
+    const agentsMd = fs.readFileSync(path.join(ROOT_DIR, 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toContain(`\`koff-pointer\` (\`v${rootVersion}\`)`);
+
+    const skillMd = fs.readFileSync(path.join(ROOT_DIR, 'skills/koff-pointer/SKILL.md'), 'utf8');
+    expect(skillMd).toContain(`# koff-pointer (v${rootVersion})`);
+    expect(skillMd).toContain(`Daemon version (\`${rootVersion}\`)`);
+
+    const llmsTxt = fs.readFileSync(path.join(ROOT_DIR, 'llms.txt'), 'utf8');
+    expect(llmsTxt).toContain(`Daemon version (\`${rootVersion}\`)`);
   });
 
   it('minimum-jerk obeys boundary conditions and monotonicity', () => {
