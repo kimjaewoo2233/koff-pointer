@@ -265,6 +265,10 @@ describe('semantic anchors, scroll_into_view schema & self-healing batch', () =>
       'mouseEventSource:',
       'activateIgnoringOtherApps',
       'NSApp.activate',
+      'kAXFocusedAttribute',
+      'kAXMainAttribute',
+      'kAXFrontmostAttribute',
+      'kAXRaiseAction',
     ];
     for (const file of swiftFiles) {
       const content = fs.readFileSync(file, 'utf8');
@@ -277,7 +281,7 @@ describe('semantic anchors, scroll_into_view schema & self-healing batch', () =>
     collectFiles(path.join(repoRoot, 'native', 'win-core', 'KoffPointerWinCore'), '.cs', csFiles);
     collectFiles(path.join(repoRoot, 'native', 'win-core', 'KoffPointerWinDaemon'), '.cs', csFiles);
     const forbiddenWinRegex =
-      /\b(SetCursorPos|SendInput|mouse_event|ClipCursor|SetForegroundWindow|SwitchToThisWindow)\s*\(|Cursor\.Position|\.SetFocus\s*\(/;
+      /\b(SetCursorPos|SendInput|mouse_event|ClipCursor|SetForegroundWindow|SwitchToThisWindow|BringWindowToTop|SetActiveWindow)\s*\(|Cursor\.Position|\.SetFocus\s*\(/;
     for (const file of csFiles) {
       const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {

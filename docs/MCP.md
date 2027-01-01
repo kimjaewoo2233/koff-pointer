@@ -223,4 +223,4 @@ On both **macOS** and **Windows**, `koff-pointer` strictly enforces **zero physi
 - **Halt tokens (`halted: true`, `retryable: false`, `forbidPhysicalFallback: true`)**:
   - `paused-by-human`, `yielded-to-human`
   - `blocked-secure-field`, `blocked-secure-event-input`, `blocked-by-safety-guard*`
-  - `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `blocked-target-warped-cursor`, `non-intrusive-unsupported:*`
+  - `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `blocked-target-warped-cursor`, `blocked-target-stole-focus`, `non-intrusive-unsupported:*`

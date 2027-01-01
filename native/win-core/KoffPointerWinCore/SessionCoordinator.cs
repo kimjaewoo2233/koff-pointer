@@ -219,15 +219,36 @@ public sealed class HumanTakeoverMonitor
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
 
     private readonly object _lock = new();
     private readonly double _moveThresholdPx;
     private bool _paused;
     private int _syntheticInputDepth;
     private double _lastHumanMoveMono;
+    private double _lastHumanKeyOrInputMono;
+    private uint? _lastInputTick;
     private POINT? _lastSample;
+
+    private static uint? QueryLastInputTick()
+    {
+        try
+        {
+            var info = new LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<LASTINPUTINFO>() };
+            return GetLastInputInfo(ref info) ? info.dwTime : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
     public double MoveThresholdPx => _moveThresholdPx;
 
@@ -253,6 +274,7 @@ public sealed class HumanTakeoverMonitor
         {
             _moveThresholdPx = DefaultMoveThresholdPx;
         }
+        _lastInputTick = QueryLastInputTick();
     }
 
     private static double MonoNow() => (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency;
@@ -272,9 +294,11 @@ public sealed class HumanTakeoverMonitor
         lock (_lock)
         {
             if (_syntheticInputDepth > 0) _syntheticInputDepth--;
-            if (_syntheticInputDepth == 0 && GetCursorPos(out var pt))
+            if (_syntheticInputDepth == 0)
             {
-                _lastSample = pt;
+                if (GetCursorPos(out var pt)) _lastSample = pt;
+                var tick = QueryLastInputTick();
+                if (tick.HasValue) _lastInputTick = tick.Value;
             }
         }
     }
@@ -289,6 +313,40 @@ public sealed class HumanTakeoverMonitor
         lock (_lock)
         {
             _lastSample = GetCursorPos(out var pt) ? pt : null;
+            _lastInputTick = QueryLastInputTick();
+        }
+    }
+
+    public void RecordHardwareInputTick(uint dwTime, uint currentTick, double? nowMono = null)
+    {
+        var now = nowMono ?? MonoNow();
+        lock (_lock)
+        {
+            if (_syntheticInputDepth > 0)
+            {
+                _lastInputTick = dwTime;
+                return;
+            }
+            if (_lastInputTick.HasValue)
+            {
+                if (dwTime != _lastInputTick.Value)
+                {
+                    _lastInputTick = dwTime;
+                    uint idleMs = unchecked(currentTick - dwTime);
+                    if (idleMs < (uint)(DefaultHoldSec * 1000.0))
+                    {
+                        var eventAt = now - (idleMs / 1000.0);
+                        if (eventAt > _lastHumanKeyOrInputMono)
+                        {
+                            _lastHumanKeyOrInputMono = eventAt;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                _lastInputTick = dwTime;
+            }
         }
     }
 
@@ -322,17 +380,28 @@ public sealed class HumanTakeoverMonitor
 
     public void SamplePointer()
     {
-        if (!GetCursorPos(out var pt)) return;
-        RecordSample(pt.X, pt.Y, MonoNow());
+        var now = MonoNow();
+        if (GetCursorPos(out var pt))
+        {
+            RecordSample(pt.X, pt.Y, now);
+        }
+        var tick = QueryLastInputTick();
+        if (tick.HasValue)
+        {
+            RecordHardwareInputTick(tick.Value, unchecked((uint)Environment.TickCount), now);
+        }
     }
+
+    public void SampleInput() => SamplePointer();
 
     public (bool Paused, bool HumanActive) State(double withinSec = DefaultHoldSec, double? nowMono = null)
     {
         var now = nowMono ?? MonoNow();
         lock (_lock)
         {
-            var humanActive = _lastHumanMoveMono > 0 && (now - _lastHumanMoveMono) < withinSec;
-            return (_paused, humanActive);
+            var moveActive = _lastHumanMoveMono > 0 && (now - _lastHumanMoveMono) < withinSec;
+            var keyActive = _lastHumanKeyOrInputMono > 0 && (now - _lastHumanKeyOrInputMono) < withinSec;
+            return (_paused, moveActive || keyActive);
         }
     }
 

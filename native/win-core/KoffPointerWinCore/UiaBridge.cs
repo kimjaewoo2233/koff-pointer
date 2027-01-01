@@ -92,7 +92,10 @@ public sealed class UiaBridge
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+    private const uint GA_ROOT = 2;
+
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
@@ -125,6 +128,7 @@ public sealed class UiaBridge
     private readonly SemaphoreSlim _waitForSemaphore = new(8, 8);
     private readonly object _warpGuardLock = new();
     private readonly HashSet<string> _warpedTargetKeys = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _focusStealTargetKeys = new(StringComparer.Ordinal);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
@@ -243,6 +247,62 @@ public sealed class UiaBridge
     {
         if (key == null) return;
         lock (_warpGuardLock) _warpedTargetKeys.Add(key);
+    }
+
+    public static bool DidTargetStealForegroundFocus(
+        int beforeFgPid,
+        int afterFgPid,
+        int targetPid,
+        double elapsedMs
+    )
+    {
+        if (targetPid <= 0 || elapsedMs > 350.0) return false;
+        if (beforeFgPid <= 0 || beforeFgPid == targetPid) return false;
+        return afterFgPid == targetPid;
+    }
+
+    private bool IsTargetFocusStealBlocked(string? key)
+    {
+        if (key == null) return false;
+        lock (_warpGuardLock) return _focusStealTargetKeys.Contains(key);
+    }
+
+    private void RecordFocusStealTarget(string? key)
+    {
+        if (key == null) return;
+        lock (_warpGuardLock) _focusStealTargetKeys.Add(key);
+    }
+
+    private static int SampleForegroundPid()
+    {
+        try
+        {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return 0;
+            GetWindowThreadProcessId(fg, out var pid);
+            return (int)pid;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
+    private static bool IsSameRootForegroundWindow(IntPtr targetHwnd)
+    {
+        if (targetHwnd == IntPtr.Zero) return false;
+        try
+        {
+            var fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+            var targetRoot = GetAncestor(targetHwnd, GA_ROOT);
+            var fgRoot = GetAncestor(fg, GA_ROOT);
+            return targetRoot != IntPtr.Zero && targetRoot == fgRoot;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private (int X, int Y)? SamplePhysicalCursorPoint()
@@ -442,6 +502,8 @@ public sealed class UiaBridge
 
     public (bool Launched, string? Reason) LaunchApp(string name, bool activate = false)
     {
+        if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+        if (_coordinator.Takeover.State().HumanActive) return (false, "yielded-to-human");
         if (activate) return (false, "blocked-foreground-activation");
         var safety = _safetyGuard.CheckAppQueryAllowed(name, "launch_app");
         if (!safety.Allowed) return (false, safety.Reason);
@@ -1231,6 +1293,10 @@ public sealed class UiaBridge
             {
                 return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
             }
+            if (IsTargetFocusStealBlocked(warpKey))
+            {
+                return new ClickExecutionOutcome(false, "blocked-target-stole-focus");
+            }
 
             // Never call SetFocus() on Windows (prevents SPI_GETSNAPTODEFBUTTON cursor jumps & caret theft).
             if (TextInputRoles.Contains(role) || isPwd)
@@ -1257,6 +1323,7 @@ public sealed class UiaBridge
 
             var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
             var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var beforeFgPid = SampleForegroundPid();
             var sw = Stopwatch.StartNew();
             var inv = TrySemanticInvoke(targetEl, defaultMethod);
             sw.Stop();
@@ -1266,6 +1333,12 @@ public sealed class UiaBridge
                 RecordWarpedTarget(warpKey);
                 _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-warped-cursor");
                 return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+            if (DidTargetStealForegroundFocus(beforeFgPid, SampleForegroundPid(), elPid, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordFocusStealTarget(warpKey);
+                _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-stole-focus");
+                return new ClickExecutionOutcome(false, "blocked-target-stole-focus");
             }
 
             if (inv.Clicked)
@@ -1319,9 +1392,11 @@ public sealed class UiaBridge
             var elBounds = BoundsOf(targetEl);
             var warpKey = WarpKey(elPid, elBounds);
             if (IsTargetWarpBlocked(warpKey)) return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            if (IsTargetFocusStealBlocked(warpKey)) return new ClickExecutionOutcome(false, "blocked-target-stole-focus");
 
             var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
             var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var beforeFgPid = SampleForegroundPid();
             var sw = Stopwatch.StartNew();
             var current = targetEl;
             var walker = TreeWalker.ControlViewWalker;
@@ -1360,6 +1435,12 @@ public sealed class UiaBridge
                 RecordWarpedTarget(warpKey);
                 _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-warped-cursor");
                 return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+            if (DidTargetStealForegroundFocus(beforeFgPid, SampleForegroundPid(), elPid, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordFocusStealTarget(warpKey);
+                _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-stole-focus");
+                return new ClickExecutionOutcome(false, "blocked-target-stole-focus");
             }
             if (riskReason != null)
             {
@@ -1409,9 +1490,11 @@ public sealed class UiaBridge
             var elBounds = BoundsOf(targetEl);
             var warpKey = WarpKey(elPid, elBounds);
             if (IsTargetWarpBlocked(warpKey)) return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            if (IsTargetFocusStealBlocked(warpKey)) return new ClickExecutionOutcome(false, "blocked-target-stole-focus");
 
             var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
             var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var beforeFgPid = SampleForegroundPid();
             var sw = Stopwatch.StartNew();
             var current = targetEl;
             var walker = TreeWalker.ControlViewWalker;
@@ -1444,6 +1527,12 @@ public sealed class UiaBridge
                 RecordWarpedTarget(warpKey);
                 _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-warped-cursor");
                 return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+            if (DidTargetStealForegroundFocus(beforeFgPid, SampleForegroundPid(), elPid, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordFocusStealTarget(warpKey);
+                _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-stole-focus");
+                return new ClickExecutionOutcome(false, "blocked-target-stole-focus");
             }
             if (riskReason != null)
             {
@@ -1702,9 +1791,15 @@ public sealed class UiaBridge
                 _safetyGuard.RecordAudit("scroll", sessionId, reference, "blocked-target-warped-cursor");
                 return (false, "blocked-target-warped-cursor");
             }
+            if (IsTargetFocusStealBlocked(sivKey))
+            {
+                _safetyGuard.RecordAudit("scroll", sessionId, reference, "blocked-target-stole-focus");
+                return (false, "blocked-target-stole-focus");
+            }
 
             var sivHumanBefore = _coordinator.Takeover.State().HumanActive;
             var sivBeforePt = sivHumanBefore ? null : SamplePhysicalCursorPoint();
+            var sivBeforeFgPid = SampleForegroundPid();
             var sivSw = Stopwatch.StartNew();
             var scrolledIntoView = false;
             try
@@ -1724,6 +1819,12 @@ public sealed class UiaBridge
                 _safetyGuard.RecordAudit("scroll", sessionId, reference, "blocked-target-warped-cursor");
                 return (false, "blocked-target-warped-cursor");
             }
+            if (DidTargetStealForegroundFocus(sivBeforeFgPid, SampleForegroundPid(), sivPid, sivSw.Elapsed.TotalMilliseconds))
+            {
+                RecordFocusStealTarget(sivKey);
+                _safetyGuard.RecordAudit("scroll", sessionId, reference, "blocked-target-stole-focus");
+                return (false, "blocked-target-stole-focus");
+            }
             if (scrolledIntoView)
             {
                 _safetyGuard.RecordAudit("scroll", sessionId, reference, "uia-scroll-into-view");
@@ -1739,9 +1840,11 @@ public sealed class UiaBridge
             var anchorBounds = BoundsOf(anchor);
             var wKey = WarpKey(anchorPid, anchorBounds);
             if (IsTargetWarpBlocked(wKey)) return (false, "blocked-target-warped-cursor");
+            if (IsTargetFocusStealBlocked(wKey)) return (false, "blocked-target-stole-focus");
 
             var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
             var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var beforeFgPid = SampleForegroundPid();
             var sw = Stopwatch.StartNew();
             if (TryStepRangeValue(anchor, dx, dy))
             {
@@ -1752,6 +1855,12 @@ public sealed class UiaBridge
                     RecordWarpedTarget(wKey);
                     _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "blocked-target-warped-cursor");
                     return (false, "blocked-target-warped-cursor");
+                }
+                if (DidTargetStealForegroundFocus(beforeFgPid, SampleForegroundPid(), anchorPid, sw.Elapsed.TotalMilliseconds))
+                {
+                    RecordFocusStealTarget(wKey);
+                    _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "blocked-target-stole-focus");
+                    return (false, "blocked-target-stole-focus");
                 }
                 _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "uia-range-step");
                 return (true, "uia-range-step");
@@ -1765,6 +1874,12 @@ public sealed class UiaBridge
                 RecordWarpedTarget(wKey);
                 _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "blocked-target-warped-cursor");
                 return (false, "blocked-target-warped-cursor");
+            }
+            if (DidTargetStealForegroundFocus(beforeFgPid, SampleForegroundPid(), anchorPid, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordFocusStealTarget(wKey);
+                _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "blocked-target-stole-focus");
+                return (false, "blocked-target-stole-focus");
             }
             if (scrolled)
             {
@@ -1984,9 +2099,14 @@ public sealed class UiaBridge
             if (!sec.Allowed) return (false, sec.Reason ?? "blocked-secure-field");
         }
 
+        if (_coordinator.Takeover.State().HumanActive && IsWindowForegroundForPid(targetPid))
+        {
+            return (false, "yielded-to-human");
+        }
+
         var normalizedText = text.Normalize(NormalizationForm.FormC);
 
-        // Tier 1: direct UIA ValuePattern / RangeValuePattern with readback verification
+        // Tier 1: direct UIA ValuePattern / RangeValuePattern with async readback retry
         if (uiaEl != null)
         {
             if (CheckCursorRisk(uiaEl))
@@ -2004,9 +2124,15 @@ public sealed class UiaBridge
                 _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "blocked-target-warped-cursor");
                 return (false, "blocked-target-warped-cursor");
             }
+            if (IsTargetFocusStealBlocked(typeWarpKey))
+            {
+                _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "blocked-target-stole-focus");
+                return (false, "blocked-target-stole-focus");
+            }
 
             var typeHumanBefore = _coordinator.Takeover.State().HumanActive;
             var typeBeforePt = typeHumanBefore ? null : SamplePhysicalCursorPoint();
+            var typeBeforeFgPid = SampleForegroundPid();
             var typeSw = Stopwatch.StartNew();
             string? tier1Method = null;
 
@@ -2020,10 +2146,16 @@ public sealed class UiaBridge
                     try { isPwd = uiaEl.Current.IsPassword; } catch { }
                     if (!isPwd && normalizedText.Length > 0)
                     {
-                        var readback = (vp.Current.Value ?? string.Empty).Normalize(NormalizationForm.FormC);
-                        if (readback.Length == 0 || (!string.Equals(readback, normalizedText, StringComparison.Ordinal) && !readback.Contains(normalizedText, StringComparison.Ordinal)))
+                        verified = false;
+                        for (var attempt = 0; attempt < 3; attempt++)
                         {
-                            verified = false;
+                            if (attempt > 0) Thread.Sleep(15);
+                            var readback = (vp.Current.Value ?? string.Empty).Normalize(NormalizationForm.FormC);
+                            if (readback.Length > 0 && (string.Equals(readback, normalizedText, StringComparison.Ordinal) || readback.Contains(normalizedText, StringComparison.Ordinal)))
+                            {
+                                verified = true;
+                                break;
+                            }
                         }
                     }
                     if (verified)
@@ -2059,6 +2191,12 @@ public sealed class UiaBridge
                 _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "blocked-target-warped-cursor");
                 return (false, "blocked-target-warped-cursor");
             }
+            if (DidTargetStealForegroundFocus(typeBeforeFgPid, SampleForegroundPid(), typePid, typeSw.Elapsed.TotalMilliseconds))
+            {
+                RecordFocusStealTarget(typeWarpKey);
+                _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "blocked-target-stole-focus");
+                return (false, "blocked-target-stole-focus");
+            }
             if (tier1Method != null)
             {
                 _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, tier1Method, normalizedText.Length);
@@ -2067,7 +2205,7 @@ public sealed class UiaBridge
         }
 
         // Tier 2: non-intrusive HWND PostMessageW(WM_CHAR) (zero SendInput, zero focus hijacking)
-        if (_coordinator.Takeover.State().HumanActive && IsWindowForegroundForPid(targetPid))
+        if (_coordinator.Takeover.State().HumanActive)
         {
             return (false, "yielded-to-human");
         }
@@ -2080,10 +2218,21 @@ public sealed class UiaBridge
         {
             return (false, "non-intrusive-unsupported:type-target-hwnd");
         }
+        if (uiaEl != null && IsSameRootForegroundWindow(targetHwnd))
+        {
+            var hasFocus = false;
+            try { hasFocus = uiaEl.Current.HasKeyboardFocus; } catch { }
+            if (!hasFocus)
+            {
+                return (false, "non-intrusive-unsupported:frontmost-focus-protected");
+            }
+        }
 
         foreach (var ch in normalizedText)
         {
-            if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+            var st = _coordinator.Takeover.State();
+            if (st.Paused) return (false, "paused-by-human");
+            if (st.HumanActive) return (false, "yielded-to-human");
             PostMessageW(targetHwnd, WM_CHAR, new IntPtr(ch), IntPtr.Zero);
         }
 
@@ -2099,7 +2248,9 @@ public sealed class UiaBridge
         string? windowId = null
     )
     {
-        if (_coordinator.Takeover.State().Paused) return (false, "paused-by-human");
+        var initialState = _coordinator.Takeover.State();
+        if (initialState.Paused) return (false, "paused-by-human");
+        if (initialState.HumanActive) return (false, "yielded-to-human");
         var trimmedApp = appName?.Trim() ?? string.Empty;
         if (trimmedApp.Length == 0)
         {

@@ -273,6 +273,7 @@ public final class AXBridge {
     private let waitForSemaphore = DispatchSemaphore(value: 8)
     private let warpGuardLock = NSLock()
     private var warpedTargetKeys = Set<String>()
+    private var focusStealTargetKeys = Set<String>()
 
     public static func didTargetWarpPhysicalCursor(
         before: CGPoint?,
@@ -287,6 +288,20 @@ public final class AXBridge {
         let rect = CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height)
             .insetBy(dx: -4.0, dy: -4.0)
         return rect.contains(after) && !rect.contains(before)
+    }
+
+    public static func didTargetStealForegroundFocus(
+        beforeFrontPid: pid_t?,
+        afterFrontPid: pid_t?,
+        targetPid: pid_t,
+        elapsedMs: Double
+    ) -> Bool {
+        guard targetPid > 0, elapsedMs <= 350.0,
+              let before = beforeFrontPid, before > 0, before != targetPid,
+              let after = afterFrontPid else {
+            return false
+        }
+        return after == targetPid
     }
 
     private func warpKey(pid: pid_t, bounds: BoundsDTO?) -> String? {
@@ -306,6 +321,43 @@ public final class AXBridge {
         warpGuardLock.lock()
         warpedTargetKeys.insert(key)
         warpGuardLock.unlock()
+    }
+
+    private func isTargetFocusStealBlocked(_ key: String?) -> Bool {
+        guard let key = key else { return false }
+        warpGuardLock.lock()
+        defer { warpGuardLock.unlock() }
+        return focusStealTargetKeys.contains(key)
+    }
+
+    private func recordFocusStealTarget(_ key: String?) {
+        guard let key = key else { return }
+        warpGuardLock.lock()
+        focusStealTargetKeys.insert(key)
+        warpGuardLock.unlock()
+    }
+
+    private func currentFrontmostPid() -> pid_t? {
+        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier, pid > 0 else {
+            return nil
+        }
+        return pid
+    }
+
+    private func isWindowCurrentlyFocused(pid: pid_t, windowId: String) -> Bool {
+        guard pid > 0, !windowId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return false
+        }
+        guard let targetWin = resolveScrollWindow(pid: pid, windowId: windowId) else {
+            return false
+        }
+        let appEl = AXUIElementCreateApplication(pid)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+              let focusedWin = Self.castAXElement(focusedRef) else {
+            return false
+        }
+        return CFEqual(targetWin, focusedWin)
     }
 
     private func isUserFrontmostPid(_ pid: pid_t) -> Bool {
@@ -954,39 +1006,16 @@ public final class AXBridge {
         guard AXUIElementGetPid(el, &elPid) == .success, elPid > 0 else {
             return (false, false, "")
         }
+        if coordinator.takeover.state().humanActive && isUserFrontmostPid(elPid) {
+            return (true, false, "yielded-to-human")
+        }
+        if isAttrSettable(el, kAXValueAttribute) || isAttrSettable(el, kAXSelectedTextAttribute) {
+            return (true, true, "ax-value-ready")
+        }
         if isUserFrontmostPid(elPid) {
-            if isAttrSettable(el, kAXValueAttribute) {
-                return (true, true, "ax-value-ready")
-            }
             return (true, false, "non-intrusive-unsupported:frontmost-focus-protected")
         }
-
-        let elBounds = boundsAttr(el)
-        let wKey = warpKey(pid: elPid, bounds: elBounds)
-        if isTargetWarpBlocked(wKey) {
-            return (true, false, "blocked-target-warped-cursor")
-        }
-
-        let humanActiveBefore = coordinator.takeover.state().humanActive
-        let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
-        let startMono = CACurrentMediaTime()
-
-        _ = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
-        var result: (handled: Bool, focused: Bool, method: String) = (false, false, "")
-        let res = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        if res == .success {
-            result = (true, true, "ax-focus")
-        } else if pressElementWalkingParents(el) {
-            result = (true, true, "ax-press")
-        }
-
-        let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
-        let afterPt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
-        if Self.didTargetWarpPhysicalCursor(before: beforePt, after: afterPt, targetBounds: elBounds, elapsedMs: elapsedMs) {
-            recordWarpedTarget(wKey)
-            return (true, false, "blocked-target-warped-cursor")
-        }
-        return result
+        return (true, true, "ax-pid-input-ready")
     }
 
     func focusInputAtPosition(x: Double, y: Double, pid: pid_t, sessionId: String) -> (focused: Bool, method: String)? {
@@ -1036,9 +1065,13 @@ public final class AXBridge {
         if isTargetWarpBlocked(wKey) {
             return (false, "blocked-target-warped-cursor")
         }
+        if isTargetFocusStealBlocked(wKey) {
+            return (false, "blocked-target-stole-focus")
+        }
 
         let humanActiveBefore = coordinator.takeover.state().humanActive
         let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+        let beforeFrontPid = currentFrontmostPid()
         let startMono = CACurrentMediaTime()
 
         _ = AXUIElementPerformAction(startEl, "AXScrollToVisible" as CFString)
@@ -1109,6 +1142,11 @@ public final class AXBridge {
         if Self.didTargetWarpPhysicalCursor(before: beforePt, after: afterPt, targetBounds: elBounds, elapsedMs: elapsedMs) {
             recordWarpedTarget(wKey)
             return (false, "blocked-target-warped-cursor")
+        }
+        let afterFrontPid = currentFrontmostPid()
+        if Self.didTargetStealForegroundFocus(beforeFrontPid: beforeFrontPid, afterFrontPid: afterFrontPid, targetPid: elPid, elapsedMs: elapsedMs) {
+            recordFocusStealTarget(wKey)
+            return (false, "blocked-target-stole-focus")
         }
         return outcome
     }
@@ -1219,8 +1257,12 @@ public final class AXBridge {
             if isTargetWarpBlocked(wKey) {
                 return (false, "blocked-target-warped-cursor")
             }
+            if isTargetFocusStealBlocked(wKey) {
+                return (false, "blocked-target-stole-focus")
+            }
             let humanActiveBefore = coordinator.takeover.state().humanActive
             let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            let beforeFrontPid = currentFrontmostPid()
             let startMono = CACurrentMediaTime()
             let confirmed = confirmElementWalkingParents(el)
             let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
@@ -1229,6 +1271,11 @@ public final class AXBridge {
                 recordWarpedTarget(wKey)
                 safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "blocked-target-warped-cursor")
                 return (false, "blocked-target-warped-cursor")
+            }
+            if Self.didTargetStealForegroundFocus(beforeFrontPid: beforeFrontPid, afterFrontPid: currentFrontmostPid(), targetPid: elPid, elapsedMs: elapsedMs) {
+                recordFocusStealTarget(wKey)
+                safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "blocked-target-stole-focus")
+                return (false, "blocked-target-stole-focus")
             }
             if confirmed {
                 safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "ax-confirm")
@@ -1307,8 +1354,12 @@ public final class AXBridge {
             if isTargetWarpBlocked(wKey) {
                 return (false, "blocked-target-warped-cursor")
             }
+            if isTargetFocusStealBlocked(wKey) {
+                return (false, "blocked-target-stole-focus")
+            }
             let humanActiveBefore = coordinator.takeover.state().humanActive
             let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            let beforeFrontPid = currentFrontmostPid()
             let startMono = CACurrentMediaTime()
             let opened = showMenuWalkingParents(el)
             let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
@@ -1317,6 +1368,11 @@ public final class AXBridge {
                 recordWarpedTarget(wKey)
                 safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "blocked-target-warped-cursor")
                 return (false, "blocked-target-warped-cursor")
+            }
+            if Self.didTargetStealForegroundFocus(beforeFrontPid: beforeFrontPid, afterFrontPid: currentFrontmostPid(), targetPid: elPid, elapsedMs: elapsedMs) {
+                recordFocusStealTarget(wKey)
+                safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "blocked-target-stole-focus")
+                return (false, "blocked-target-stole-focus")
             }
             if opened {
                 safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: okMethod)
@@ -1666,9 +1722,14 @@ public final class AXBridge {
                 safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-warped-cursor")
                 return (false, "blocked-target-warped-cursor")
             }
+            if isTargetFocusStealBlocked(wKey) {
+                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-stole-focus")
+                return (false, "blocked-target-stole-focus")
+            }
 
             let humanActiveBefore = coordinator.takeover.state().humanActive
             let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            let beforeFrontPid = currentFrontmostPid()
             let startMono = CACurrentMediaTime()
 
             let scrollIntoViewOk = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success
@@ -1678,6 +1739,11 @@ public final class AXBridge {
                 recordWarpedTarget(wKey)
                 safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-warped-cursor")
                 return (false, "blocked-target-warped-cursor")
+            }
+            if Self.didTargetStealForegroundFocus(beforeFrontPid: beforeFrontPid, afterFrontPid: currentFrontmostPid(), targetPid: pid ?? 0, elapsedMs: sivElapsedMs) {
+                recordFocusStealTarget(wKey)
+                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-stole-focus")
+                return (false, "blocked-target-stole-focus")
             }
             if scrollIntoViewOk {
                 safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll-into-view")
@@ -1744,8 +1810,12 @@ public final class AXBridge {
         if isTargetWarpBlocked(scrollWarpKey) {
             return (false, "blocked-target-warped-cursor")
         }
+        if isTargetFocusStealBlocked(scrollWarpKey) {
+            return (false, "blocked-target-stole-focus")
+        }
         let scrollHumanActive = coordinator.takeover.state().humanActive
         let scrollBeforePt = scrollHumanActive ? nil : CGEvent(source: nil)?.location
+        let scrollBeforeFrontPid = currentFrontmostPid()
         let scrollStartMono = CACurrentMediaTime()
 
         let scrollRes = axScroll(
@@ -1765,6 +1835,11 @@ public final class AXBridge {
             recordWarpedTarget(scrollWarpKey)
             safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: ref ?? appName ?? "", status: "blocked-target-warped-cursor")
             return (false, "blocked-target-warped-cursor")
+        }
+        if Self.didTargetStealForegroundFocus(beforeFrontPid: scrollBeforeFrontPid, afterFrontPid: currentFrontmostPid(), targetPid: scrollPid, elapsedMs: scrollElapsedMs) {
+            recordFocusStealTarget(scrollWarpKey)
+            safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: ref ?? appName ?? "", status: "blocked-target-stole-focus")
+            return (false, "blocked-target-stole-focus")
         }
         if scrollRes.ok {
             let targetDesc = ref ?? appName ?? "(\(Int(x ?? 0)),\(Int(y ?? 0)))"
@@ -2018,40 +2093,102 @@ public final class AXBridge {
         )
         if !secCheck.allowed { return (false, secCheck.reason) }
 
+        if coordinator.takeover.state().humanActive && isUserFrontmostPid(targetPid) {
+            return (false, "yielded-to-human")
+        }
+
         let normalizedText = text.precomposedStringWithCanonicalMapping
 
-        // Tier 1: direct AXValue write with readback verification
-        if let el = resolvedEl,
-           AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, normalizedText as CFString) == .success {
-            let role = stringAttr(el, kAXRoleAttribute)
-            var verified = true
-            if !isElSecure && !normalizedText.isEmpty && textInputRoles.contains(role) {
-                let readback = stringAttr(el, kAXValueAttribute).precomposedStringWithCanonicalMapping
-                if readback.isEmpty || (readback != normalizedText && !readback.contains(normalizedText)) {
+        // Tier 1: direct AXValue / AXSelectedText write with async readback retry (zero focus mutation)
+        if let el = resolvedEl {
+            let typeBounds = boundsAttr(el)
+            let typeKey = warpKey(pid: targetPid, bounds: typeBounds)
+            if isTargetWarpBlocked(typeKey) {
+                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "blocked-target-warped-cursor")
+                return (false, "blocked-target-warped-cursor")
+            }
+            if isTargetFocusStealBlocked(typeKey) {
+                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "blocked-target-stole-focus")
+                return (false, "blocked-target-stole-focus")
+            }
+            let typeHumanBefore = coordinator.takeover.state().humanActive
+            let typeBeforePt = typeHumanBefore ? nil : CGEvent(source: nil)?.location
+            let typeBeforeFrontPid = currentFrontmostPid()
+            let typeStartMono = CACurrentMediaTime()
+            var tier1Method: String? = nil
+
+            if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, normalizedText as CFString) == .success {
+                let role = stringAttr(el, kAXRoleAttribute)
+                var verified = true
+                if !isElSecure && !normalizedText.isEmpty && textInputRoles.contains(role) {
                     verified = false
+                    for attempt in 0..<3 {
+                        if attempt > 0 { usleep(15_000) }
+                        let readback = stringAttr(el, kAXValueAttribute).precomposedStringWithCanonicalMapping
+                        if !readback.isEmpty && (readback == normalizedText || readback.contains(normalizedText)) {
+                            verified = true
+                            break
+                        }
+                    }
+                }
+                if verified {
+                    tier1Method = "ax-value"
                 }
             }
-            if verified {
-                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "ax-value", typedCharCount: normalizedText.count)
+
+            if tier1Method == nil && !isElSecure && isAttrSettable(el, kAXSelectedTextAttribute) {
+                if AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, normalizedText as CFString) == .success {
+                    tier1Method = "ax-selected-text"
+                }
+            }
+
+            let typeElapsedMs = (CACurrentMediaTime() - typeStartMono) * 1000.0
+            let typeAfterPt = typeHumanBefore ? nil : CGEvent(source: nil)?.location
+            if Self.didTargetWarpPhysicalCursor(before: typeBeforePt, after: typeAfterPt, targetBounds: typeBounds, elapsedMs: typeElapsedMs) {
+                recordWarpedTarget(typeKey)
+                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "blocked-target-warped-cursor")
+                return (false, "blocked-target-warped-cursor")
+            }
+            if Self.didTargetStealForegroundFocus(beforeFrontPid: typeBeforeFrontPid, afterFrontPid: currentFrontmostPid(), targetPid: targetPid, elapsedMs: typeElapsedMs) {
+                recordFocusStealTarget(typeKey)
+                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "blocked-target-stole-focus")
+                return (false, "blocked-target-stole-focus")
+            }
+            if let method = tier1Method {
+                safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: method, typedCharCount: normalizedText.count)
                 return (true, nil)
             }
         }
 
-        // Tier 2: PID-scoped non-intrusive keyboard events (protect user's frontmost app focus)
-        if coordinator.takeover.state().humanActive && isUserFrontmostPid(targetPid) {
+        // Tier 2: PID-scoped non-intrusive keyboard events (zero focus stealing, protect active caret & IME)
+        if coordinator.takeover.state().humanActive {
             return (false, "yielded-to-human")
         }
-        if let el = resolvedEl, !isUserFrontmostPid(targetPid) {
-            _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        if isUserFrontmostPid(targetPid) {
+            if let wid = windowId?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty,
+               !isWindowCurrentlyFocused(pid: targetPid, windowId: wid) {
+                return (false, "non-intrusive-unsupported:frontmost-focus-protected")
+            }
+            if let el = resolvedEl {
+                guard let curFocused = focusedElement(forPid: targetPid), CFEqual(el, curFocused) else {
+                    return (false, "non-intrusive-unsupported:frontmost-focus-protected")
+                }
+            }
         }
 
         guard let src = CGEventSource(stateID: .privateState) else { return (false, "no-event-source") }
+        let t2FrontBefore = currentFrontmostPid()
+        let t2Start = CACurrentMediaTime()
         let utf16 = Array(normalizedText.utf16)
         let chunkSize = 16
         var offset = 0
         while offset < utf16.count {
-            if coordinator.takeover.state().paused {
+            let st = coordinator.takeover.state()
+            if st.paused {
                 return (false, "paused-by-human")
+            }
+            if st.humanActive {
+                return (false, "yielded-to-human")
             }
             let end = min(offset + chunkSize, utf16.count)
             let chunk = Array(utf16[offset..<end])
@@ -2071,6 +2208,11 @@ public final class AXBridge {
                 usleep(12_000)
             }
         }
+        let t2ElapsedMs = (CACurrentMediaTime() - t2Start) * 1000.0
+        if Self.didTargetStealForegroundFocus(beforeFrontPid: t2FrontBefore, afterFrontPid: currentFrontmostPid(), targetPid: targetPid, elapsedMs: t2ElapsedMs) {
+            safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: ref ?? trimmedApp, status: "blocked-target-stole-focus")
+            return (false, "blocked-target-stole-focus")
+        }
         let targetDesc = ref ?? (!trimmedApp.isEmpty ? trimmedApp : "pid:\(targetPid)")
         safetyGuard.recordAudit(action: "type_text", sessionId: sessionId, target: targetDesc, status: "post-to-pid", typedCharCount: text.count)
         return (true, nil)
@@ -2083,8 +2225,12 @@ public final class AXBridge {
         appName: String? = nil,
         windowId: String? = nil
     ) -> (pressed: Bool, reason: String?) {
-        if coordinator.takeover.state().paused {
+        let initialState = coordinator.takeover.state()
+        if initialState.paused {
             return (false, "paused-by-human")
+        }
+        if initialState.humanActive {
+            return (false, "yielded-to-human")
         }
         guard let trimmedApp = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedApp.isEmpty else {
             return (false, "non-intrusive-unsupported:missing-target-app")
@@ -2098,6 +2244,11 @@ public final class AXBridge {
         let pid = targetApp.processIdentifier
         if !validateWindowIfProvided(pid: pid, windowId: windowId) {
             return (false, "window-not-found")
+        }
+        if isUserFrontmostPid(pid),
+           let wid = windowId?.trimmingCharacters(in: .whitespacesAndNewlines), !wid.isEmpty,
+           !isWindowCurrentlyFocused(pid: pid, windowId: wid) {
+            return (false, "non-intrusive-unsupported:frontmost-focus-protected")
         }
 
         let appCheck = safetyGuard.checkAppAllowed(AppIdentity.from(targetApp), action: "press_key")

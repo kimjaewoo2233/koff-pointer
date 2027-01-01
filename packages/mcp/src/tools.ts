@@ -65,7 +65,7 @@ export function isHaltDetail(detail: unknown): detail is string {
 
 export function extractHaltReasonFromError(message: string): string | null {
   const m = message.match(
-    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-physical-mode-disabled|blocked-foreground-activation|blocked-target-warped-cursor|blocked-by-safety-guard[^\s"']*|non-intrusive-unsupported(?::[^\s"']*)?)/,
+    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-physical-mode-disabled|blocked-foreground-activation|blocked-target-warped-cursor|blocked-target-stole-focus|blocked-by-safety-guard[^\s"']*|non-intrusive-unsupported(?::[^\s"']*)?)/,
   );
   return m ? m[1] : null;
 }

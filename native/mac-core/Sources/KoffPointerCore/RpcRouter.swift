@@ -246,6 +246,7 @@ private func isSafetyOrHumanHalt(_ detail: String) -> Bool {
     detail == "blocked-physical-mode-disabled" ||
     detail == "blocked-foreground-activation" ||
     detail == "blocked-target-warped-cursor" ||
+    detail == "blocked-target-stole-focus" ||
     detail == "focus-locked-by-other-session" ||
     detail.hasPrefix("blocked-by-safety-guard") ||
     detail.hasPrefix("non-intrusive-unsupported")
@@ -668,6 +669,9 @@ final class BatchActionRegistry {
         var haltedForSafety = false
 
         for (index, step) in actions.enumerated() {
+            if context.compositor.isLiveOverlayActive {
+                context.coordinator.takeover.samplePhysicalInput()
+            }
             if isCancelled() { break }
             let kind = step.action.lowercased()
             let outcome: StepOutcome
@@ -748,6 +752,9 @@ public final class RpcRouter {
 
     public func dispatch(_ req: RpcRequest, isCancelled: @escaping () -> Bool = { false }) -> RpcResponse {
         let sid = req.sessionId ?? "default"
+        if context.compositor.isLiveOverlayActive && req.cmd != "status" && req.cmd != "ping" {
+            context.coordinator.takeover.samplePhysicalInput()
+        }
         guard let handler = handlers[req.cmd] else {
             return .failure(id: req.id, "Unknown command: \(req.cmd)")
         }

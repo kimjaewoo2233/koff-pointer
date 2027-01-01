@@ -88,6 +88,12 @@ public sealed class RpcRouter
     public RpcResponse Dispatch(RpcRequest req, Func<bool>? isCancelled = null)
     {
         var sid = string.IsNullOrWhiteSpace(req.SessionId) ? "default" : req.SessionId!;
+        if (!_ctx.Compositor.IsHeadless &&
+            !string.Equals(req.Cmd, "status", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(req.Cmd, "ping", StringComparison.OrdinalIgnoreCase))
+        {
+            _ctx.Coordinator.Takeover.SampleInput();
+        }
         if (!_handlers.TryGetValue(req.Cmd, out var handler))
         {
             return RpcResponse.Failure(req.Id, $"Unknown command: {req.Cmd}");
@@ -127,6 +133,7 @@ public sealed class RpcRouter
         detail == "blocked-physical-mode-disabled" ||
         detail == "blocked-foreground-activation" ||
         detail == "blocked-target-warped-cursor" ||
+        detail == "blocked-target-stole-focus" ||
         detail == "focus-locked-by-other-session" ||
         detail.StartsWith("blocked-by-safety-guard", StringComparison.Ordinal) ||
         detail.StartsWith("non-intrusive-unsupported", StringComparison.Ordinal);
@@ -790,6 +797,10 @@ public sealed class RpcRouter
 
             for (var i = 0; i < req.Actions.Count; i++)
             {
+                if (!ctx.Compositor.IsHeadless)
+                {
+                    ctx.Coordinator.Takeover.SampleInput();
+                }
                 if (isCancelled()) break;
                 var step = req.Actions[i];
                 var kind = (step.Action ?? "").Trim().ToLowerInvariant();

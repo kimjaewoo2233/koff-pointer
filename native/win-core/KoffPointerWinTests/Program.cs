@@ -359,6 +359,21 @@ internal static class Program
         AssertTrue(statusResp.Ok, "status ok");
         AssertEqual((bool?)statusResp.Data?["strictNonIntrusive"], true, "strictNonIntrusive true");
         AssertEqual((int?)statusResp.Data?["nonIntrusivePolicyVersion"], 2, "policy v2");
+
+        // ForegroundFocusTripwire & keyboard/hardware input takeover detection
+        AssertTrue(UiaBridge.DidTargetStealForegroundFocus(100, 200, 200, 40.0), "focus theft detected");
+        AssertTrue(!UiaBridge.DidTargetStealForegroundFocus(200, 200, 200, 40.0), "already foreground not theft");
+        AssertTrue(!UiaBridge.DidTargetStealForegroundFocus(100, 300, 200, 40.0), "unrelated app focus switch not theft");
+        AssertTrue(!UiaBridge.DidTargetStealForegroundFocus(100, 200, 200, 500.0), "slow focus change not theft");
+
+        var kbMon = new HumanTakeoverMonitor(new Dictionary<string, string?>());
+        kbMon.RecordHardwareInputTick(1000, 6000, 10.0); // stale baseline re-seed (idleMs=5000 >= 1250)
+        AssertTrue(!kbMon.State(1.25, 10.1).HumanActive, "initial key tick baseline stays inactive");
+        kbMon.RecordHardwareInputTick(1100, 1200, 11.0); // idleMs=100 < 1250
+        AssertTrue(kbMon.State(1.25, 11.1).HumanActive, "fresh hardware input tick flips HumanActive");
+        AssertTrue(!kbMon.State(1.25, 12.5).HumanActive, "HumanActive expires after hold window");
+        kbMon.RecordHardwareInputTick(2000, 7000, 20.0); // idleMs=5000 >= 1250
+        AssertTrue(!kbMon.State(1.25, 20.0).HumanActive, "stale hardware input tick re-baselines silently");
     }
 
     private static void TestCursorRendererSvgAndOverlayEviction()

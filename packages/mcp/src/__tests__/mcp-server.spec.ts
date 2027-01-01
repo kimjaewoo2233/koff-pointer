@@ -287,6 +287,7 @@ describe('@koff-pointer/mcp server & halt contract', () => {
       'blocked-physical-mode-disabled',
       'blocked-foreground-activation',
       'blocked-target-warped-cursor',
+      'blocked-target-stole-focus',
       'non-intrusive-unsupported:drag',
       'non-intrusive-unsupported:click',
       'non-intrusive-unsupported:ocr-target',

@@ -145,7 +145,7 @@ jobs:
         shell: pwsh
         run: |
           $files = Get-ChildItem -Path native/win-core/KoffPointerWinCore, native/win-core/KoffPointerWinDaemon -Filter *.cs -Recurse
-          $pattern = '\b(SetCursorPos|SendInput|mouse_event|ClipCursor|SetForegroundWindow|SwitchToThisWindow)\s*\(|Cursor\.Position|\.SetFocus\s*\('
+          $pattern = '\b(SetCursorPos|SendInput|mouse_event|ClipCursor|SetForegroundWindow|SwitchToThisWindow|BringWindowToTop|SetActiveWindow)\s*\(|Cursor\.Position|\.SetFocus\s*\('
           $hits = @()
           foreach ($f in $files) {
             $lines = Get-Content $f.FullName

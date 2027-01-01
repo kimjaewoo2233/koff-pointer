@@ -234,6 +234,12 @@ public final class OverlayCompositor {
     private var overlays: [DisplayOverlay] = []
     private var screenObserverInstalled = false
 
+    public var isLiveOverlayActive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return screenObserverInstalled
+    }
+
     public init(coordinator: SessionCoordinator = .shared) {
         self.coordinator = coordinator
         let now = CACurrentMediaTime()

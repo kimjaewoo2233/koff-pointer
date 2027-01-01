@@ -1002,7 +1002,7 @@ final class KoffPointerCoreTests: XCTestCase {
 
         let keyWhileHuman = ax.pressKey(key: "return", modifiers: [], sessionId: "s1", appName: missingApp, windowId: nil)
         XCTAssertFalse(keyWhileHuman.pressed)
-        XCTAssertEqual(keyWhileHuman.reason, "app-not-running")
+        XCTAssertEqual(keyWhileHuman.reason, "yielded-to-human")
 
         // Explicit paused state blocks both typeText and pressKey immediately
         coord.takeover.setPaused(true)
@@ -1231,9 +1231,31 @@ final class KoffPointerCoreTests: XCTestCase {
 
         // Click strategy halt short-circuit prevents falling through after warp/focus/security blocks
         XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "blocked-target-warped-cursor"))
+        XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "blocked-target-stole-focus"))
         XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "blocked-secure-field"))
         XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "non-intrusive-unsupported:frontmost-focus-protected"))
         XCTAssertFalse(AXBridge.shouldShortCircuitClickStrategy(method: ""))
         XCTAssertFalse(AXBridge.shouldShortCircuitClickStrategy(method: "non-intrusive-unsupported:click"))
+
+        // ForegroundFocusTripwire detects background target stealing OS focus
+        XCTAssertTrue(AXBridge.didTargetStealForegroundFocus(beforeFrontPid: 100, afterFrontPid: 200, targetPid: 200, elapsedMs: 40.0))
+        XCTAssertFalse(AXBridge.didTargetStealForegroundFocus(beforeFrontPid: 200, afterFrontPid: 200, targetPid: 200, elapsedMs: 40.0))
+        XCTAssertFalse(AXBridge.didTargetStealForegroundFocus(beforeFrontPid: 100, afterFrontPid: 300, targetPid: 200, elapsedMs: 40.0))
+        XCTAssertFalse(AXBridge.didTargetStealForegroundFocus(beforeFrontPid: 100, afterFrontPid: 200, targetPid: 200, elapsedMs: 500.0))
+    }
+
+    func testHumanTakeoverKeyboardCounterDetectionAndStaleRebaseline() {
+        let mon = HumanTakeoverMonitor(env: [:])
+        mon.recordPhysicalKeyCounter(10, idleSec: 5.0, now: 100.0)
+        XCTAssertFalse(mon.state(withinSec: 1.25, now: 100.1).humanActive)
+
+        // Fresh key press within hold window -> humanActive true
+        mon.recordPhysicalKeyCounter(11, idleSec: 0.1, now: 101.0)
+        XCTAssertTrue(mon.state(withinSec: 1.25, now: 101.1).humanActive)
+        XCTAssertFalse(mon.state(withinSec: 1.25, now: 102.5).humanActive)
+
+        // Stale counter change (idleSec >= 1.25s) re-baselines silently without flagging humanActive
+        mon.recordPhysicalKeyCounter(12, idleSec: 5.0, now: 110.0)
+        XCTAssertFalse(mon.state(withinSec: 1.25, now: 110.0).humanActive)
     }
 }

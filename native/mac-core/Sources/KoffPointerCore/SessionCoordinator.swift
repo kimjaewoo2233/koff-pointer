@@ -214,7 +214,21 @@ public final class HumanTakeoverMonitor {
     private var lastPhysicalPos: CGPoint?
     private var lastSampleAt: Double?
     private var lastPhysicalMoveAt: Double = 0.0
+    private var lastHidKeyCounter: UInt64?
+    private var lastPhysicalKeyAt: Double = 0.0
     private var syntheticInputDepth: Int = 0
+
+    private static func currentHidKeyboardCounter() -> UInt64 {
+        let kd = UInt64(CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown))
+        let fl = UInt64(CGEventSource.counterForEventType(.hidSystemState, eventType: .flagsChanged))
+        return kd &+ fl
+    }
+
+    private static func currentHidKeyboardIdleSec() -> Double {
+        let kd = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+        let fl = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .flagsChanged)
+        return min(kd, fl)
+    }
 
     public init(env: [String: String] = ProcessInfo.processInfo.environment) {
         if let raw = env["KOFF_POINTER_TAKEOVER_PX"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -223,6 +237,7 @@ public final class HumanTakeoverMonitor {
         } else {
             self.moveThresholdPx = Self.defaultMoveThresholdPx
         }
+        self.lastHidKeyCounter = Self.currentHidKeyboardCounter()
     }
 
     public func thresholdPx() -> Double {
@@ -231,9 +246,11 @@ public final class HumanTakeoverMonitor {
 
     public func resetSampleBaseline() {
         let loc = CGEvent(source: nil)?.location
+        let keyCounter = Self.currentHidKeyboardCounter()
         let now = CACurrentMediaTime()
         lock.lock()
         lastPhysicalPos = loc
+        lastHidKeyCounter = keyCounter
         lastSampleAt = now
         lock.unlock()
     }
@@ -246,10 +263,12 @@ public final class HumanTakeoverMonitor {
             return
         }
         let loc = CGEvent(source: nil)?.location
+        let keyCounter = Self.currentHidKeyboardCounter()
         lock.lock()
         let stillFresh = lastPhysicalPos != nil && lastSampleAt != nil && (now - lastSampleAt!) <= Self.defaultHoldSec
         if !stillFresh {
             lastPhysicalPos = loc
+            lastHidKeyCounter = keyCounter
             lastSampleAt = now
         }
         lock.unlock()
@@ -263,11 +282,13 @@ public final class HumanTakeoverMonitor {
 
     public func endSyntheticInput() {
         let loc = CGEvent(source: nil)?.location
+        let keyCounter = Self.currentHidKeyboardCounter()
         let now = CACurrentMediaTime()
         lock.lock()
         syntheticInputDepth = max(0, syntheticInputDepth - 1)
         if syntheticInputDepth == 0 {
             lastPhysicalPos = loc
+            lastHidKeyCounter = keyCounter
             lastSampleAt = now
         }
         lock.unlock()
@@ -297,9 +318,42 @@ public final class HumanTakeoverMonitor {
         }
     }
 
+    public func recordPhysicalKeyCounter(_ counter: UInt64, idleSec: Double = 0.0, now: Double = CACurrentMediaTime()) {
+        lock.lock()
+        defer { lock.unlock() }
+        if syntheticInputDepth > 0 {
+            lastHidKeyCounter = counter
+            return
+        }
+        if let prev = lastHidKeyCounter {
+            if counter != prev {
+                lastHidKeyCounter = counter
+                if idleSec < Self.defaultHoldSec {
+                    let eventAt = now - max(0.0, idleSec)
+                    if eventAt > lastPhysicalKeyAt {
+                        lastPhysicalKeyAt = eventAt
+                    }
+                }
+            }
+        } else {
+            lastHidKeyCounter = counter
+        }
+    }
+
     public func samplePhysicalMouse() {
-        guard let loc = CGEvent(source: nil)?.location else { return }
-        recordPhysicalSample(point: loc, now: CACurrentMediaTime())
+        let now = CACurrentMediaTime()
+        if let loc = CGEvent(source: nil)?.location {
+            recordPhysicalSample(point: loc, now: now)
+        }
+        recordPhysicalKeyCounter(
+            Self.currentHidKeyboardCounter(),
+            idleSec: Self.currentHidKeyboardIdleSec(),
+            now: now
+        )
+    }
+
+    public func samplePhysicalInput() {
+        samplePhysicalMouse()
     }
 
     public func shouldBlockAgentInput(withinSec: Double = HumanTakeoverMonitor.defaultHoldSec, now: Double = CACurrentMediaTime()) -> Bool {
@@ -320,7 +374,9 @@ public final class HumanTakeoverMonitor {
     public func state(withinSec: Double = HumanTakeoverMonitor.defaultHoldSec, now: Double = CACurrentMediaTime()) -> (paused: Bool, humanActive: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        let humanActive = autoGuard && lastPhysicalMoveAt > 0.0 && (now - lastPhysicalMoveAt) < withinSec
+        let moveActive = lastPhysicalMoveAt > 0.0 && (now - lastPhysicalMoveAt) < withinSec
+        let keyActive = lastPhysicalKeyAt > 0.0 && (now - lastPhysicalKeyAt) < withinSec
+        let humanActive = autoGuard && (moveActive || keyActive)
         return (paused, humanActive)
     }
 }
