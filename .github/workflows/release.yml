@@ -125,10 +125,18 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Publish self-contained Windows x64 daemon
-        run: dotnet publish native/win-core/KoffPointerWinDaemon/KoffPointerWinDaemon.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o native/win-core/bin --nologo
+        run: dotnet publish native/win-core/KoffPointerWinDaemon/KoffPointerWinDaemon.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o native/win-core/bin --nologo
 
       - name: Build TypeScript packages & Studio
         run: pnpm build
+
+      - name: Live self-contained Windows daemon smoke check
+        shell: pwsh
+        env:
+          KOFF_POINTER_HEADLESS: "1"
+        run: |
+          node packages/cli/dist/cli.js status
+          node packages/cli/dist/cli.js daemon stop
 
       - name: Package standalone win32-x64 archive
         run: node scripts/package-release.mjs --platform win32 --arch x64 --out-dir dist-release

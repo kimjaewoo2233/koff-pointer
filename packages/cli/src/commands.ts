@@ -485,8 +485,8 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     };
     const daemonVersion =
       mode === 'auto' || mode === 'diff' || mode === 'compact'
-        ? (await client.status().catch(() => null))?.daemonVersion ?? '0.5.1'
-        : '0.5.1';
+        ? (await client.status().catch(() => null))?.daemonVersion ?? '0.5.2'
+        : '0.5.2';
 
     if (mode === 'auto' || mode === 'diff') {
       const cached = loadCachedSnapshot(cacheKey, {

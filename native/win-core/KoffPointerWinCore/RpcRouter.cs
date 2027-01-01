@@ -9,7 +9,7 @@ namespace KoffPointerWinCore;
 
 public sealed class DaemonContext
 {
-    public const string DaemonVersion = "0.5.1";
+    public const string DaemonVersion = "0.5.2";
     public const int NonIntrusivePolicyVersion = 2;
 
     private static readonly Lazy<(string Path, string Fingerprint)> CachedBinaryMeta = new(() =>

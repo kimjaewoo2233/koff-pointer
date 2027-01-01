@@ -94,6 +94,21 @@ const textReplacements = [
     pattern: /public const string DaemonVersion = "[^"]+";/,
     replacement: `public const string DaemonVersion = "${nextVersion}";`,
   },
+  {
+    rel: 'AGENTS.md',
+    pattern: /`koff-pointer` \(`v[^`]+`\)/,
+    replacement: `\`koff-pointer\` (\`v${nextVersion}\`)`,
+  },
+  {
+    rel: 'skills/koff-pointer/SKILL.md',
+    pattern: /# koff-pointer \(v[^)]+\)/,
+    replacement: `# koff-pointer (v${nextVersion})`,
+  },
+  {
+    rel: 'skills/koff-pointer/SKILL.md',
+    pattern: /Daemon version \(`[^`]+`\)/,
+    replacement: `Daemon version (\`${nextVersion}\`)`,
+  },
 ];
 
 const planned = [];

@@ -30,7 +30,7 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
 
 ## MCP Tools
 
-- `pointer_status` — Daemon version (`0.5.1`), permissions, displays, active cursors, locks, pause state, and token telemetry.
+- `pointer_status` — Daemon version (`0.5.2`), permissions, displays, active cursors, locks, pause state, and token telemetry.
 - `pointer_skin` — Configure session skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`). Unknown preset names throw an explicit error listing valid presets.
 - `pointer_snapshot` — BFS + viewport-prioritized AX scan (`mode: "auto" | "compact" | "diff" | "topk" | "raw"`, `ocrFallback`, `windowId`, `maxVisited`).
 - `pointer_batch` — Run `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` in one round-trip with Zod-validated schemas and dynamic lock TTL.
