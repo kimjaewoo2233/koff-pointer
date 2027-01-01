@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-macos-arm64:
     name: Package macOS arm64
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,6 +36,7 @@ jobs:
 
       - name: Verify zero physical cursor warp symbols in macOS binary
         run: |
+          lipo -archs native/mac-core/bin/koff-pointer-daemon | grep -qw arm64
           if nm -u native/mac-core/bin/koff-pointer-daemon | grep -E '_CGWarpMouseCursorPosition|_CGDisplayMoveCursorToPoint|_CGAssociateMouseAndMouseCursorPosition'; then
             echo "ERROR: Forbidden physical cursor warp symbol found!"
             exit 1
@@ -80,6 +81,7 @@ jobs:
 
       - name: Verify zero physical cursor warp symbols in macOS binary
         run: |
+          lipo -archs native/mac-core/bin/koff-pointer-daemon | grep -qw x86_64
           if nm -u native/mac-core/bin/koff-pointer-daemon | grep -E '_CGWarpMouseCursorPosition|_CGDisplayMoveCursorToPoint|_CGAssociateMouseAndMouseCursorPosition'; then
             echo "ERROR: Forbidden physical cursor warp symbol found!"
             exit 1
