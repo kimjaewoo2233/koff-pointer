@@ -14,6 +14,9 @@ import type {
   SnapshotResult,
 } from './schema.js';
 
+export const FORBID_PHYSICAL_FALLBACK_DIRECTIVE =
+  'STOP. Never fall back to physical mouse/cursor tools (e.g. agent-desktop desktop_click/desktop_mouse_move, computer-use, pyautogui, cliclick, CGEvent, SetCursorPos, SendInput) or focus-stealing scripts; report the halt to the user.';
+
 export function isHaltReason(detail: unknown): detail is string {
   if (typeof detail !== 'string') return false;
   const d = detail.trim();

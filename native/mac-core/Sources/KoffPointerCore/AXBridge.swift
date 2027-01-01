@@ -177,6 +177,9 @@ private struct AxRefClickStrategy: ClickStrategy {
             return nil // Skip AX press for .ocr targets
         }
         let outcome = bridge.performSemanticClick(el, defaultMethod: "ax-ref")
+        if AXBridge.shouldShortCircuitClickStrategy(method: outcome.method) {
+            return ClickExecutionOutcome(clicked: false, method: outcome.method)
+        }
         guard outcome.clicked else { return nil }
         return ClickExecutionOutcome(clicked: true, method: outcome.method)
     }
@@ -199,6 +202,9 @@ private struct AxPositionClickStrategy: ClickStrategy {
         }
         guard let pid = targetPid, pid > 0 else { return nil }
         let outcome = bridge.pressElementAtPosition(x: request.x, y: request.y, pid: pid)
+        if AXBridge.shouldShortCircuitClickStrategy(method: outcome.method) {
+            return ClickExecutionOutcome(clicked: false, method: outcome.method)
+        }
         guard outcome.clicked else { return nil }
         return ClickExecutionOutcome(clicked: true, method: outcome.method)
     }
@@ -928,6 +934,12 @@ public final class AXBridge {
         }
     }
 
+    public static func shouldShortCircuitClickStrategy(method: String) -> Bool {
+        return method == "blocked-target-warped-cursor" ||
+               method.hasPrefix("blocked-") ||
+               method == "non-intrusive-unsupported:frontmost-focus-protected"
+    }
+
     func focusTextInputIfApplicable(_ el: AXUIElement, sessionId: String) -> (handled: Bool, focused: Bool, method: String) {
         let role = stringAttr(el, kAXRoleAttribute)
         let isSecure = isSecureElement(el)
@@ -939,22 +951,42 @@ public final class AXBridge {
             return (true, false, sec.reason ?? "blocked-secure-field")
         }
         var elPid: pid_t = 0
-        AXUIElementGetPid(el, &elPid)
+        guard AXUIElementGetPid(el, &elPid) == .success, elPid > 0 else {
+            return (false, false, "")
+        }
         if isUserFrontmostPid(elPid) {
             if isAttrSettable(el, kAXValueAttribute) {
                 return (true, true, "ax-value-ready")
             }
             return (true, false, "non-intrusive-unsupported:frontmost-focus-protected")
         }
+
+        let elBounds = boundsAttr(el)
+        let wKey = warpKey(pid: elPid, bounds: elBounds)
+        if isTargetWarpBlocked(wKey) {
+            return (true, false, "blocked-target-warped-cursor")
+        }
+
+        let humanActiveBefore = coordinator.takeover.state().humanActive
+        let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+        let startMono = CACurrentMediaTime()
+
         _ = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
+        var result: (handled: Bool, focused: Bool, method: String) = (false, false, "")
         let res = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if res == .success {
-            return (true, true, "ax-focus")
+            result = (true, true, "ax-focus")
+        } else if pressElementWalkingParents(el) {
+            result = (true, true, "ax-press")
         }
-        if pressElementWalkingParents(el) {
-            return (true, true, "ax-press")
+
+        let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
+        let afterPt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+        if Self.didTargetWarpPhysicalCursor(before: beforePt, after: afterPt, targetBounds: elBounds, elapsedMs: elapsedMs) {
+            recordWarpedTarget(wKey)
+            return (true, false, "blocked-target-warped-cursor")
         }
-        return (false, false, "")
+        return result
     }
 
     func focusInputAtPosition(x: Double, y: Double, pid: pid_t, sessionId: String) -> (focused: Bool, method: String)? {
@@ -1621,10 +1653,6 @@ public final class AXBridge {
                 return (false, "missing-scroll-delta")
             }
             let targetDesc = ref ?? appName ?? ""
-            if AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success {
-                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll-into-view")
-                return (true, "ax-scroll-into-view")
-            }
             var pid = targetPid
             if pid == nil {
                 var elPid: pid_t = 0
@@ -1632,7 +1660,30 @@ public final class AXBridge {
                     pid = elPid
                 }
             }
-            if let elBounds = boundsAttr(el),
+            let elBounds = boundsAttr(el)
+            let wKey = warpKey(pid: pid ?? 0, bounds: elBounds)
+            if isTargetWarpBlocked(wKey) {
+                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-warped-cursor")
+                return (false, "blocked-target-warped-cursor")
+            }
+
+            let humanActiveBefore = coordinator.takeover.state().humanActive
+            let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            let startMono = CACurrentMediaTime()
+
+            let scrollIntoViewOk = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) == .success
+            let sivElapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
+            let sivAfterPt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            if Self.didTargetWarpPhysicalCursor(before: beforePt, after: sivAfterPt, targetBounds: elBounds, elapsedMs: sivElapsedMs) {
+                recordWarpedTarget(wKey)
+                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-warped-cursor")
+                return (false, "blocked-target-warped-cursor")
+            }
+            if scrollIntoViewOk {
+                safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll-into-view")
+                return (true, "ax-scroll-into-view")
+            }
+            if let elBounds = elBounds,
                let p = pid,
                let winEl = resolveScrollWindow(pid: p, windowId: windowId),
                let winBounds = boundsAttr(winEl) {
@@ -1648,6 +1699,8 @@ public final class AXBridge {
                 let winCenterX = winRect.midX
                 let needDy = winCenterY - elCenterY
                 let needDx = winCenterX - elCenterX
+                let fbStart = CACurrentMediaTime()
+                let fbBefore = humanActiveBefore ? nil : CGEvent(source: nil)?.location
                 let fallback = axScroll(
                     sessionId: sessionId,
                     appName: appName,
@@ -1659,6 +1712,13 @@ public final class AXBridge {
                     dx: needDx,
                     dy: needDy
                 )
+                let fbElapsedMs = (CACurrentMediaTime() - fbStart) * 1000.0
+                let fbAfter = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+                if Self.didTargetWarpPhysicalCursor(before: fbBefore, after: fbAfter, targetBounds: elBounds, elapsedMs: fbElapsedMs) {
+                    recordWarpedTarget(wKey)
+                    safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "blocked-target-warped-cursor")
+                    return (false, "blocked-target-warped-cursor")
+                }
                 if fallback.ok {
                     safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: "ax-scroll-into-view")
                     return (true, "ax-scroll-into-view")
@@ -1667,7 +1727,15 @@ public final class AXBridge {
             return (false, "non-intrusive-unsupported:scroll-into-view")
         }
 
-        let scrollBounds = resolvedAxEl.flatMap { boundsAttr($0) }
+        let scrollAnchorEl: AXUIElement? = resolvedAxEl ?? {
+            if let sx = x, let sy = y, let pid = targetPid {
+                return elementAtPosition(x: sx, y: sy, pid: pid) ?? resolveScrollWindow(pid: pid, windowId: windowId)
+            } else if let pid = targetPid {
+                return resolveScrollWindow(pid: pid, windowId: windowId)
+            }
+            return nil
+        }()
+        let scrollBounds = scrollAnchorEl.flatMap { boundsAttr($0) }
         let scrollPid: pid_t = targetPid ?? resolvedAxEl.flatMap { el -> pid_t? in
             var p: pid_t = 0
             return (AXUIElementGetPid(el, &p) == .success && p > 0) ? p : nil

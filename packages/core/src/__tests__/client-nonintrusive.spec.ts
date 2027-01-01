@@ -191,4 +191,115 @@ describe('KoffPointerClient non-intrusive RPC contract', () => {
     expect(seenCmds).toContain('status');
     expect(seenCmds).toContain('shutdown');
   });
+
+  it('KoffPointerClient rejects with an Error (not a resolved object) when pre-v2 respawn fails', async () => {
+    const socketPath = makeTestIpcEndpoint('kp-client-hotswap');
+    const seenCmds: string[] = [];
+    const server = net.createServer((conn) => {
+      let buf = '';
+      conn.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl = buf.indexOf('\n');
+        while (nl !== -1) {
+          const parsed = JSON.parse(buf.slice(0, nl).trim()) as RecordedRequest;
+          buf = buf.slice(nl + 1);
+          seenCmds.push(parsed.cmd);
+          if (parsed.cmd === 'status') {
+            conn.write(
+              `${JSON.stringify({
+                id: parsed.id,
+                ok: true,
+                data: {
+                  daemonVersion: '0.5.1',
+                  socketPath,
+                },
+              })}\n`,
+            );
+          } else if (parsed.cmd === 'shutdown') {
+            conn.end(`${JSON.stringify({ id: parsed.id, ok: true, data: { stopping: true } })}\n`);
+            server.close();
+          }
+          nl = buf.indexOf('\n');
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => resolve());
+    });
+    openServers.push(server);
+
+    const binDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-fakebin2-'));
+    cleanupPaths.push(binDir);
+    let fakeBin: string;
+    if (process.platform === 'win32') {
+      fakeBin = path.join(binDir, 'noop-daemon.exe');
+      fs.writeFileSync(fakeBin, 'not-a-valid-pe');
+    } else {
+      fakeBin = path.join(binDir, 'noop-daemon.sh');
+      fs.writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.chmodSync(fakeBin, 0o755);
+    }
+
+    const client = new KoffPointerClient({ socketPath, daemonBin: fakeBin, autoStart: true });
+    let caught: unknown;
+    try {
+      await client.status();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(seenCmds).toContain('status');
+    expect(seenCmds).toContain('shutdown');
+  });
+
+  it('KoffPointerClient resolves cleanly against a compliant v2 mock socket', async () => {
+    const socketPath = makeTestIpcEndpoint('kp-client-v2');
+    const server = net.createServer((conn) => {
+      let buf = '';
+      conn.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl = buf.indexOf('\n');
+        while (nl !== -1) {
+          const parsed = JSON.parse(buf.slice(0, nl).trim()) as RecordedRequest;
+          buf = buf.slice(nl + 1);
+          if (parsed.cmd === 'status') {
+            conn.write(
+              `${JSON.stringify({
+                id: parsed.id,
+                ok: true,
+                data: {
+                  daemonVersion: '0.5.1',
+                  strictNonIntrusive: true,
+                  nonIntrusivePolicyVersion: 2,
+                  socketPath,
+                  refreshRateHz: 120,
+                  accessibilityGranted: true,
+                  inputMonitoringGranted: true,
+                  rssMb: 12,
+                  screenWidth: 1440,
+                  screenHeight: 900,
+                  activeCursorCount: 0,
+                  cursors: [],
+                },
+              })}\n`,
+            );
+          }
+          nl = buf.indexOf('\n');
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => resolve());
+    });
+    openServers.push(server);
+
+    const client = new KoffPointerClient({ socketPath, autoStart: true });
+    const status = await client.status();
+    expect(status.strictNonIntrusive).toBe(true);
+    expect(status.nonIntrusivePolicyVersion).toBe(2);
+  });
 });

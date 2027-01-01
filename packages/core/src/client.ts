@@ -1,6 +1,9 @@
 import * as net from 'node:net';
 import {
+  canConnectSocket,
+  computeBinaryFingerprint,
   ensureDaemonRunning,
+  resolveDaemonBinary,
   resolveDefaultSocketPath,
   type EnsureDaemonResult,
 } from './daemon-launcher.js';
@@ -69,8 +72,11 @@ export class KoffPointerClient {
   private readonly socketPath: string;
   private readonly autoStart: boolean;
   private readonly daemonBin?: string;
+  private static readonly VERIFY_TTL_MS = 5_000;
   private reqCounter = 0;
   private verifiedDaemonCurrent = false;
+  private lastVerifiedAt = 0;
+  private lastKnownDiskFingerprint: string | null = null;
 
   constructor(options?: string | KoffPointerClientOptions) {
     if (typeof options === 'string') {
@@ -144,25 +150,52 @@ export class KoffPointerClient {
     });
   }
 
+  private shouldVerifyDaemon(): boolean {
+    if (!this.verifiedDaemonCurrent) return true;
+    const now = Date.now();
+    if (now - this.lastVerifiedAt < KoffPointerClient.VERIFY_TTL_MS) return false;
+    this.lastVerifiedAt = now;
+    const bin = resolveDaemonBinary(this.daemonBin);
+    const fp = bin ? computeBinaryFingerprint(bin) : null;
+    if (fp && fp !== this.lastKnownDiskFingerprint) {
+      return true;
+    }
+    return false;
+  }
+
   private async call<T>(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<T> {
-    if (this.autoStart && !this.verifiedDaemonCurrent && payload.cmd !== 'shutdown') {
-      this.verifiedDaemonCurrent = true;
+    if (this.autoStart && payload.cmd !== 'shutdown' && this.shouldVerifyDaemon()) {
       try {
-        await ensureDaemonRunning(this.socketPath, {
+        const ensured = await ensureDaemonRunning(this.socketPath, {
           daemonBin: this.daemonBin,
           verifyCurrent: true,
         });
-      } catch {
+        const bin = ensured.binaryPath ?? resolveDaemonBinary(this.daemonBin);
+        this.lastKnownDiskFingerprint = bin ? computeBinaryFingerprint(bin) : null;
+        this.verifiedDaemonCurrent = true;
+        this.lastVerifiedAt = Date.now();
+      } catch (verifyErr) {
         this.verifiedDaemonCurrent = false;
-        throw await this.callOnce<T>(payload, timeoutMs);
+        // Only fall back to callOnce if no native binary exists on disk AND a custom/mock daemon is still listening (e.g. Linux/test mock socket).
+        // Never swallow a shutdown/respawn failure or throw a resolved RPC payload!
+        if (!resolveDaemonBinary(this.daemonBin) && (await canConnectSocket(this.socketPath, 150))) {
+          return await this.callOnce<T>(payload, timeoutMs);
+        }
+        throw verifyErr;
       }
     }
     try {
       return await this.callOnce<T>(payload, timeoutMs);
     } catch (err) {
       if (this.autoStart && isSocketUnavailableError(err)) {
-        await this.ensureDaemon();
+        const ensured = await ensureDaemonRunning(this.socketPath, {
+          daemonBin: this.daemonBin,
+          verifyCurrent: true,
+        });
+        const bin = ensured.binaryPath ?? resolveDaemonBinary(this.daemonBin);
+        this.lastKnownDiskFingerprint = bin ? computeBinaryFingerprint(bin) : null;
         this.verifiedDaemonCurrent = true;
+        this.lastVerifiedAt = Date.now();
         return await this.callOnce<T>(payload, timeoutMs);
       }
       throw err;

@@ -21,6 +21,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        OverlayCompositor.EnsurePerMonitorV2DpiAwareness();
         var headless = args.Any(a => a == "--headless") ||
                        Environment.GetEnvironmentVariable("KOFF_POINTER_HEADLESS") == "1";
         var socketPath = ResolveDefaultPipePath();

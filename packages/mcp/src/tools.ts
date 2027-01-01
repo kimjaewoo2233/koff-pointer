@@ -2,6 +2,7 @@ import {
   AfterSnapshotOptionsSchema,
   BatchActionSchema,
   executeSelfHealingBatch,
+  FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
   isHaltReason,
   resolveSkinPreset,
   SKIN_PRESETS,
@@ -9,6 +10,8 @@ import {
   type SnapshotMode,
   type SnapshotOptimizer,
 } from '@koff-pointer/core';
+
+export { FORBID_PHYSICAL_FALLBACK_DIRECTIVE };
 
 export interface McpToolContext {
   client: KoffPointerClient;
@@ -59,9 +62,6 @@ export class McpToolRegistry {
 export function isHaltDetail(detail: unknown): detail is string {
   return isHaltReason(detail);
 }
-
-export const FORBID_PHYSICAL_FALLBACK_DIRECTIVE =
-  'STOP. Never fall back to physical mouse/cursor tools (e.g. agent-desktop desktop_click/desktop_mouse_move, computer-use, pyautogui, cliclick, CGEvent, SetCursorPos, SendInput) or focus-stealing scripts; report the halt to the user.';
 
 export function extractHaltReasonFromError(message: string): string | null {
   const m = message.match(

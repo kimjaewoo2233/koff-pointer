@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  computeBinaryFingerprint,
   KoffPointerClient,
   REQUIRED_NON_INTRUSIVE_POLICY_VERSION,
   resolveDefaultSocketPath,
@@ -43,21 +44,35 @@ function detectConflictingPhysicalMcpNames(raw: string, kind: 'mcp' | 'mcp-toml'
   if (kind === 'mcp') {
     try {
       const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
-      const keys = Object.keys(parsed?.mcpServers ?? {});
+      const entries = Object.entries(parsed?.mcpServers ?? {});
       for (const name of CONFLICTING_PHYSICAL_MCP_NAMES) {
-        if (keys.some((k) => k.toLowerCase() === name)) found.push(name);
+        const hit = entries.find(([k]) => k.toLowerCase() === name);
+        if (!hit) continue;
+        const cfg = hit[1];
+        if (cfg && typeof cfg === 'object') {
+          const rec = cfg as Record<string, unknown>;
+          if (rec.disabled === true || rec.enabled === false) continue;
+        }
+        found.push(name);
       }
       return found;
     } catch {
-      // fall through to substring check
+      // fall through to comment-stripped substring check
     }
   }
-  const lower = raw.toLowerCase();
+  const activeLines = raw
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim();
+      return !trimmed.startsWith('#') && !trimmed.startsWith('//');
+    })
+    .join('\n')
+    .toLowerCase();
   for (const name of CONFLICTING_PHYSICAL_MCP_NAMES) {
     if (
-      lower.includes(`"${name}"`) ||
-      lower.includes(`[mcp_servers.${name}]`) ||
-      lower.includes(`[mcp_servers."${name}"]`)
+      activeLines.includes(`"${name}"`) ||
+      activeLines.includes(`[mcp_servers.${name}]`) ||
+      activeLines.includes(`[mcp_servers."${name}"]`)
     ) {
       found.push(name);
     }
@@ -259,36 +274,53 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         status: 'ok',
         detail: status.daemonVersion,
       });
+    }
 
-      const policyOk =
-        status.strictNonIntrusive === true &&
-        (status.nonIntrusivePolicyVersion ?? 0) >= REQUIRED_NON_INTRUSIVE_POLICY_VERSION;
+    const policyOk =
+      status.strictNonIntrusive === true &&
+      (status.nonIntrusivePolicyVersion ?? 0) >= REQUIRED_NON_INTRUSIVE_POLICY_VERSION;
+    checks.push({
+      id: 'daemon-nonintrusive',
+      label: 'Strict non-intrusive policy',
+      status: policyOk ? 'ok' : 'warn',
+      detail: policyOk
+        ? `strict non-intrusive v${status.nonIntrusivePolicyVersion} (fingerprint=${status.binaryFingerprint ?? 'n/a'})`
+        : `running daemon predates strict non-intrusive v${REQUIRED_NON_INTRUSIVE_POLICY_VERSION} policy`,
+      ...(policyOk
+        ? {}
+        : {
+            fixHint: 'Restart daemon: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
+          }),
+    });
+
+    if (
+      status.daemonBinaryPath &&
+      isDaemonExecutableName(status.daemonBinaryPath) &&
+      fs.existsSync(daemonBin) &&
+      safeRealpath(daemonBin) !== safeRealpath(status.daemonBinaryPath)
+    ) {
       checks.push({
-        id: 'daemon-nonintrusive',
-        label: 'Strict non-intrusive policy',
-        status: policyOk ? 'ok' : 'warn',
-        detail: policyOk
-          ? `strict non-intrusive v${status.nonIntrusivePolicyVersion} (fingerprint=${status.binaryFingerprint ?? 'n/a'})`
-          : `running daemon predates strict non-intrusive v${REQUIRED_NON_INTRUSIVE_POLICY_VERSION} policy`,
-        ...(policyOk
-          ? {}
-          : {
-              fixHint: 'Restart daemon: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
-            }),
+        id: 'daemon-path-mismatch',
+        label: 'Daemon binary path',
+        status: 'warn',
+        detail: `running daemon is from another path (${status.daemonBinaryPath} != ${daemonBin})`,
+        fixHint: 'Restart daemon from this installation: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
       });
+    }
 
-      if (
-        status.daemonBinaryPath &&
-        isDaemonExecutableName(status.daemonBinaryPath) &&
-        fs.existsSync(daemonBin) &&
-        safeRealpath(daemonBin) !== safeRealpath(status.daemonBinaryPath)
-      ) {
+    if (
+      fs.existsSync(daemonBin) &&
+      status.binaryFingerprint &&
+      status.binaryFingerprint !== 'unknown'
+    ) {
+      const diskFp = computeBinaryFingerprint(daemonBin);
+      if (diskFp && diskFp !== status.binaryFingerprint) {
         checks.push({
-          id: 'daemon-path-mismatch',
-          label: 'Daemon binary path',
+          id: 'daemon-fingerprint-mismatch',
+          label: 'Daemon binary fingerprint',
           status: 'warn',
-          detail: `running daemon is from another path (${status.daemonBinaryPath} != ${daemonBin})`,
-          fixHint: 'Restart daemon from this installation: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
+          detail: `running daemon fingerprint (${status.binaryFingerprint}) differs from disk binary (${diskFp})`,
+          fixHint: 'Restart daemon to load rebuilt binary: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
         });
       }
     }

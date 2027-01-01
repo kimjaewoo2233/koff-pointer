@@ -152,15 +152,17 @@ public sealed class UiaBridge
         string? providerDescription,
         string? automationId,
         string? className,
-        string? frameworkId = null
+        string? frameworkId = null,
+        string? controlTypeName = null
     )
     {
         var desc = providerDescription ?? string.Empty;
         var aid = (automationId ?? string.Empty).Trim();
         var cls = (className ?? string.Empty).Trim();
         var fw = (frameworkId ?? string.Empty).Trim();
+        var ct = (controlTypeName ?? string.Empty).Trim();
 
-        if (cls == "#32768")
+        if (cls == "#32768" || cls == "SysShadow")
         {
             return true;
         }
@@ -170,23 +172,33 @@ public sealed class UiaBridge
             return true;
         }
 
-        var isCaptionSystemId =
+        var isNonClientSystemId =
             string.Equals(aid, "Minimize", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(aid, "Maximize", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(aid, "Restore", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(aid, "Close", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(aid, "SystemMenuBar", StringComparison.OrdinalIgnoreCase);
+            string.Equals(aid, "Help", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "SystemMenuBar", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "MenuBar", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(aid, "TitleBar", StringComparison.OrdinalIgnoreCase);
 
         var isLegacyProxy = desc.IndexOf("MSAA Proxy", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             desc.IndexOf("OLEACC", StringComparison.OrdinalIgnoreCase) >= 0;
-        if (isLegacyProxy && isCaptionSystemId)
+        if (isLegacyProxy && isNonClientSystemId)
         {
             return true;
         }
 
         // Fallback when WPF UIAutomationClient omits ProviderDescription (30107):
-        // Windows NonClient Area Provider reports empty FrameworkId and empty ClassName on caption controls.
-        if (string.IsNullOrEmpty(desc) && string.IsNullOrEmpty(fw) && string.IsNullOrEmpty(cls) && isCaptionSystemId)
+        // Windows NonClient Area Provider reports TitleBar control type or empty/Win32 framework with empty ClassName.
+        if (string.Equals(ct, "ControlType.TitleBar", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (string.IsNullOrEmpty(desc) &&
+            isNonClientSystemId &&
+            (string.IsNullOrEmpty(fw) || string.Equals(fw, "Win32", StringComparison.OrdinalIgnoreCase)) &&
+            (string.IsNullOrEmpty(cls) || cls == "#32768"))
         {
             return true;
         }
@@ -256,7 +268,13 @@ public sealed class UiaBridge
                 if (raw is string s) providerDesc = s;
             }
             var cur = el.Current;
-            return IsCursorRiskUiaProvider(providerDesc, cur.AutomationId, cur.ClassName, cur.FrameworkId);
+            return IsCursorRiskUiaProvider(
+                providerDesc,
+                cur.AutomationId,
+                cur.ClassName,
+                cur.FrameworkId,
+                cur.ControlType?.ProgrammaticName
+            );
         }
         catch
         {
@@ -1478,7 +1496,9 @@ public sealed class UiaBridge
         {
             try
             {
-                if (current.TryGetCurrentPattern(ScrollPattern.Pattern, out var pat) && pat is ScrollPattern sp)
+                if (!CheckCursorRisk(current) &&
+                    current.TryGetCurrentPattern(ScrollPattern.Pattern, out var pat) &&
+                    pat is ScrollPattern sp)
                 {
                     if (sp.Current.VerticallyScrollable || sp.Current.HorizontallyScrollable)
                     {
@@ -1502,7 +1522,9 @@ public sealed class UiaBridge
             visited++;
             try
             {
-                if (el.TryGetCurrentPattern(ScrollPattern.Pattern, out var pat) && pat is ScrollPattern sp)
+                if (!CheckCursorRisk(el) &&
+                    el.TryGetCurrentPattern(ScrollPattern.Pattern, out var pat) &&
+                    pat is ScrollPattern sp)
                 {
                     if (sp.Current.VerticallyScrollable || sp.Current.HorizontallyScrollable)
                     {
@@ -1658,6 +1680,12 @@ public sealed class UiaBridge
             }
         }
 
+        if (anchor != null && CheckCursorRisk(anchor))
+        {
+            _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+            return (false, "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+        }
+
         // Semantic scroll_into_view when dx == 0 && dy == 0 with a UIA ref
         if (dx == 0.0 && dy == 0.0)
         {
@@ -1665,16 +1693,42 @@ public sealed class UiaBridge
             {
                 return (false, "missing-scroll-delta");
             }
+            var sivPid = resolvedApp?.Pid ?? 0;
+            if (sivPid == 0) { try { sivPid = anchor.Current.ProcessId; } catch { } }
+            var sivBounds = BoundsOf(anchor);
+            var sivKey = WarpKey(sivPid, sivBounds);
+            if (IsTargetWarpBlocked(sivKey))
+            {
+                _safetyGuard.RecordAudit("scroll", sessionId, reference, "blocked-target-warped-cursor");
+                return (false, "blocked-target-warped-cursor");
+            }
+
+            var sivHumanBefore = _coordinator.Takeover.State().HumanActive;
+            var sivBeforePt = sivHumanBefore ? null : SamplePhysicalCursorPoint();
+            var sivSw = Stopwatch.StartNew();
+            var scrolledIntoView = false;
             try
             {
                 if (anchor.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var sipObj) && sipObj is ScrollItemPattern sip)
                 {
                     sip.ScrollIntoView();
-                    _safetyGuard.RecordAudit("scroll", sessionId, reference, "uia-scroll-into-view");
-                    return (true, "uia-scroll-into-view");
+                    scrolledIntoView = true;
                 }
             }
             catch { }
+            sivSw.Stop();
+            var sivAfterPt = sivHumanBefore ? null : SamplePhysicalCursorPoint();
+            if (DidTargetWarpPhysicalCursor(sivBeforePt, sivAfterPt, sivBounds, sivSw.Elapsed.TotalMilliseconds))
+            {
+                RecordWarpedTarget(sivKey);
+                _safetyGuard.RecordAudit("scroll", sessionId, reference, "blocked-target-warped-cursor");
+                return (false, "blocked-target-warped-cursor");
+            }
+            if (scrolledIntoView)
+            {
+                _safetyGuard.RecordAudit("scroll", sessionId, reference, "uia-scroll-into-view");
+                return (true, "uia-scroll-into-view");
+            }
             return (false, "non-intrusive-unsupported:scroll-into-view");
         }
 
@@ -1935,6 +1989,27 @@ public sealed class UiaBridge
         // Tier 1: direct UIA ValuePattern / RangeValuePattern with readback verification
         if (uiaEl != null)
         {
+            if (CheckCursorRisk(uiaEl))
+            {
+                _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+                return (false, "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+            }
+
+            var typePid = targetPid;
+            if (typePid == 0) { try { typePid = uiaEl.Current.ProcessId; } catch { } }
+            var typeBounds = BoundsOf(uiaEl);
+            var typeWarpKey = WarpKey(typePid, typeBounds);
+            if (IsTargetWarpBlocked(typeWarpKey))
+            {
+                _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "blocked-target-warped-cursor");
+                return (false, "blocked-target-warped-cursor");
+            }
+
+            var typeHumanBefore = _coordinator.Takeover.State().HumanActive;
+            var typeBeforePt = typeHumanBefore ? null : SamplePhysicalCursorPoint();
+            var typeSw = Stopwatch.StartNew();
+            string? tier1Method = null;
+
             try
             {
                 if (uiaEl.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp && !vp.Current.IsReadOnly)
@@ -1953,30 +2028,49 @@ public sealed class UiaBridge
                     }
                     if (verified)
                     {
-                        _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "uia-value", normalizedText.Length);
-                        return (true, null);
+                        tier1Method = "uia-value";
                     }
                 }
             }
             catch { }
 
-            try
+            if (tier1Method == null)
             {
-                if (uiaEl.TryGetCurrentPattern(RangeValuePattern.Pattern, out var rpat) &&
-                    rpat is RangeValuePattern rvp &&
-                    !rvp.Current.IsReadOnly &&
-                    double.TryParse(normalizedText, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedNum))
+                try
                 {
-                    var clamped = Math.Max(rvp.Current.Minimum, Math.Min(rvp.Current.Maximum, parsedNum));
-                    rvp.SetValue(clamped);
-                    _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "uia-range-value", normalizedText.Length);
-                    return (true, null);
+                    if (uiaEl.TryGetCurrentPattern(RangeValuePattern.Pattern, out var rpat) &&
+                        rpat is RangeValuePattern rvp &&
+                        !rvp.Current.IsReadOnly &&
+                        double.TryParse(normalizedText, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedNum))
+                    {
+                        var clamped = Math.Max(rvp.Current.Minimum, Math.Min(rvp.Current.Maximum, parsedNum));
+                        rvp.SetValue(clamped);
+                        tier1Method = "uia-range-value";
+                    }
                 }
+                catch { }
             }
-            catch { }
+
+            typeSw.Stop();
+            var typeAfterPt = typeHumanBefore ? null : SamplePhysicalCursorPoint();
+            if (DidTargetWarpPhysicalCursor(typeBeforePt, typeAfterPt, typeBounds, typeSw.Elapsed.TotalMilliseconds))
+            {
+                RecordWarpedTarget(typeWarpKey);
+                _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, "blocked-target-warped-cursor");
+                return (false, "blocked-target-warped-cursor");
+            }
+            if (tier1Method != null)
+            {
+                _safetyGuard.RecordAudit("type_text", sessionId, reference ?? trimmedApp, tier1Method, normalizedText.Length);
+                return (true, null);
+            }
         }
 
         // Tier 2: non-intrusive HWND PostMessageW(WM_CHAR) (zero SendInput, zero focus hijacking)
+        if (_coordinator.Takeover.State().HumanActive && IsWindowForegroundForPid(targetPid))
+        {
+            return (false, "yielded-to-human");
+        }
         if (targetHwnd == IntPtr.Zero && trimmedApp.Length > 0)
         {
             var resolvedApp = ResolveTargetApp(trimmedApp, windowId);

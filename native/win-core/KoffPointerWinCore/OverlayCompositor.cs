@@ -96,6 +96,21 @@ public sealed class OverlayCompositor : IDisposable
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
+    [DllImport("user32.dll")]
+    private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+    private static readonly IntPtr DpiAwarenessContextPerMonitorAwareV2 = new(-4);
+
+    /// <summary>
+    /// Idempotently activates PerMonitorV2 DPI awareness before any VirtualScreen,
+    /// UIA BoundingRectangle, or GetCursorPos calls (including headless mode).
+    /// </summary>
+    public static void EnsurePerMonitorV2DpiAwareness()
+    {
+        try { SetProcessDpiAwarenessContext(DpiAwarenessContextPerMonitorAwareV2); } catch { }
+        try { Application.SetHighDpiMode(HighDpiMode.PerMonitorV2); } catch { }
+    }
+
     [DllImport("gdi32.dll")]
     private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
 
@@ -165,7 +180,8 @@ public sealed class OverlayCompositor : IDisposable
             }
             if (m.Msg == WM_SETCURSOR)
             {
-                m.Result = IntPtr.Zero;
+                // Return TRUE (1) to stop DefWindowProc from overriding the underlying cursor shape.
+                m.Result = new IntPtr(1);
                 return;
             }
             base.WndProc(ref m);
@@ -230,6 +246,7 @@ public sealed class OverlayCompositor : IDisposable
 
     public OverlayCompositor(SessionCoordinator? coordinator = null, bool? headless = null)
     {
+        EnsurePerMonitorV2DpiAwareness();
         _coordinator = coordinator ?? SessionCoordinator.Shared;
         _headless = headless ?? DetectHeadless();
 

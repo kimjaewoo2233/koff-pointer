@@ -147,4 +147,61 @@ describe('koff-pointer doctor', () => {
     expect(conflictCheck?.status).toBe('warn');
     expect(conflictCheck?.detail).toContain('agent-desktop');
   });
+
+  it('flags non-intrusive policy on version-mismatched daemon, flags fingerprint mismatch, and ignores disabled/commented conflicts', async () => {
+    const dir = makeTmpDir();
+    const projectRoot = makeTmpDir();
+    const binDir = path.join(projectRoot, 'native', 'mac-core', 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, 'koff-pointer-daemon'), 'dummy-binary');
+
+    const geminiDir = path.join(dir, '.gemini', 'config');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          'agent-desktop': { command: 'agent-desktop', args: ['mcp'], disabled: true },
+        },
+      }),
+    );
+
+    const codexDir = path.join(dir, '.codex');
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, 'config.toml'),
+      '# [mcp_servers.computer-use]\n# command = "computer-use"\n',
+    );
+
+    const sock = path.join(dir, 'missing.sock');
+    const report = await runDoctor({
+      platform: 'darwin',
+      socketPath: sock,
+      homeDir: dir,
+      projectRoot,
+      clientFactory: () => ({
+        status: async () => ({
+          daemonVersion: '0.5.0',
+          binaryFingerprint: '1:1',
+          socketPath: sock,
+          refreshRateHz: 120,
+          accessibilityGranted: true,
+          inputMonitoringGranted: true,
+          screenRecordingGranted: true,
+          rssMb: 30,
+          screenWidth: 1440,
+          screenHeight: 900,
+          displayCount: 1,
+          activeCursorCount: 0,
+          cursors: [],
+        }),
+      }),
+    });
+
+    expect(report.checks.find((c) => c.id === 'daemon-version')?.status).toBe('warn');
+    expect(report.checks.find((c) => c.id === 'daemon-nonintrusive')?.status).toBe('warn');
+    expect(report.checks.find((c) => c.id === 'daemon-fingerprint-mismatch')?.status).toBe('warn');
+    expect(report.checks.find((c) => c.id === 'conflict-mcp-antigravity-mcp')).toBeUndefined();
+    expect(report.checks.find((c) => c.id === 'conflict-mcp-codex-mcp')).toBeUndefined();
+  });
 });

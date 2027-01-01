@@ -18,8 +18,25 @@ function resolveDefaultSocket() {
   return '/tmp/koff-pointer.sock';
 }
 
-function stopRunningDaemonBestEffort(socketPath) {
+function canConnectSocket(socketPath, timeoutMs = 150) {
   return new Promise((resolve) => {
+    const sock = net.createConnection(socketPath);
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+}
+
+async function stopRunningDaemonBestEffort(socketPath) {
+  await new Promise((resolve) => {
     const sock = net.createConnection(socketPath);
     let settled = false;
     const finish = () => {
@@ -32,10 +49,17 @@ function stopRunningDaemonBestEffort(socketPath) {
     const timer = setTimeout(finish, 800);
     sock.once('connect', () => {
       sock.write('{"id":"build-stop","cmd":"shutdown"}\n');
-      setTimeout(finish, 250);
+      setTimeout(finish, 80);
     });
     sock.once('error', finish);
   });
+
+  // Poll until the daemon socket/pipe stops accepting connections (avoids Windows .exe lock races).
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    if (!(await canConnectSocket(socketPath, 150))) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 function run(command, args) {

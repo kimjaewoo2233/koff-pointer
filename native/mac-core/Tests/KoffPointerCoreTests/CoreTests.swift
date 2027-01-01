@@ -1228,5 +1228,12 @@ final class KoffPointerCoreTests: XCTestCase {
         XCTAssertEqual(resp.data?["strictNonIntrusive"]?.value as? Bool, true)
         XCTAssertEqual(resp.data?["nonIntrusivePolicyVersion"]?.value as? Int, 2)
         XCTAssertNotNil(resp.data?["binaryFingerprint"]?.value as? String)
+
+        // Click strategy halt short-circuit prevents falling through after warp/focus/security blocks
+        XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "blocked-target-warped-cursor"))
+        XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "blocked-secure-field"))
+        XCTAssertTrue(AXBridge.shouldShortCircuitClickStrategy(method: "non-intrusive-unsupported:frontmost-focus-protected"))
+        XCTAssertFalse(AXBridge.shouldShortCircuitClickStrategy(method: ""))
+        XCTAssertFalse(AXBridge.shouldShortCircuitClickStrategy(method: "non-intrusive-unsupported:click"))
     }
 }

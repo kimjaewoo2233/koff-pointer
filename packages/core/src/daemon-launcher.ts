@@ -209,7 +209,8 @@ export async function ensureDaemonRunning(
   socketPath: string,
   options: EnsureDaemonOptions = {},
 ): Promise<EnsureDaemonResult> {
-  const existing = inflightStarts.get(socketPath);
+  const inflightKey = `${socketPath}::${options.verifyCurrent ? 'verify' : 'basic'}`;
+  const existing = inflightStarts.get(inflightKey);
   if (existing) return existing;
 
   const initiallyAlive = await canConnectSocket(socketPath);
@@ -221,7 +222,7 @@ export async function ensureDaemonRunning(
     let restarted = false;
     const binaryPath = resolveDaemonBinary(options.daemonBin);
 
-    if (await canConnectSocket(socketPath)) {
+    if (initiallyAlive) {
       if (!options.verifyCurrent) {
         return { started: false, socketPath };
       }
@@ -295,10 +296,10 @@ export async function ensureDaemonRunning(
     );
   })();
 
-  inflightStarts.set(socketPath, task);
+  inflightStarts.set(inflightKey, task);
   try {
     return await task;
   } finally {
-    inflightStarts.delete(socketPath);
+    inflightStarts.delete(inflightKey);
   }
 }

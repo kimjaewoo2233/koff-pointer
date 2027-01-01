@@ -6,6 +6,8 @@ import {
   CursorSkinSchema,
   diffSnapshots,
   executeSelfHealingBatch,
+  FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
+  isHaltReason,
   KoffPointerClient,
   MotionPresetSchema,
   queryTopKElements,
@@ -244,16 +246,27 @@ export const handleCursor: CliCommandHandler = async (args, { client }) => {
     const ref = args.flag('--ref');
     const x = arg1 !== undefined && !arg1.startsWith('--') ? Number(arg1) : undefined;
     const y = arg2 !== undefined && !arg2.startsWith('--') ? Number(arg2) : undefined;
-    printJson(
-      await client.click({
-        sessionId,
-        x: Number.isFinite(x) ? x : undefined,
-        y: Number.isFinite(y) ? y : undefined,
-        ref,
-        label: args.flag('--label'),
-        mode: args.has('--physical') ? 'physical' : 'virtual',
-      }),
-    );
+    const res = await client.click({
+      sessionId,
+      x: Number.isFinite(x) ? x : undefined,
+      y: Number.isFinite(y) ? y : undefined,
+      ref,
+      label: args.flag('--label'),
+      mode: args.has('--physical') ? 'physical' : 'virtual',
+    });
+    if (!res.clicked && isHaltReason(res.method)) {
+      process.exitCode = 1;
+      printJson({
+        ...res,
+        halted: true,
+        haltReason: res.method,
+        retryable: false,
+        forbidPhysicalFallback: true,
+        directive: FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
+      });
+      return true;
+    }
+    printJson(res);
     return true;
   }
   return false;
@@ -519,16 +532,30 @@ export const handleBatch: CliCommandHandler = async (args, { client, optimizer }
     throw new Error('--steps must be a non-empty JSON array');
   }
   const actions = parsedRaw.map((step) => BatchActionSchema.parse(step));
-  printJson(
-    await executeSelfHealingBatch(client, optimizer, {
-      sessionId,
-      appName,
-      windowId,
-      waitMs: waitMsFlag ? Number(waitMsFlag) : undefined,
-      actions,
-      autoHeal: !args.has('--no-heal'),
-    }),
-  );
+  const res = await executeSelfHealingBatch(client, optimizer, {
+    sessionId,
+    appName,
+    windowId,
+    waitMs: waitMsFlag ? Number(waitMsFlag) : undefined,
+    actions,
+    autoHeal: !args.has('--no-heal'),
+  });
+  const haltStep = Array.isArray(res.results)
+    ? res.results.find((r) => !r.ok && isHaltReason(r.detail))
+    : undefined;
+  if (haltStep) {
+    process.exitCode = 1;
+    printJson({
+      ...res,
+      halted: true,
+      haltReason: haltStep.detail,
+      retryable: false,
+      forbidPhysicalFallback: true,
+      directive: FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
+    });
+    return true;
+  }
+  printJson(res);
   return true;
 };
 

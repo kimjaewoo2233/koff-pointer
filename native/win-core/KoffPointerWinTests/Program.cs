@@ -343,6 +343,9 @@ internal static class Program
         AssertTrue(!UiaBridge.IsCursorRiskUiaProvider("Microsoft: WinForms Provider", "btnSave", "Button"), "normal WinForms safe");
         AssertTrue(UiaBridge.IsCursorRiskUiaProvider(null, "Close", "", ""), "WPF UIA fallback NonClient Close flagged");
         AssertTrue(!UiaBridge.IsCursorRiskUiaProvider(null, "Close", "Button", "WPF"), "WPF app Close button not flagged");
+        AssertTrue(UiaBridge.IsCursorRiskUiaProvider(null, "Help", "", "Win32"), "Win32 non-client Help flagged");
+        AssertTrue(UiaBridge.IsCursorRiskUiaProvider(null, "", "", "Win32", "ControlType.TitleBar"), "Win32 TitleBar flagged");
+        AssertTrue(!UiaBridge.IsCursorRiskUiaProvider(null, "Close", "Button", "Win32"), "Win32 client Close button allowed");
 
         // PhysicalCursorGuard warp tripwire
         var targetBounds = new BoundsDTO(400, 300, 120, 40);
