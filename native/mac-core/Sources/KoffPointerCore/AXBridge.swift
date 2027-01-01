@@ -265,6 +265,47 @@ public final class AXBridge {
     let refStore: RefStore
     let ocrBridge: VisionOcrBridge
     private let waitForSemaphore = DispatchSemaphore(value: 8)
+    private let warpGuardLock = NSLock()
+    private var warpedTargetKeys = Set<String>()
+
+    public static func didTargetWarpPhysicalCursor(
+        before: CGPoint?,
+        after: CGPoint?,
+        targetBounds: BoundsDTO?,
+        elapsedMs: Double
+    ) -> Bool {
+        guard let before = before, let after = after, let bounds = targetBounds else { return false }
+        guard elapsedMs <= 120.0 else { return false }
+        let dist = hypot(Double(after.x - before.x), Double(after.y - before.y))
+        guard dist > 2.0 else { return false }
+        let rect = CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height)
+            .insetBy(dx: -4.0, dy: -4.0)
+        return rect.contains(after) && !rect.contains(before)
+    }
+
+    private func warpKey(pid: pid_t, bounds: BoundsDTO?) -> String? {
+        guard pid > 0, let b = bounds else { return nil }
+        return "\(pid):\(Int(b.x / 8.0)):\(Int(b.y / 8.0))"
+    }
+
+    private func isTargetWarpBlocked(_ key: String?) -> Bool {
+        guard let key = key else { return false }
+        warpGuardLock.lock()
+        defer { warpGuardLock.unlock() }
+        return warpedTargetKeys.contains(key)
+    }
+
+    private func recordWarpedTarget(_ key: String?) {
+        guard let key = key else { return }
+        warpGuardLock.lock()
+        warpedTargetKeys.insert(key)
+        warpGuardLock.unlock()
+    }
+
+    private func isUserFrontmostPid(_ pid: pid_t) -> Bool {
+        guard pid > 0 else { return false }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+    }
 
     private let clickPipeline: [ClickStrategy] = [
         PauseGuardClickStrategy(),
@@ -288,7 +329,8 @@ public final class AXBridge {
     public static func semanticActionOrder(forRole role: String) -> [String] {
         switch role {
         case "AXPopUpButton", "AXMenuButton", "AXMenuBarItem", "AXComboBox":
-            return [kAXPressAction as String, kAXShowMenuAction as String, kAXPickAction as String, kAXConfirmAction as String]
+            // Omit kAXShowMenuAction on regular click to prevent modal Carbon/AppKit mouse capture.
+            return [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
         case "AXMenuItem":
             return [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
         case "AXSlider", "AXIncrementor":
@@ -896,6 +938,14 @@ public final class AXBridge {
         if !sec.allowed {
             return (true, false, sec.reason ?? "blocked-secure-field")
         }
+        var elPid: pid_t = 0
+        AXUIElementGetPid(el, &elPid)
+        if isUserFrontmostPid(elPid) {
+            if isAttrSettable(el, kAXValueAttribute) {
+                return (true, true, "ax-value-ready")
+            }
+            return (true, false, "non-intrusive-unsupported:frontmost-focus-protected")
+        }
         _ = AXUIElementPerformAction(el, "AXScrollToVisible" as CFString)
         let res = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         if res == .success {
@@ -947,65 +997,88 @@ public final class AXBridge {
     }
 
     func performSemanticClick(_ startEl: AXUIElement, defaultMethod: String) -> (clicked: Bool, method: String) {
+        var elPid: pid_t = 0
+        AXUIElementGetPid(startEl, &elPid)
+        let elBounds = boundsAttr(startEl)
+        let wKey = warpKey(pid: elPid, bounds: elBounds)
+        if isTargetWarpBlocked(wKey) {
+            return (false, "blocked-target-warped-cursor")
+        }
+
+        let humanActiveBefore = coordinator.takeover.state().humanActive
+        let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+        let startMono = CACurrentMediaTime()
+
         _ = AXUIElementPerformAction(startEl, "AXScrollToVisible" as CFString)
 
+        var outcome: (clicked: Bool, method: String) = (false, "")
         var current: AXUIElement? = startEl
-        for _ in 0..<4 {
+        outerLoop: for _ in 0..<4 {
             guard let el = current else { break }
             let role = stringAttr(el, kAXRoleAttribute)
             let actions = Self.semanticActionOrder(forRole: role)
             for act in actions {
                 if AXUIElementPerformAction(el, act as CFString) == .success {
-                    if act == (kAXShowMenuAction as String) {
-                        return (true, "ax-show-menu")
-                    }
                     if act == (kAXIncrementAction as String) {
-                        return (true, "ax-increment")
+                        outcome = (true, "ax-increment")
+                    } else {
+                        outcome = (true, defaultMethod)
                     }
-                    return (true, defaultMethod)
+                    break outerLoop
                 }
             }
             current = parentElement(of: el)
         }
 
         // Attribute-level non-intrusive semantic fallbacks (walk startEl + 2 parents)
-        current = startEl
-        for _ in 0..<3 {
-            guard let el = current else { break }
-            let role = stringAttr(el, kAXRoleAttribute)
+        if !outcome.clicked {
+            current = startEl
+            for _ in 0..<3 {
+                guard let el = current else { break }
+                let role = stringAttr(el, kAXRoleAttribute)
 
-            if (role == "AXCheckBox" || role == "AXSwitch") && isAttrSettable(el, kAXValueAttribute) {
-                var valRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
-                   let num = valRef as? NSNumber {
-                    let next = num.intValue == 0 ? 1 : 0
-                    if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
-                        return (true, "ax-toggle")
+                if (role == "AXCheckBox" || role == "AXSwitch") && isAttrSettable(el, kAXValueAttribute) {
+                    var valRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success,
+                       let num = valRef as? NSNumber {
+                        let next = num.intValue == 0 ? 1 : 0
+                        if AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, NSNumber(value: next)) == .success {
+                            outcome = (true, "ax-toggle")
+                            break
+                        }
                     }
                 }
-            }
 
-            if (role == "AXDisclosureTriangle" || role == "AXRow") && isAttrSettable(el, kAXDisclosingAttribute) {
-                var valRef: CFTypeRef?
-                let currentBool = (AXUIElementCopyAttributeValue(el, kAXDisclosingAttribute as CFString, &valRef) == .success)
-                    ? ((valRef as? Bool) ?? false)
-                    : false
-                let nextVal: CFBoolean = currentBool ? kCFBooleanFalse : kCFBooleanTrue
-                if AXUIElementSetAttributeValue(el, kAXDisclosingAttribute as CFString, nextVal) == .success {
-                    return (true, "ax-disclose")
+                if (role == "AXDisclosureTriangle" || role == "AXRow") && isAttrSettable(el, kAXDisclosingAttribute) {
+                    var valRef: CFTypeRef?
+                    let currentBool = (AXUIElementCopyAttributeValue(el, kAXDisclosingAttribute as CFString, &valRef) == .success)
+                        ? ((valRef as? Bool) ?? false)
+                        : false
+                    let nextVal: CFBoolean = currentBool ? kCFBooleanFalse : kCFBooleanTrue
+                    if AXUIElementSetAttributeValue(el, kAXDisclosingAttribute as CFString, nextVal) == .success {
+                        outcome = (true, "ax-disclose")
+                        break
+                    }
                 }
-            }
 
-            if (role == "AXTab" || role == "AXRadioButton" || role == "AXRow") && isAttrSettable(el, kAXSelectedAttribute) {
-                if AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
-                    return (true, "ax-select")
+                if (role == "AXTab" || role == "AXRadioButton" || role == "AXRow") && isAttrSettable(el, kAXSelectedAttribute) {
+                    if AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+                        outcome = (true, "ax-select")
+                        break
+                    }
                 }
-            }
 
-            current = parentElement(of: el)
+                current = parentElement(of: el)
+            }
         }
 
-        return (false, "")
+        let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
+        let afterPt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+        if Self.didTargetWarpPhysicalCursor(before: beforePt, after: afterPt, targetBounds: elBounds, elapsedMs: elapsedMs) {
+            recordWarpedTarget(wKey)
+            return (false, "blocked-target-warped-cursor")
+        }
+        return outcome
     }
 
     private func performActionWalkingParents(_ startEl: AXUIElement, actions: [String]) -> Bool {
@@ -1093,20 +1166,40 @@ public final class AXBridge {
         }
 
         var isOcrTarget = false
+        var targetAxEl: AXUIElement? = nil
         if let ref = ref,
            let target = refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) {
             switch target {
             case .ax(let el):
-                if confirmElementWalkingParents(el) {
-                    safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: ref, status: "ax-confirm")
-                    return (true, "ax-confirm")
-                }
+                targetAxEl = el
             case .ocr:
                 isOcrTarget = true
             }
-        } else if ref == nil, let pid = targetPid, let hit = elementAtPosition(x: x, y: y, pid: pid) {
-            if confirmElementWalkingParents(hit) {
-                safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: "(\(Int(x)),\(Int(y)))", status: "ax-confirm")
+        } else if ref == nil, let pid = targetPid {
+            targetAxEl = elementAtPosition(x: x, y: y, pid: pid)
+        }
+
+        if let el = targetAxEl {
+            var elPid: pid_t = targetPid ?? 0
+            if elPid <= 0 { AXUIElementGetPid(el, &elPid) }
+            let elBounds = boundsAttr(el)
+            let wKey = warpKey(pid: elPid, bounds: elBounds)
+            if isTargetWarpBlocked(wKey) {
+                return (false, "blocked-target-warped-cursor")
+            }
+            let humanActiveBefore = coordinator.takeover.state().humanActive
+            let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            let startMono = CACurrentMediaTime()
+            let confirmed = confirmElementWalkingParents(el)
+            let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
+            let afterPt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            if Self.didTargetWarpPhysicalCursor(before: beforePt, after: afterPt, targetBounds: elBounds, elapsedMs: elapsedMs) {
+                recordWarpedTarget(wKey)
+                safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "blocked-target-warped-cursor")
+                return (false, "blocked-target-warped-cursor")
+            }
+            if confirmed {
+                safetyGuard.recordAudit(action: "double_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "ax-confirm")
                 return (true, "ax-confirm")
             }
         }
@@ -1159,21 +1252,43 @@ public final class AXBridge {
         }
 
         var isOcrTarget = false
+        var targetAxEl: AXUIElement? = nil
+        var okMethod = "ax-show-menu"
         if let ref = ref,
            let target = refStore.target(for: ref, sessionId: sessionId, appName: appName, windowId: windowId) {
             switch target {
             case .ax(let el):
-                if showMenuWalkingParents(el) {
-                    safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref, status: "ax-show-menu")
-                    return (true, "ax-show-menu")
-                }
+                targetAxEl = el
             case .ocr:
                 isOcrTarget = true
             }
-        } else if ref == nil, let pid = targetPid, let hit = elementAtPosition(x: x, y: y, pid: pid) {
-            if showMenuWalkingParents(hit) {
-                safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: "(\(Int(x)),\(Int(y)))", status: "ax-show-menu-position")
-                return (true, "ax-show-menu-position")
+        } else if ref == nil, let pid = targetPid {
+            okMethod = "ax-show-menu-position"
+            targetAxEl = elementAtPosition(x: x, y: y, pid: pid)
+        }
+
+        if let el = targetAxEl {
+            var elPid: pid_t = targetPid ?? 0
+            if elPid <= 0 { AXUIElementGetPid(el, &elPid) }
+            let elBounds = boundsAttr(el)
+            let wKey = warpKey(pid: elPid, bounds: elBounds)
+            if isTargetWarpBlocked(wKey) {
+                return (false, "blocked-target-warped-cursor")
+            }
+            let humanActiveBefore = coordinator.takeover.state().humanActive
+            let beforePt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            let startMono = CACurrentMediaTime()
+            let opened = showMenuWalkingParents(el)
+            let elapsedMs = (CACurrentMediaTime() - startMono) * 1000.0
+            let afterPt = humanActiveBefore ? nil : CGEvent(source: nil)?.location
+            if Self.didTargetWarpPhysicalCursor(before: beforePt, after: afterPt, targetBounds: elBounds, elapsedMs: elapsedMs) {
+                recordWarpedTarget(wKey)
+                safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: "blocked-target-warped-cursor")
+                return (false, "blocked-target-warped-cursor")
+            }
+            if opened {
+                safetyGuard.recordAudit(action: "right_click", sessionId: sessionId, target: ref ?? "(\(Int(x)),\(Int(y)))", status: okMethod)
+                return (true, okMethod)
             }
         }
 
@@ -1552,6 +1667,19 @@ public final class AXBridge {
             return (false, "non-intrusive-unsupported:scroll-into-view")
         }
 
+        let scrollBounds = resolvedAxEl.flatMap { boundsAttr($0) }
+        let scrollPid: pid_t = targetPid ?? resolvedAxEl.flatMap { el -> pid_t? in
+            var p: pid_t = 0
+            return (AXUIElementGetPid(el, &p) == .success && p > 0) ? p : nil
+        } ?? 0
+        let scrollWarpKey = warpKey(pid: scrollPid, bounds: scrollBounds)
+        if isTargetWarpBlocked(scrollWarpKey) {
+            return (false, "blocked-target-warped-cursor")
+        }
+        let scrollHumanActive = coordinator.takeover.state().humanActive
+        let scrollBeforePt = scrollHumanActive ? nil : CGEvent(source: nil)?.location
+        let scrollStartMono = CACurrentMediaTime()
+
         let scrollRes = axScroll(
             sessionId: sessionId,
             appName: appName,
@@ -1563,6 +1691,13 @@ public final class AXBridge {
             dx: dx,
             dy: dy
         )
+        let scrollElapsedMs = (CACurrentMediaTime() - scrollStartMono) * 1000.0
+        let scrollAfterPt = scrollHumanActive ? nil : CGEvent(source: nil)?.location
+        if Self.didTargetWarpPhysicalCursor(before: scrollBeforePt, after: scrollAfterPt, targetBounds: scrollBounds, elapsedMs: scrollElapsedMs) {
+            recordWarpedTarget(scrollWarpKey)
+            safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: ref ?? appName ?? "", status: "blocked-target-warped-cursor")
+            return (false, "blocked-target-warped-cursor")
+        }
         if scrollRes.ok {
             let targetDesc = ref ?? appName ?? "(\(Int(x ?? 0)),\(Int(y ?? 0)))"
             safetyGuard.recordAudit(action: "scroll", sessionId: sessionId, target: targetDesc, status: scrollRes.method)
@@ -1834,8 +1969,11 @@ public final class AXBridge {
             }
         }
 
-        // Tier 2: PID-scoped non-intrusive keyboard events (no focus/activation theft)
-        if let el = resolvedEl {
+        // Tier 2: PID-scoped non-intrusive keyboard events (protect user's frontmost app focus)
+        if coordinator.takeover.state().humanActive && isUserFrontmostPid(targetPid) {
+            return (false, "yielded-to-human")
+        }
+        if let el = resolvedEl, !isUserFrontmostPid(targetPid) {
             _ = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
 

@@ -333,6 +333,8 @@ public final class OverlayCompositor {
             win.isOpaque = false
             win.hasShadow = false
             win.ignoresMouseEvents = true
+            win.acceptsMouseMovedEvents = false
+            win.disableCursorRects()
             win.level = .screenSaver
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             win.setFrame(scr.frame, display: true)

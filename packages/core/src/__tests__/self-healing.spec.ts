@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -238,6 +239,65 @@ describe('semantic anchors, scroll_into_view schema & self-healing batch', () =>
       expect(snapSpy).not.toHaveBeenCalled();
       expect(bSpy).toHaveBeenCalledTimes(1);
       expect(out.failed).toBe(1);
+    }
+  });
+
+  it('enforces zero forbidden physical cursor or focus-stealing APIs in native source and macOS binary', () => {
+    const repoRoot = path.resolve(SRC_DIR, '../../..');
+
+    const macSources = path.join(repoRoot, 'native', 'mac-core', 'Sources');
+    const swiftFiles: string[] = [];
+    const collectFiles = (dir: string, ext: string, out: string[]) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) collectFiles(full, ext, out);
+        else if (entry.name.endsWith(ext)) out.push(full);
+      }
+    };
+    collectFiles(macSources, '.swift', swiftFiles);
+
+    const forbiddenSwift = [
+      'CGWarpMouseCursorPosition',
+      'CGDisplayMoveCursorToPoint',
+      'CGAssociateMouseAndMouseCursorPosition',
+      '.cghidEventTap',
+      '.cgSessionEventTap',
+      'mouseEventSource:',
+      'activateIgnoringOtherApps',
+      'NSApp.activate',
+    ];
+    for (const file of swiftFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const token of forbiddenSwift) {
+        expect(content, `${path.basename(file)} must not contain ${token}`).not.toContain(token);
+      }
+    }
+
+    const csFiles: string[] = [];
+    collectFiles(path.join(repoRoot, 'native', 'win-core', 'KoffPointerWinCore'), '.cs', csFiles);
+    collectFiles(path.join(repoRoot, 'native', 'win-core', 'KoffPointerWinDaemon'), '.cs', csFiles);
+    const forbiddenWinRegex =
+      /\b(SetCursorPos|SendInput|mouse_event|ClipCursor|SetForegroundWindow|SwitchToThisWindow)\s*\(|Cursor\.Position|\.SetFocus\s*\(/;
+    for (const file of csFiles) {
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i]!.trim();
+        if (trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+        expect(
+          trimmed,
+          `${path.basename(file)}:${i + 1} must not call physical cursor/focus API`,
+        ).not.toMatch(forbiddenWinRegex);
+      }
+    }
+
+    if (process.platform === 'darwin') {
+      const binPath = path.join(repoRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+      if (fs.existsSync(binPath)) {
+        const symbols = execFileSync('nm', ['-u', binPath], { encoding: 'utf8' });
+        expect(symbols).not.toContain('_CGWarpMouseCursorPosition');
+        expect(symbols).not.toContain('_CGDisplayMoveCursorToPoint');
+        expect(symbols).not.toContain('_CGAssociateMouseAndMouseCursorPosition');
+      }
     }
   });
 });

@@ -101,4 +101,50 @@ describe('koff-pointer doctor', () => {
     expect(scrCheck?.status).toBe('warn');
     expect(scrCheck?.detail).toContain('outdated daemon');
   });
+
+  it('warns on pre-v2 daemon policy, mismatched MCP path, and conflicting agent-desktop MCP', async () => {
+    const dir = makeTmpDir();
+    const geminiDir = path.join(dir, '.gemini', 'config');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          'koff-pointer': { command: 'node', args: ['/old/path/.koff-pointer/packages/mcp/dist/server.js'] },
+          'agent-desktop': { command: 'agent-desktop', args: ['mcp'] },
+        },
+      }),
+    );
+
+    const sock = path.join(dir, 'missing.sock');
+    const report = await runDoctor({
+      platform: 'darwin',
+      socketPath: sock,
+      homeDir: dir,
+      clientFactory: () => ({
+        status: async () => ({
+          daemonVersion: '0.5.1',
+          socketPath: sock,
+          refreshRateHz: 120,
+          accessibilityGranted: true,
+          inputMonitoringGranted: true,
+          screenRecordingGranted: true,
+          rssMb: 30,
+          screenWidth: 1440,
+          screenHeight: 900,
+          displayCount: 1,
+          activeCursorCount: 0,
+          cursors: [],
+        }),
+      }),
+    });
+
+    const niCheck = report.checks.find((c) => c.id === 'daemon-nonintrusive');
+    expect(niCheck?.status).toBe('warn');
+    const pathCheck = report.checks.find((c) => c.id === 'client-path-antigravity-mcp');
+    expect(pathCheck?.status).toBe('warn');
+    const conflictCheck = report.checks.find((c) => c.id === 'conflict-mcp-antigravity-mcp');
+    expect(conflictCheck?.status).toBe('warn');
+    expect(conflictCheck?.detail).toContain('agent-desktop');
+  });
 });

@@ -5,6 +5,7 @@ import { KoffPointerClient, SnapshotOptimizer } from '@koff-pointer/core';
 import {
   createDefaultToolRegistry,
   extractHaltReasonFromError,
+  FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
   type McpToolContext,
   type McpToolRegistry,
 } from './tools.js';
@@ -26,7 +27,7 @@ export const SERVER_INSTRUCTIONS = [
   'For Canvas/Metal apps on macOS (e.g. Blender), set ocrFallback=true to obtain @v1..@vN (ocr_text) refs processed strictly on device.',
   'Group sequential actions (move, hover, click, double_click, right_click, scroll, drag, type, key, wait, wait_for) into one pointer_batch call with appName (and optional windowId/waitMs); scroll with dx=0, dy=0 and @eN ref performs semantic scroll_into_view, and stale refs auto-heal once locally when cached.',
   'Use "cmd" modifier on macOS and "ctrl" modifier on Windows for standard shortcuts (t, w, a, c, v).',
-  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, blocked-secure-field, blocked-secure-event-input, blocked-physical-mode-disabled, blocked-foreground-activation, non-intrusive-unsupported:*, or blocked-by-safety-guard.',
+  'Stop immediately and report to the user if any tool returns paused-by-human, yielded-to-human, blocked-secure-field, blocked-secure-event-input, blocked-physical-mode-disabled, blocked-foreground-activation, blocked-target-warped-cursor, non-intrusive-unsupported:*, or blocked-by-safety-guard. Never fall back to physical mouse/cursor tools (e.g. agent-desktop desktop_click/desktop_mouse_move, computer-use, pyautogui, cliclick) or focus-stealing scripts.',
 ].join(' ');
 
 export function createMcpHandler(
@@ -91,7 +92,14 @@ export function createMcpHandler(
         const haltReason = extractHaltReasonFromError(message);
         const text = haltReason
           ? JSON.stringify(
-              { error: message, halted: true, haltReason, retryable: false },
+              {
+                error: message,
+                halted: true,
+                haltReason,
+                retryable: false,
+                forbidPhysicalFallback: true,
+                directive: FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
+              },
               null,
               2,
             )

@@ -66,6 +66,13 @@ if (-not $NoSetup) {
   node packages/cli/dist/cli.js setup --apply
 }
 
+Write-Host "[koff-pointer] Stopping any stale background daemon..."
+try {
+  node packages/cli/dist/cli.js daemon stop | Out-Null
+} catch {
+  # ignore if offline
+}
+
 Write-Host "[koff-pointer] Running doctor check..."
 try {
   node packages/cli/dist/cli.js doctor

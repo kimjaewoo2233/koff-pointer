@@ -3,10 +3,67 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   KoffPointerClient,
+  REQUIRED_NON_INTRUSIVE_POLICY_VERSION,
   resolveDefaultSocketPath,
   type DaemonStatus,
 } from '@koff-pointer/core';
 import { detectSetupTargets } from './setup.js';
+
+const CONFLICTING_PHYSICAL_MCP_NAMES = [
+  'agent-desktop',
+  'computer-use',
+  'pyautogui',
+  'desktop-commander',
+  'nut-js',
+] as const;
+
+function safeRealpath(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function isDaemonExecutableName(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  return base === 'koff-pointer-daemon' || base === 'koff-pointer-daemon.exe';
+}
+
+function configReferencesServerPath(raw: string, serverPath: string): boolean {
+  if (raw.includes(serverPath)) return true;
+  const jsonEscaped = JSON.stringify(serverPath).slice(1, -1);
+  if (raw.includes(jsonEscaped)) return true;
+  const posix = serverPath.replace(/\\/g, '/');
+  return raw.includes(posix);
+}
+
+function detectConflictingPhysicalMcpNames(raw: string, kind: 'mcp' | 'mcp-toml'): string[] {
+  const found: string[] = [];
+  if (kind === 'mcp') {
+    try {
+      const parsed = JSON.parse(raw) as { mcpServers?: Record<string, unknown> };
+      const keys = Object.keys(parsed?.mcpServers ?? {});
+      for (const name of CONFLICTING_PHYSICAL_MCP_NAMES) {
+        if (keys.some((k) => k.toLowerCase() === name)) found.push(name);
+      }
+      return found;
+    } catch {
+      // fall through to substring check
+    }
+  }
+  const lower = raw.toLowerCase();
+  for (const name of CONFLICTING_PHYSICAL_MCP_NAMES) {
+    if (
+      lower.includes(`"${name}"`) ||
+      lower.includes(`[mcp_servers.${name}]`) ||
+      lower.includes(`[mcp_servers."${name}"]`)
+    ) {
+      found.push(name);
+    }
+  }
+  return found;
+}
 
 export type DoctorSeverity = 'ok' | 'warn' | 'fail';
 
@@ -202,6 +259,38 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         status: 'ok',
         detail: status.daemonVersion,
       });
+
+      const policyOk =
+        status.strictNonIntrusive === true &&
+        (status.nonIntrusivePolicyVersion ?? 0) >= REQUIRED_NON_INTRUSIVE_POLICY_VERSION;
+      checks.push({
+        id: 'daemon-nonintrusive',
+        label: 'Strict non-intrusive policy',
+        status: policyOk ? 'ok' : 'warn',
+        detail: policyOk
+          ? `strict non-intrusive v${status.nonIntrusivePolicyVersion} (fingerprint=${status.binaryFingerprint ?? 'n/a'})`
+          : `running daemon predates strict non-intrusive v${REQUIRED_NON_INTRUSIVE_POLICY_VERSION} policy`,
+        ...(policyOk
+          ? {}
+          : {
+              fixHint: 'Restart daemon: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
+            }),
+      });
+
+      if (
+        status.daemonBinaryPath &&
+        isDaemonExecutableName(status.daemonBinaryPath) &&
+        fs.existsSync(daemonBin) &&
+        safeRealpath(daemonBin) !== safeRealpath(status.daemonBinaryPath)
+      ) {
+        checks.push({
+          id: 'daemon-path-mismatch',
+          label: 'Daemon binary path',
+          status: 'warn',
+          detail: `running daemon is from another path (${status.daemonBinaryPath} != ${daemonBin})`,
+          fixHint: 'Restart daemon from this installation: node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js status',
+        });
+      }
     }
 
     checks.push({
@@ -280,9 +369,10 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   for (const t of targets) {
     if (!t.detected) continue;
     let installed = false;
+    let raw = '';
     try {
       if (fs.existsSync(t.configPath)) {
-        const raw = fs.readFileSync(t.configPath, 'utf8');
+        raw = fs.readFileSync(t.configPath, 'utf8');
         if (t.kind === 'mcp') {
           installed = raw.includes('"koff-pointer"');
         } else if (t.kind === 'mcp-toml') {
@@ -301,6 +391,29 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       detail: installed ? `configured (${t.configPath})` : `detected, not configured (${t.configPath})`,
       ...(installed ? {} : { fixHint: `node packages/cli/dist/cli.js setup --apply --targets ${t.group}` }),
     });
+
+    if (raw && (t.kind === 'mcp' || t.kind === 'mcp-toml')) {
+      if (installed && !configReferencesServerPath(raw, mcpServer)) {
+        checks.push({
+          id: `client-path-${t.id}`,
+          label: `${t.label} path`,
+          status: 'warn',
+          detail: `points to a different koff-pointer installation (expected ${mcpServer})`,
+          fixHint: `node packages/cli/dist/cli.js setup --apply --targets ${t.group}`,
+        });
+      }
+
+      const conflicts = detectConflictingPhysicalMcpNames(raw, t.kind);
+      if (conflicts.length > 0) {
+        checks.push({
+          id: `conflict-mcp-${t.id}`,
+          label: `${t.label} conflict`,
+          status: 'warn',
+          detail: `co-registered physical-cursor MCP tool(s) detected: ${conflicts.join(', ')}`,
+          fixHint: 'Disable or restrict physical mouse MCP tools so agents cannot fall back to moving your real cursor',
+        });
+      }
+    }
   }
 
   const hasFail = checks.some((c) => c.status === 'fail');

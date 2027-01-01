@@ -123,6 +123,107 @@ public sealed class UiaBridge
     private readonly Func<bool> _focusedPasswordProbe;
     private readonly Func<string, (int Pid, IntPtr Hwnd)?>? _targetAppResolver;
     private readonly SemaphoreSlim _waitForSemaphore = new(8, 8);
+    private readonly object _warpGuardLock = new();
+    private readonly HashSet<string> _warpedTargetKeys = new(StringComparer.Ordinal);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
+
+    /// <summary>
+    /// Detects legacy MSAA / non-client UIA proxies whose Invoke() synthesizes physical mouse clicks.
+    /// </summary>
+    public static bool IsCursorRiskUiaProvider(string? providerDescription, string? automationId, string? className)
+    {
+        var desc = providerDescription ?? string.Empty;
+        if (desc.IndexOf("NonClient", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            desc.IndexOf("non-client", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            return true;
+        }
+        var isLegacyProxy = desc.IndexOf("MSAA Proxy", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            desc.IndexOf("OLEACC", StringComparison.OrdinalIgnoreCase) >= 0;
+        if (isLegacyProxy)
+        {
+            var aid = (automationId ?? string.Empty).Trim();
+            var cls = (className ?? string.Empty).Trim();
+            if (string.Equals(aid, "Minimize", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(aid, "Maximize", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(aid, "Close", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(aid, "SystemMenuBar", StringComparison.OrdinalIgnoreCase) ||
+                cls == "#32768")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static bool DidTargetWarpPhysicalCursor(
+        (int X, int Y)? beforePt,
+        (int X, int Y)? afterPt,
+        BoundsDTO? targetBounds,
+        double elapsedMs
+    )
+    {
+        if (!beforePt.HasValue || !afterPt.HasValue || targetBounds == null) return false;
+        if (elapsedMs > 120.0) return false;
+        var dx = (double)(afterPt.Value.X - beforePt.Value.X);
+        var dy = (double)(afterPt.Value.Y - beforePt.Value.Y);
+        if (Math.Sqrt(dx * dx + dy * dy) <= 2.0) return false;
+
+        var left = targetBounds.X - 4.0;
+        var top = targetBounds.Y - 4.0;
+        var right = targetBounds.X + targetBounds.Width + 4.0;
+        var bottom = targetBounds.Y + targetBounds.Height + 4.0;
+
+        bool Contains(int px, int py) => px >= left && px <= right && py >= top && py <= bottom;
+        return Contains(afterPt.Value.X, afterPt.Value.Y) && !Contains(beforePt.Value.X, beforePt.Value.Y);
+    }
+
+    private string? WarpKey(int pid, BoundsDTO? bounds)
+    {
+        if (bounds == null || pid <= 0) return null;
+        return $"{pid}:{(int)(bounds.X / 8.0)}:{(int)(bounds.Y / 8.0)}";
+    }
+
+    private bool IsTargetWarpBlocked(string? key)
+    {
+        if (key == null) return false;
+        lock (_warpGuardLock) return _warpedTargetKeys.Contains(key);
+    }
+
+    private void RecordWarpedTarget(string? key)
+    {
+        if (key == null) return;
+        lock (_warpGuardLock) _warpedTargetKeys.Add(key);
+    }
+
+    private (int X, int Y)? SamplePhysicalCursorPoint()
+    {
+        try
+        {
+            return GetCursorPos(out var pt) ? (pt.X, pt.Y) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool CheckCursorRisk(AutomationElement el)
+    {
+        try
+        {
+            var cur = el.Current;
+            return IsCursorRiskUiaProvider(cur.ProviderDescription, cur.AutomationId, cur.ClassName);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     public UiaBridge(
         SessionCoordinator? coordinator = null,
@@ -900,6 +1001,10 @@ public sealed class UiaBridge
 
     private static (bool Clicked, string Method) TrySemanticInvoke(AutomationElement el, string defaultMethod)
     {
+        if (CheckCursorRisk(el))
+        {
+            return (false, "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+        }
         try
         {
             if (el.TryGetCurrentPattern(ScrollItemPattern.Pattern, out var sipObj) && sipObj is ScrollItemPattern sip)
@@ -915,6 +1020,10 @@ public sealed class UiaBridge
         {
             try
             {
+                if (CheckCursorRisk(current))
+                {
+                    return (false, "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+                }
                 var isPwd = false;
                 try { isPwd = current.Current.IsPassword; } catch { }
                 var role = MapRole(current, isPwd);
@@ -1014,7 +1123,6 @@ public sealed class UiaBridge
 
         AutomationElement? targetEl = null;
         var defaultMethod = "uia-ref";
-        var focusMethod = "uia-focus";
         if (reference != null)
         {
             var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
@@ -1034,7 +1142,6 @@ public sealed class UiaBridge
         else if (resolvedApp != null)
         {
             defaultMethod = "uia-position";
-            focusMethod = "uia-focus-position";
             var allowedPids = ResolveTargetPidSet(trimmedApp, resolvedApp.Value.Pid);
             targetEl = ElementAtPointForPids(x, y, allowedPids);
         }
@@ -1043,6 +1150,12 @@ public sealed class UiaBridge
         {
             var elCheck = _safetyGuard.CheckElementAllowed(targetEl, "click");
             if (!elCheck.Allowed) return new ClickExecutionOutcome(false, elCheck.Reason ?? "blocked-by-safety-guard");
+
+            if (CheckCursorRisk(targetEl))
+            {
+                _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+                return new ClickExecutionOutcome(false, "non-intrusive-unsupported:legacy-proxy-cursor-risk");
+            }
 
             var isPwd = false;
             var elPid = resolvedApp?.Pid ?? 0;
@@ -1055,40 +1168,58 @@ public sealed class UiaBridge
             }
             catch { }
 
+            var elBounds = BoundsOf(targetEl);
+            var warpKey = WarpKey(elPid, elBounds);
+            if (IsTargetWarpBlocked(warpKey))
+            {
+                return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+
+            // Never call SetFocus() on Windows (prevents SPI_GETSNAPTODEFBUTTON cursor jumps & caret theft).
             if (TextInputRoles.Contains(role) || isPwd)
             {
                 var sec = _safetyGuard.CheckSecureInputAllowed(isPwd, "focus", sessionId);
                 if (!sec.Allowed) return new ClickExecutionOutcome(false, sec.Reason ?? "blocked-secure-field");
 
-                if (IsWindowForegroundForPid(elPid))
+                try
                 {
-                    try
+                    if (targetEl.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp && !vp.Current.IsReadOnly)
                     {
-                        targetEl.SetFocus();
-                        _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", focusMethod);
-                        return new ClickExecutionOutcome(true, focusMethod);
+                        _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-value-ready");
+                        return new ClickExecutionOutcome(true, "uia-value-ready");
                     }
-                    catch { }
                 }
-                else
+                catch { }
+                if (ResolveElementHwnd(targetEl, IntPtr.Zero) != IntPtr.Zero)
                 {
-                    try
-                    {
-                        if (targetEl.TryGetCurrentPattern(ValuePattern.Pattern, out var pat) && pat is ValuePattern vp && !vp.Current.IsReadOnly)
-                        {
-                            _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-value-ready");
-                            return new ClickExecutionOutcome(true, "uia-value-ready");
-                        }
-                    }
-                    catch { }
+                    _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "hwnd-input-ready");
+                    return new ClickExecutionOutcome(true, "hwnd-input-ready");
                 }
+                return new ClickExecutionOutcome(false, "non-intrusive-unsupported:focus");
             }
 
+            var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
+            var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var sw = Stopwatch.StartNew();
             var inv = TrySemanticInvoke(targetEl, defaultMethod);
+            sw.Stop();
+            var afterPt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            if (DidTargetWarpPhysicalCursor(beforePt, afterPt, elBounds, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordWarpedTarget(warpKey);
+                _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-warped-cursor");
+                return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+
             if (inv.Clicked)
             {
                 _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", inv.Method);
                 return new ClickExecutionOutcome(true, inv.Method);
+            }
+            if (inv.Method == "non-intrusive-unsupported:legacy-proxy-cursor-risk")
+            {
+                _safetyGuard.RecordAudit("click", sessionId, reference ?? $"({(int)x},{(int)y})", inv.Method);
+                return new ClickExecutionOutcome(false, inv.Method);
             }
         }
 
@@ -1109,6 +1240,7 @@ public sealed class UiaBridge
 
         AutomationElement? targetEl = null;
         var trimmedApp = appName?.Trim() ?? string.Empty;
+        var elPid = 0;
         if (reference != null)
         {
             var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
@@ -1120,33 +1252,67 @@ public sealed class UiaBridge
         {
             var appInfo = ResolveTargetApp(trimmedApp, windowId);
             if (appInfo == null) return new ClickExecutionOutcome(false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
-            targetEl = ElementAtPointForPids(x, y, ResolveTargetPidSet(trimmedApp, appInfo.Value.Pid));
+            elPid = appInfo.Value.Pid;
+            targetEl = ElementAtPointForPids(x, y, ResolveTargetPidSet(trimmedApp, elPid));
         }
 
         if (targetEl != null)
         {
+            try { if (elPid == 0) elPid = targetEl.Current.ProcessId; } catch { }
+            var elBounds = BoundsOf(targetEl);
+            var warpKey = WarpKey(elPid, elBounds);
+            if (IsTargetWarpBlocked(warpKey)) return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+
+            var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
+            var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var sw = Stopwatch.StartNew();
             var current = targetEl;
             var walker = TreeWalker.ControlViewWalker;
+            string? riskReason = null;
+            string? successMethod = null;
             for (var i = 0; i < 4 && current != null; i++)
             {
                 try
                 {
+                    if (CheckCursorRisk(current))
+                    {
+                        riskReason = "non-intrusive-unsupported:legacy-proxy-cursor-risk";
+                        break;
+                    }
                     if (current.TryGetCurrentPattern(InvokePattern.Pattern, out var inv) && inv is InvokePattern ip)
                     {
                         ip.Invoke();
-                        _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-invoke");
-                        return new ClickExecutionOutcome(true, "uia-invoke");
+                        successMethod = "uia-invoke";
+                        break;
                     }
                     if (current.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ep)
                     {
                         if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ep.Expand();
                         else ep.Collapse();
-                        _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-expand");
-                        return new ClickExecutionOutcome(true, "uia-expand");
+                        successMethod = "uia-expand";
+                        break;
                     }
                     current = walker.GetParent(current);
                 }
                 catch { break; }
+            }
+            sw.Stop();
+            var afterPt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            if (DidTargetWarpPhysicalCursor(beforePt, afterPt, elBounds, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordWarpedTarget(warpKey);
+                _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-warped-cursor");
+                return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+            if (riskReason != null)
+            {
+                _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", riskReason);
+                return new ClickExecutionOutcome(false, riskReason);
+            }
+            if (successMethod != null)
+            {
+                _safetyGuard.RecordAudit("double_click", sessionId, reference ?? $"({(int)x},{(int)y})", successMethod);
+                return new ClickExecutionOutcome(true, successMethod);
             }
         }
 
@@ -1164,6 +1330,7 @@ public sealed class UiaBridge
 
         AutomationElement? targetEl = null;
         var trimmedApp = appName?.Trim() ?? string.Empty;
+        var elPid = 0;
         if (reference != null)
         {
             var cached = _refStore.GetTarget(reference, sessionId, appName, windowId);
@@ -1175,27 +1342,61 @@ public sealed class UiaBridge
         {
             var appInfo = ResolveTargetApp(trimmedApp, windowId);
             if (appInfo == null) return new ClickExecutionOutcome(false, ResolveTargetApp(trimmedApp) != null ? "window-not-found" : "app-not-running");
-            targetEl = ElementAtPointForPids(x, y, ResolveTargetPidSet(trimmedApp, appInfo.Value.Pid));
+            elPid = appInfo.Value.Pid;
+            targetEl = ElementAtPointForPids(x, y, ResolveTargetPidSet(trimmedApp, elPid));
         }
 
         if (targetEl != null)
         {
+            try { if (elPid == 0) elPid = targetEl.Current.ProcessId; } catch { }
+            var elBounds = BoundsOf(targetEl);
+            var warpKey = WarpKey(elPid, elBounds);
+            if (IsTargetWarpBlocked(warpKey)) return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+
+            var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
+            var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var sw = Stopwatch.StartNew();
             var current = targetEl;
             var walker = TreeWalker.ControlViewWalker;
+            string? riskReason = null;
+            string? successMethod = null;
             for (var i = 0; i < 4 && current != null; i++)
             {
                 try
                 {
+                    if (CheckCursorRisk(current))
+                    {
+                        riskReason = "non-intrusive-unsupported:legacy-proxy-cursor-risk";
+                        break;
+                    }
                     if (current.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var exp) && exp is ExpandCollapsePattern ep)
                     {
                         if (ep.Current.ExpandCollapseState == ExpandCollapseState.Collapsed) ep.Expand();
                         else ep.Collapse();
-                        _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", "uia-expand");
-                        return new ClickExecutionOutcome(true, "uia-expand");
+                        successMethod = "uia-expand";
+                        break;
                     }
                     current = walker.GetParent(current);
                 }
                 catch { break; }
+            }
+            sw.Stop();
+            var afterPt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            if (DidTargetWarpPhysicalCursor(beforePt, afterPt, elBounds, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordWarpedTarget(warpKey);
+                _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", "blocked-target-warped-cursor");
+                return new ClickExecutionOutcome(false, "blocked-target-warped-cursor");
+            }
+            if (riskReason != null)
+            {
+                _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", riskReason);
+                return new ClickExecutionOutcome(false, riskReason);
+            }
+            if (successMethod != null)
+            {
+                _safetyGuard.RecordAudit("right_click", sessionId, reference ?? $"({(int)x},{(int)y})", successMethod);
+                return new ClickExecutionOutcome(true, successMethod);
             }
         }
 
@@ -1440,13 +1641,39 @@ public sealed class UiaBridge
 
         if (anchor != null)
         {
+            var anchorPid = resolvedApp?.Pid ?? 0;
+            if (anchorPid == 0) { try { anchorPid = anchor.Current.ProcessId; } catch { } }
+            var anchorBounds = BoundsOf(anchor);
+            var wKey = WarpKey(anchorPid, anchorBounds);
+            if (IsTargetWarpBlocked(wKey)) return (false, "blocked-target-warped-cursor");
+
+            var humanActiveBefore = _coordinator.Takeover.State().HumanActive;
+            var beforePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            var sw = Stopwatch.StartNew();
             if (TryStepRangeValue(anchor, dx, dy))
             {
+                sw.Stop();
+                var afterRangePt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+                if (DidTargetWarpPhysicalCursor(beforePt, afterRangePt, anchorBounds, sw.Elapsed.TotalMilliseconds))
+                {
+                    RecordWarpedTarget(wKey);
+                    _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "blocked-target-warped-cursor");
+                    return (false, "blocked-target-warped-cursor");
+                }
                 _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "uia-range-step");
                 return (true, "uia-range-step");
             }
             var sp = FindScrollPattern(anchor);
-            if (sp != null && ApplyUiaScroll(sp, dx, dy))
+            var scrolled = sp != null && ApplyUiaScroll(sp, dx, dy);
+            sw.Stop();
+            var afterPt = humanActiveBefore ? null : SamplePhysicalCursorPoint();
+            if (DidTargetWarpPhysicalCursor(beforePt, afterPt, anchorBounds, sw.Elapsed.TotalMilliseconds))
+            {
+                RecordWarpedTarget(wKey);
+                _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "blocked-target-warped-cursor");
+                return (false, "blocked-target-warped-cursor");
+            }
+            if (scrolled)
             {
                 _safetyGuard.RecordAudit("scroll", sessionId, reference ?? appName ?? "", "uia-scroll");
                 return (true, "uia-scroll");

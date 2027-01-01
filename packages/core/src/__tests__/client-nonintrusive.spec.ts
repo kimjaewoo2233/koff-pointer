@@ -4,7 +4,7 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { KoffPointerClient } from '../index.js';
+import { ensureDaemonRunning, KoffPointerClient } from '../index.js';
 
 interface RecordedRequest {
   id: string;
@@ -126,5 +126,58 @@ describe('KoffPointerClient non-intrusive RPC contract', () => {
     expect(requests[1]?.sessionId).toBe('s2');
     expect('appName' in requests[1]!).toBe(false);
     expect('windowId' in requests[1]!).toBe(false);
+  });
+
+  it('ensureDaemonRunning(verifyCurrent: true) shuts down an outdated daemon before respawning', async () => {
+    const socketPath = makeTestIpcEndpoint('kp-hotswap');
+    const seenCmds: string[] = [];
+    const server = net.createServer((conn) => {
+      let buf = '';
+      conn.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let nl = buf.indexOf('\n');
+        while (nl !== -1) {
+          const parsed = JSON.parse(buf.slice(0, nl).trim()) as RecordedRequest;
+          buf = buf.slice(nl + 1);
+          seenCmds.push(parsed.cmd);
+          if (parsed.cmd === 'status') {
+            conn.write(
+              `${JSON.stringify({
+                id: parsed.id,
+                ok: true,
+                data: {
+                  daemonVersion: '0.5.1',
+                  socketPath,
+                  // Missing strictNonIntrusive / nonIntrusivePolicyVersion -> outdated!
+                },
+              })}\n`,
+            );
+          } else if (parsed.cmd === 'shutdown') {
+            conn.write(`${JSON.stringify({ id: parsed.id, ok: true, data: { stopping: true } })}\n`);
+            server.close();
+          }
+          nl = buf.indexOf('\n');
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => resolve());
+    });
+    openServers.push(server);
+
+    const fakeBin = path.join(os.tmpdir(), `kp-fake-missing-${crypto.randomUUID().slice(0, 8)}`);
+    // When server closes on shutdown, ensureDaemonRunning attempts spawn and times out if fakeBin missing
+    await expect(
+      ensureDaemonRunning(socketPath, {
+        daemonBin: fakeBin,
+        startupTimeoutMs: 400,
+        verifyCurrent: true,
+      }),
+    ).rejects.toThrow();
+
+    expect(seenCmds).toContain('status');
+    expect(seenCmds).toContain('shutdown');
   });
 });

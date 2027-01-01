@@ -3,6 +3,23 @@ import Foundation
 import QuartzCore
 
 public let KOFF_POINTER_DAEMON_VERSION = "0.5.1"
+public let KOFF_POINTER_NON_INTRUSIVE_POLICY_VERSION = 2
+
+private let cachedDaemonBinaryMeta: (path: String, fingerprint: String) = {
+    let rawUrl = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments.first ?? "")
+    let resolved = rawUrl.resolvingSymlinksInPath().path
+    guard !resolved.isEmpty,
+          let attrs = try? FileManager.default.attributesOfItem(atPath: resolved),
+          let size = attrs[.size] as? NSNumber,
+          let modDate = attrs[.modificationDate] as? Date else {
+        return (resolved, "unknown")
+    }
+    return (resolved, "\(size.int64Value):\(Int64(modDate.timeIntervalSince1970))")
+}()
+
+public func currentDaemonBinaryMetadata() -> (path: String, fingerprint: String) {
+    cachedDaemonBinaryMeta
+}
 
 /// Injected runtime dependencies for RPC handlers and batch actions.
 public struct DaemonContext {
@@ -228,6 +245,7 @@ private func isSafetyOrHumanHalt(_ detail: String) -> Bool {
     detail == "blocked-secure-event-input" ||
     detail == "blocked-physical-mode-disabled" ||
     detail == "blocked-foreground-activation" ||
+    detail == "blocked-target-warped-cursor" ||
     detail == "focus-locked-by-other-session" ||
     detail.hasPrefix("blocked-by-safety-guard") ||
     detail.hasPrefix("non-intrusive-unsupported")
@@ -745,8 +763,13 @@ public final class RpcRouter {
             let takeover = ctx.coordinator.takeover.state()
             let locks = ctx.coordinator.locks.listLocks()
             let cursors = ctx.compositor.listCursors()
+            let meta = currentDaemonBinaryMetadata()
             return .success(id: req.id, [
                 "daemonVersion": KOFF_POINTER_DAEMON_VERSION,
+                "strictNonIntrusive": true,
+                "nonIntrusivePolicyVersion": KOFF_POINTER_NON_INTRUSIVE_POLICY_VERSION,
+                "daemonBinaryPath": meta.path,
+                "binaryFingerprint": meta.fingerprint,
                 "socketPath": ctx.socketPath,
                 "refreshRateHz": 120,
                 "accessibilityGranted": ctx.axBridge.accessibilityGranted(),

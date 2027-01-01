@@ -60,9 +60,12 @@ export function isHaltDetail(detail: unknown): detail is string {
   return isHaltReason(detail);
 }
 
+export const FORBID_PHYSICAL_FALLBACK_DIRECTIVE =
+  'STOP. Never fall back to physical mouse/cursor tools (e.g. agent-desktop desktop_click/desktop_mouse_move, computer-use, pyautogui, cliclick, CGEvent, SetCursorPos, SendInput) or focus-stealing scripts; report the halt to the user.';
+
 export function extractHaltReasonFromError(message: string): string | null {
   const m = message.match(
-    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-physical-mode-disabled|blocked-foreground-activation|blocked-by-safety-guard[^\s"']*|non-intrusive-unsupported(?::[^\s"']*)?)/,
+    /(paused-by-human|yielded-to-human|blocked-secure-field|blocked-secure-event-input|blocked-physical-mode-disabled|blocked-foreground-activation|blocked-target-warped-cursor|blocked-by-safety-guard[^\s"']*|non-intrusive-unsupported(?::[^\s"']*)?)/,
   );
   return m ? m[1] : null;
 }
@@ -573,6 +576,8 @@ export function createDefaultToolRegistry(): McpToolRegistry {
           halted: true,
           haltReason: haltStep.detail,
           retryable: false,
+          forbidPhysicalFallback: true,
+          directive: FORBID_PHYSICAL_FALLBACK_DIRECTIVE,
         };
       }
       return payload;

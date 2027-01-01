@@ -24,6 +24,7 @@ export function isHaltReason(detail: unknown): detail is string {
     d === 'blocked-secure-event-input' ||
     d === 'blocked-physical-mode-disabled' ||
     d === 'blocked-foreground-activation' ||
+    d === 'blocked-target-warped-cursor' ||
     d.startsWith('blocked-by-safety-guard') ||
     d === 'non-intrusive-unsupported' ||
     d.startsWith('non-intrusive-unsupported:')

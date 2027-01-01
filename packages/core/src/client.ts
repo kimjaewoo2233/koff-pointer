@@ -70,6 +70,7 @@ export class KoffPointerClient {
   private readonly autoStart: boolean;
   private readonly daemonBin?: string;
   private reqCounter = 0;
+  private verifiedDaemonCurrent = false;
 
   constructor(options?: string | KoffPointerClientOptions) {
     if (typeof options === 'string') {
@@ -144,11 +145,24 @@ export class KoffPointerClient {
   }
 
   private async call<T>(payload: Record<string, unknown>, timeoutMs = 10_000): Promise<T> {
+    if (this.autoStart && !this.verifiedDaemonCurrent && payload.cmd !== 'shutdown') {
+      this.verifiedDaemonCurrent = true;
+      try {
+        await ensureDaemonRunning(this.socketPath, {
+          daemonBin: this.daemonBin,
+          verifyCurrent: true,
+        });
+      } catch {
+        this.verifiedDaemonCurrent = false;
+        throw await this.callOnce<T>(payload, timeoutMs);
+      }
+    }
     try {
       return await this.callOnce<T>(payload, timeoutMs);
     } catch (err) {
       if (this.autoStart && isSocketUnavailableError(err)) {
         await this.ensureDaemon();
+        this.verifiedDaemonCurrent = true;
         return await this.callOnce<T>(payload, timeoutMs);
       }
       throw err;

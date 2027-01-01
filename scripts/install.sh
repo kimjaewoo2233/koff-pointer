@@ -77,6 +77,9 @@ if (( NO_SETUP == 0 )); then
   node packages/cli/dist/cli.js setup --apply
 fi
 
+echo "[koff-pointer] Stopping any stale background daemon..."
+node packages/cli/dist/cli.js daemon stop || true
+
 echo "[koff-pointer] Running doctor check..."
 node packages/cli/dist/cli.js doctor || true
 

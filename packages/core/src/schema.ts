@@ -468,6 +468,10 @@ export interface BatchResult {
 
 export interface DaemonStatus {
   daemonVersion?: string;
+  strictNonIntrusive?: boolean;
+  nonIntrusivePolicyVersion?: number;
+  daemonBinaryPath?: string;
+  binaryFingerprint?: string;
   socketPath: string;
   refreshRateHz: number;
   accessibilityGranted: boolean;

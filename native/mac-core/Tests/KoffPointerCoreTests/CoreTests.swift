@@ -1134,12 +1134,13 @@ final class KoffPointerCoreTests: XCTestCase {
     func testAXBridgeSemanticActionOrderAndScrollIntoViewContracts() {
         XCTAssertEqual(
             AXBridge.semanticActionOrder(forRole: "AXPopUpButton"),
-            [kAXPressAction as String, kAXShowMenuAction as String, kAXPickAction as String, kAXConfirmAction as String]
+            [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
         )
         XCTAssertEqual(
             AXBridge.semanticActionOrder(forRole: "AXMenuButton"),
-            [kAXPressAction as String, kAXShowMenuAction as String, kAXPickAction as String, kAXConfirmAction as String]
+            [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
         )
+        XCTAssertFalse(AXBridge.semanticActionOrder(forRole: "AXPopUpButton").contains(kAXShowMenuAction as String))
         XCTAssertEqual(
             AXBridge.semanticActionOrder(forRole: "AXMenuItem"),
             [kAXPressAction as String, kAXPickAction as String, kAXConfirmAction as String]
@@ -1179,5 +1180,53 @@ final class KoffPointerCoreTests: XCTestCase {
         let badRefScroll = ax.performScroll(sessionId: "s-empty", appName: nil, x: nil, y: nil, ref: "@e99", dx: 0, dy: 0)
         XCTAssertFalse(badRefScroll.ok)
         XCTAssertEqual(badRefScroll.detail, "invalid-ref")
+    }
+
+    func testPhysicalCursorWarpTripwireAndStatusPolicyMetadata() throws {
+        let target = BoundsDTO(x: 400, y: 300, width: 120, height: 40)
+        // Jumps from outside directly into target bounds within 120ms -> true
+        XCTAssertTrue(
+            AXBridge.didTargetWarpPhysicalCursor(
+                before: CGPoint(x: 100, y: 100),
+                after: CGPoint(x: 450, y: 320),
+                targetBounds: target,
+                elapsedMs: 18.0
+            )
+        )
+        // Motionless -> false
+        XCTAssertFalse(
+            AXBridge.didTargetWarpPhysicalCursor(
+                before: CGPoint(x: 100, y: 100),
+                after: CGPoint(x: 101, y: 100),
+                targetBounds: target,
+                elapsedMs: 18.0
+            )
+        )
+        // Too slow (> 120ms) -> false
+        XCTAssertFalse(
+            AXBridge.didTargetWarpPhysicalCursor(
+                before: CGPoint(x: 100, y: 100),
+                after: CGPoint(x: 450, y: 320),
+                targetBounds: target,
+                elapsedMs: 250.0
+            )
+        )
+        // Ended outside target bounds -> false
+        XCTAssertFalse(
+            AXBridge.didTargetWarpPhysicalCursor(
+                before: CGPoint(x: 100, y: 100),
+                after: CGPoint(x: 900, y: 700),
+                targetBounds: target,
+                elapsedMs: 15.0
+            )
+        )
+
+        let (_, _, _, _, _, router) = makeTestBridgeContext()
+        let statusReq = try JSONDecoder().decode(RpcRequest.self, from: "{\"id\":\"st1\",\"cmd\":\"status\"}".data(using: .utf8)!)
+        let resp = router.dispatch(statusReq)
+        XCTAssertTrue(resp.ok)
+        XCTAssertEqual(resp.data?["strictNonIntrusive"]?.value as? Bool, true)
+        XCTAssertEqual(resp.data?["nonIntrusivePolicyVersion"]?.value as? Int, 2)
+        XCTAssertNotNil(resp.data?["binaryFingerprint"]?.value as? String)
     }
 }

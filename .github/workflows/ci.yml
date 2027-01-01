@@ -98,6 +98,14 @@ jobs:
       - name: Build Swift native daemon
         run: bash native/mac-core/build.sh
 
+      - name: Verify zero physical cursor warp symbols in macOS binary
+        run: |
+          if nm -u native/mac-core/bin/koff-pointer-daemon | grep -E '_CGWarpMouseCursorPosition|_CGDisplayMoveCursorToPoint|_CGAssociateMouseAndMouseCursorPosition'; then
+            echo "ERROR: Forbidden physical cursor warp symbol found!"
+            exit 1
+          fi
+          echo "MACOS_SYMBOL_GATE_OK"
+
       - name: Run Swift native unit tests
         run: swift test --package-path native/mac-core
 
@@ -132,6 +140,26 @@ jobs:
 
       - name: Build Windows .NET 8 native daemon
         run: pnpm build:native
+
+      - name: Verify zero physical cursor or focus hijacking calls in Windows source
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path native/win-core/KoffPointerWinCore, native/win-core/KoffPointerWinDaemon -Filter *.cs -Recurse
+          $pattern = '\b(SetCursorPos|SendInput|mouse_event|ClipCursor|SetForegroundWindow|SwitchToThisWindow)\s*\(|Cursor\.Position|\.SetFocus\s*\('
+          $hits = @()
+          foreach ($f in $files) {
+            $lines = Get-Content $f.FullName
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              $trim = $lines[$i].Trim()
+              if ($trim.StartsWith('//') -or $trim.StartsWith('*')) { continue }
+              if ($lines[$i] -match $pattern) { $hits += "$($f.FullName):$($i+1): $trim" }
+            }
+          }
+          if ($hits.Count -gt 0) {
+            $hits | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "WINDOWS_SOURCE_GATE_OK"
 
       - name: Run Windows native unit tests
         run: dotnet run --project native/win-core/KoffPointerWinTests/KoffPointerWinTests.csproj -c Release

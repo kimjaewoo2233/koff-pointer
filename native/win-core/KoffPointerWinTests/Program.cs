@@ -335,6 +335,25 @@ internal static class Program
             AfterSnapshot = new AfterSnapshotRequestDTO { Mode = "auto" },
         });
         AssertTrue(dragBatch.Ok && (dragBatch.Data == null || !dragBatch.Data.ContainsKey("afterSnapshot")), "afterSnapshot omitted on non-intrusive drag halt");
+
+        // Legacy MSAA / NonClient cursor-risk proxy detection
+        AssertTrue(UiaBridge.IsCursorRiskUiaProvider("NonClient Area Provider", "Close", ""), "NonClient flagged");
+        AssertTrue(UiaBridge.IsCursorRiskUiaProvider("MSAA Proxy (unmanaged: OLEACC.dll)", "Close", ""), "MSAA Close flagged");
+        AssertTrue(UiaBridge.IsCursorRiskUiaProvider("MSAA Proxy", "", "#32768"), "MSAA popup menu flagged");
+        AssertTrue(!UiaBridge.IsCursorRiskUiaProvider("Microsoft: WinForms Provider", "btnSave", "Button"), "normal WinForms safe");
+
+        // PhysicalCursorGuard warp tripwire
+        var targetBounds = new BoundsDTO(400, 300, 120, 40);
+        AssertTrue(UiaBridge.DidTargetWarpPhysicalCursor((100, 100), (450, 320), targetBounds, 15.0), "warp into target detected");
+        AssertTrue(!UiaBridge.DidTargetWarpPhysicalCursor((100, 100), (101, 100), targetBounds, 15.0), "motionless not warp");
+        AssertTrue(!UiaBridge.DidTargetWarpPhysicalCursor((100, 100), (450, 320), targetBounds, 250.0), "slow move not warp");
+        AssertTrue(!UiaBridge.DidTargetWarpPhysicalCursor((100, 100), (900, 700), targetBounds, 15.0), "move outside target not warp");
+
+        // Status RPC strict non-intrusive v2 metadata
+        var statusResp = router.Dispatch(new RpcRequest { Id = "st-ni", Cmd = "status" });
+        AssertTrue(statusResp.Ok, "status ok");
+        AssertEqual((bool?)statusResp.Data?["strictNonIntrusive"], true, "strictNonIntrusive true");
+        AssertEqual((int?)statusResp.Data?["nonIntrusivePolicyVersion"], 2, "policy v2");
     }
 
     private static void TestCursorRendererSvgAndOverlayEviction()

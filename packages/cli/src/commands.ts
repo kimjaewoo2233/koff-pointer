@@ -139,7 +139,7 @@ export const handleDoctor: CliCommandHandler = async (args) => {
   return true;
 };
 
-export const handleSetup: CliCommandHandler = async (args) => {
+export const handleSetup: CliCommandHandler = async (args, { client }) => {
   const apply = args.has('--apply') && !args.has('--dry-run');
   const uninstall = args.has('--uninstall');
   const targetsFlag = args.flag('--targets');
@@ -151,6 +151,13 @@ export const handleSetup: CliCommandHandler = async (args) => {
     : undefined;
 
   const result = runSetup({ apply, uninstall, targets, socketPath: args.flag('--socket') });
+  if (apply || uninstall) {
+    const passive = new KoffPointerClient({
+      socketPath: args.flag('--socket') ?? client.getSocketPath(),
+      autoStart: false,
+    });
+    await passive.shutdown().catch(() => {});
+  }
   if (args.has('--json')) {
     printJson(result);
     return true;

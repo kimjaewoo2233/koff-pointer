@@ -286,6 +286,7 @@ describe('@koff-pointer/mcp server & halt contract', () => {
       'blocked-by-safety-guard:1password',
       'blocked-physical-mode-disabled',
       'blocked-foreground-activation',
+      'blocked-target-warped-cursor',
       'non-intrusive-unsupported:drag',
       'non-intrusive-unsupported:click',
       'non-intrusive-unsupported:ocr-target',
@@ -320,6 +321,8 @@ describe('@koff-pointer/mcp server & halt contract', () => {
       assert.equal(body.halted, true);
       assert.equal(body.haltReason, token);
       assert.equal(body.retryable, false);
+      assert.equal(body.forbidPhysicalFallback, true);
+      assert.ok(typeof body.directive === 'string' && body.directive.includes('agent-desktop'));
       assert.equal(body.results.length, 2, 'Preserve successful step logs');
     }
 

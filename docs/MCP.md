@@ -218,9 +218,9 @@ On both **macOS** and **Windows**, `koff-pointer` strictly enforces **zero physi
 - **Local 0-token self-healing & `healingContext`**:
   - `RefStore` diagnoses misses as `window-mismatch`, `session-mismatch`, `stale-ref`, or `invalid-ref` (without leaking other sessions' IDs or titles).
   - `pointer_batch` and CLI `batch` run `executeSelfHealingBatch`: steps with explicit `anchor` pre-resolve locally, and a single stale-ref miss triggers one bounded local re-resolution + retry using the cached snapshot (`healedSteps`). On ambiguity or UI drift, the top-3 matches are returned in `healingContext` without blind retries.
-  - **Strict zero-retry halt boundary**: Self-healing never retries on any halt token, and `pointer_batch` / MCP error normalization immediately halt with `halted: true, retryable: false`.
-- **Fail-closed unsupported actions**: Actions that cannot complete non-intrusively (e.g. `drag`, clicking `@vN` OCR targets, or controls without AX/UIA patterns) fail closed with `non-intrusive-unsupported:*`.
-- **Halt tokens (`halted: true`, `retryable: false`)**:
+  - **Strict zero-retry halt boundary & anti-fallback directive**: Self-healing never retries on any halt token, and `pointer_batch` / MCP error normalization immediately halt with `halted: true, retryable: false, forbidPhysicalFallback: true`. Agents MUST NOT fall back to physical mouse/cursor MCP tools (e.g., `agent-desktop` `desktop_click`/`desktop_mouse_move`, `computer-use`, `pyautogui`, `cliclick`) or focus-stealing scripts.
+- **Fail-closed unsupported actions**: Actions that cannot complete non-intrusively (e.g. `drag`, clicking `@vN` OCR targets, legacy MSAA/non-client cursor-risk proxies, or controls without AX/UIA patterns) fail closed with `non-intrusive-unsupported:*`.
+- **Halt tokens (`halted: true`, `retryable: false`, `forbidPhysicalFallback: true`)**:
   - `paused-by-human`, `yielded-to-human`
   - `blocked-secure-field`, `blocked-secure-event-input`, `blocked-by-safety-guard*`
-  - `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `non-intrusive-unsupported:*`
+  - `blocked-physical-mode-disabled`, `blocked-foreground-activation`, `blocked-target-warped-cursor`, `non-intrusive-unsupported:*`

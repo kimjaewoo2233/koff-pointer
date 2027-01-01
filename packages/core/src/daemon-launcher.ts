@@ -4,20 +4,95 @@ import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_SOCKET_PATH } from './schema.js';
+import { DEFAULT_SOCKET_PATH, type DaemonStatus } from './schema.js';
+
+export const REQUIRED_NON_INTRUSIVE_POLICY_VERSION = 2;
 
 export interface EnsureDaemonOptions {
   daemonBin?: string;
   startupTimeoutMs?: number;
+  verifyCurrent?: boolean;
 }
 
 export interface EnsureDaemonResult {
   started: boolean;
+  restarted?: boolean;
   socketPath: string;
   binaryPath?: string;
 }
 
 const inflightStarts = new Map<string, Promise<EnsureDaemonResult>>();
+
+export function computeBinaryFingerprint(filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    return `${st.size}:${Math.floor(st.mtimeMs / 1000)}`;
+  } catch {
+    return null;
+  }
+}
+
+function safeRealpath(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function isDaemonBinaryName(filePath: string): boolean {
+  const base = path.basename(filePath).toLowerCase();
+  return base === 'koff-pointer-daemon' || base === 'koff-pointer-daemon.exe';
+}
+
+function sendSingleRpc(
+  socketPath: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<{ ok: boolean; data?: unknown } | null> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(socketPath);
+    let buffer = '';
+    let settled = false;
+
+    const finish = (res: { ok: boolean; data?: unknown } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    socket.once('connect', () => {
+      socket.write(`${JSON.stringify({ id: 'launcher-probe', ...payload })}\n`);
+    });
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      const nl = buffer.indexOf('\n');
+      if (nl === -1) return;
+      try {
+        const parsed = JSON.parse(buffer.slice(0, nl).trim()) as { ok?: boolean; data?: unknown };
+        finish({ ok: Boolean(parsed.ok), data: parsed.data });
+      } catch {
+        finish(null);
+      }
+    });
+    socket.once('error', () => finish(null));
+  });
+}
+
+async function probeDaemonStatusOnce(socketPath: string, timeoutMs = 1200): Promise<DaemonStatus | null> {
+  const res = await sendSingleRpc(socketPath, { cmd: 'status' }, timeoutMs);
+  if (!res || !res.ok || !res.data || typeof res.data !== 'object') return null;
+  return res.data as DaemonStatus;
+}
+
+async function sendShutdownOnce(socketPath: string, timeoutMs = 1000): Promise<boolean> {
+  const res = await sendSingleRpc(socketPath, { cmd: 'shutdown' }, timeoutMs);
+  return Boolean(res?.ok);
+}
 
 export function resolveDefaultSocketPath(
   options: {
@@ -134,19 +209,59 @@ export async function ensureDaemonRunning(
   socketPath: string,
   options: EnsureDaemonOptions = {},
 ): Promise<EnsureDaemonResult> {
-  if (await canConnectSocket(socketPath)) {
-    return { started: false, socketPath };
-  }
-
   const existing = inflightStarts.get(socketPath);
   if (existing) return existing;
 
+  const initiallyAlive = await canConnectSocket(socketPath);
+  if (initiallyAlive && !options.verifyCurrent) {
+    return { started: false, socketPath };
+  }
+
   const task = (async (): Promise<EnsureDaemonResult> => {
+    let restarted = false;
+    const binaryPath = resolveDaemonBinary(options.daemonBin);
+
     if (await canConnectSocket(socketPath)) {
-      return { started: false, socketPath };
+      if (!options.verifyCurrent) {
+        return { started: false, socketPath };
+      }
+
+      const status = await probeDaemonStatusOnce(socketPath);
+      const policyOk =
+        status?.strictNonIntrusive === true &&
+        (status?.nonIntrusivePolicyVersion ?? 0) >= REQUIRED_NON_INTRUSIVE_POLICY_VERSION;
+      const localFp = binaryPath ? computeBinaryFingerprint(binaryPath) : null;
+      const fpMismatch = Boolean(
+        binaryPath &&
+          localFp &&
+          status?.binaryFingerprint &&
+          status.binaryFingerprint !== 'unknown' &&
+          status.binaryFingerprint !== localFp,
+      );
+      const pathMismatch = Boolean(
+        binaryPath &&
+          status?.daemonBinaryPath &&
+          isDaemonBinaryName(status.daemonBinaryPath) &&
+          safeRealpath(binaryPath) !== safeRealpath(status.daemonBinaryPath),
+      );
+
+      if (policyOk && !fpMismatch && !pathMismatch) {
+        return { started: false, socketPath };
+      }
+
+      if (!binaryPath) {
+        return { started: false, socketPath };
+      }
+
+      restarted = true;
+      await sendShutdownOnce(socketPath);
+      const stopDeadline = Date.now() + 2000;
+      while (Date.now() < stopDeadline) {
+        if (!(await canConnectSocket(socketPath, 150))) break;
+        await delay(50);
+      }
     }
 
-    const binaryPath = resolveDaemonBinary(options.daemonBin);
     if (!binaryPath) {
       throw new Error(
         "koff-pointer-daemon binary not found. Run 'pnpm build:native' first or set KOFF_POINTER_DAEMON_BIN.",
@@ -169,7 +284,7 @@ export async function ensureDaemonRunning(
 
     while (Date.now() < deadline) {
       if (await canConnectSocket(socketPath, 200)) {
-        return { started: true, socketPath, binaryPath };
+        return { started: true, ...(restarted ? { restarted: true } : {}), socketPath, binaryPath };
       }
       await delay(50);
     }

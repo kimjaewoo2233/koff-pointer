@@ -10,6 +10,28 @@ namespace KoffPointerWinCore;
 public sealed class DaemonContext
 {
     public const string DaemonVersion = "0.5.1";
+    public const int NonIntrusivePolicyVersion = 2;
+
+    private static readonly Lazy<(string Path, string Fingerprint)> CachedBinaryMeta = new(() =>
+    {
+        try
+        {
+            var procPath = Environment.ProcessPath ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(procPath) && System.IO.File.Exists(procPath))
+            {
+                var fi = new System.IO.FileInfo(procPath);
+                var ts = new DateTimeOffset(fi.LastWriteTimeUtc).ToUnixTimeSeconds();
+                return (fi.FullName, $"{fi.Length}:{ts}");
+            }
+            return (procPath, "unknown");
+        }
+        catch
+        {
+            return (string.Empty, "unknown");
+        }
+    });
+
+    public static (string Path, string Fingerprint) CurrentDaemonBinaryMetadata() => CachedBinaryMeta.Value;
 
     public string SocketPath { get; }
     public OverlayCompositor Compositor { get; }
@@ -104,6 +126,7 @@ public sealed class RpcRouter
         detail == "blocked-secure-event-input" ||
         detail == "blocked-physical-mode-disabled" ||
         detail == "blocked-foreground-activation" ||
+        detail == "blocked-target-warped-cursor" ||
         detail == "focus-locked-by-other-session" ||
         detail.StartsWith("blocked-by-safety-guard", StringComparison.Ordinal) ||
         detail.StartsWith("non-intrusive-unsupported", StringComparison.Ordinal);
@@ -208,9 +231,14 @@ public sealed class RpcRouter
             var (sw, sh) = ctx.Compositor.PrimaryScreenSize();
             var (paused, humanActive) = ctx.Coordinator.Takeover.State();
             var cursors = ctx.Compositor.ListCursors();
+            var meta = DaemonContext.CurrentDaemonBinaryMetadata();
             return RpcResponse.Success(req.Id, new Dictionary<string, object?>
             {
                 ["daemonVersion"] = DaemonContext.DaemonVersion,
+                ["strictNonIntrusive"] = true,
+                ["nonIntrusivePolicyVersion"] = DaemonContext.NonIntrusivePolicyVersion,
+                ["daemonBinaryPath"] = meta.Path,
+                ["binaryFingerprint"] = meta.Fingerprint,
                 ["socketPath"] = ctx.SocketPath,
                 ["refreshRateHz"] = 120,
                 ["accessibilityGranted"] = ctx.UiaBridge.AccessibilityGranted(),
