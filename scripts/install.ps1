@@ -84,7 +84,8 @@ function Install-FromBinaryRelease {
 
     if (Test-Path $StagingDir) { Remove-Item -Recurse -Force $StagingDir }
     New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
-    Expand-Archive -Path $ArchivePath -DestinationPath $StagingDir -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ArchivePath, $StagingDir)
 
     $ExistingCli = Join-Path $InstallDir "packages\cli\dist\cli.js"
     if (Test-Path $ExistingCli) {

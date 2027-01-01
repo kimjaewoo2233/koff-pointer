@@ -275,13 +275,15 @@ async function downloadFile(url: string, destPath: string, timeoutMs = 60_000): 
 function extractArchive(archivePath: string, destDir: string, platform: NodeJS.Platform): void {
   fs.mkdirSync(destDir, { recursive: true });
   if (platform === 'win32' || archivePath.toLowerCase().endsWith('.zip')) {
-    const psCmd = `Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`;
+    const srcEsc = archivePath.replace(/'/g, "''");
+    const dstEsc = destDir.replace(/'/g, "''");
+    const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('${srcEsc}', '${dstEsc}')`;
     const res = spawnSync('powershell', ['-NoProfile', '-Command', psCmd], {
       stdio: 'pipe',
       encoding: 'utf8',
     });
     if ((res.status ?? 1) !== 0) {
-      throw new Error(`Expand-Archive failed: ${(res.stderr || res.stdout || '').trim()}`);
+      throw new Error(`ZipFile.ExtractToDirectory failed: ${(res.stderr || res.stdout || '').trim()}`);
     }
     return;
   }

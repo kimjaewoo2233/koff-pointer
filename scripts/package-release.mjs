@@ -162,12 +162,14 @@ try {
       throw new Error(`tar failed with exit code ${tarRes.status}`);
     }
   } else {
-    const psCmd = `Compress-Archive -Path '${path.join(stageDir, '*')}' -DestinationPath '${archivePath}' -Force`;
+    const srcEsc = stageDir.replace(/'/g, "''");
+    const dstEsc = archivePath.replace(/'/g, "''");
+    const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; if (Test-Path -LiteralPath '${dstEsc}') { Remove-Item -LiteralPath '${dstEsc}' -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory('${srcEsc}', '${dstEsc}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`;
     const zipRes = spawnSync('powershell', ['-NoProfile', '-Command', psCmd], {
       stdio: 'inherit',
     });
     if (zipRes.status !== 0) {
-      throw new Error(`Compress-Archive failed with exit code ${zipRes.status}`);
+      throw new Error(`ZipFile.CreateFromDirectory failed with exit code ${zipRes.status}`);
     }
   }
 

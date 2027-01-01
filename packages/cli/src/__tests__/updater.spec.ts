@@ -74,9 +74,11 @@ function createReleaseArchive(stageDir: string, archivePath: string, version: st
   fs.writeFileSync(path.join(stageDir, 'packages', 'mcp', 'dist', 'server.js'), '// mcp v' + version + '\n');
 
   if (platform === 'win32') {
-    const psCmd = `Compress-Archive -Path '${path.join(stageDir, '*')}' -DestinationPath '${archivePath}' -Force`;
+    const srcEsc = stageDir.replace(/'/g, "''");
+    const dstEsc = archivePath.replace(/'/g, "''");
+    const psCmd = `Add-Type -AssemblyName System.IO.Compression.FileSystem; if (Test-Path -LiteralPath '${dstEsc}') { Remove-Item -LiteralPath '${dstEsc}' -Force }; [System.IO.Compression.ZipFile]::CreateFromDirectory('${srcEsc}', '${dstEsc}', [System.IO.Compression.CompressionLevel]::Optimal, $false)`;
     const res = spawnSync('powershell', ['-NoProfile', '-Command', psCmd], { encoding: 'utf8' });
-    if (res.status !== 0) throw new Error(`Compress-Archive failed: ${res.stderr}`);
+    if (res.status !== 0) throw new Error(`ZipFile.CreateFromDirectory failed: ${res.stderr}`);
   } else {
     const res = spawnSync('tar', ['-czf', archivePath, '-C', stageDir, '.'], { encoding: 'utf8' });
     if (res.status !== 0) throw new Error(`tar failed: ${res.stderr}`);
