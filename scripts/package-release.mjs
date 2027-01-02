@@ -75,11 +75,24 @@ try {
 
   // Native daemon binary
   if (targetPlatform === 'darwin') {
-    copyFileExact(
-      path.join(rootDir, 'native', 'mac-core', 'bin', 'koff-pointer-daemon'),
-      path.join(stageDir, 'native', 'mac-core', 'bin', 'koff-pointer-daemon'),
-      true,
-    );
+    const srcApp = path.join(rootDir, 'native', 'mac-core', 'bin', 'KoffPointer.app');
+    const dstApp = path.join(stageDir, 'native', 'mac-core', 'bin', 'KoffPointer.app');
+    const srcFlat = path.join(rootDir, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+    if (fs.existsSync(srcApp)) {
+      copyDirDereference(srcApp, dstApp);
+      const exePath = path.join(dstApp, 'Contents', 'MacOS', 'koff-pointer-daemon');
+      if (process.platform !== 'win32') {
+        fs.chmodSync(exePath, 0o755);
+      }
+      spawnSync('codesign', ['--force', '--deep', '--sign', '-', '--identifier', 'com.koff-pointer.daemon', dstApp], {
+        stdio: 'ignore',
+      });
+      const symPath = path.join(stageDir, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+      if (fs.existsSync(symPath)) fs.unlinkSync(symPath);
+      fs.symlinkSync('KoffPointer.app/Contents/MacOS/koff-pointer-daemon', symPath);
+    } else {
+      copyFileExact(srcFlat, path.join(stageDir, 'native', 'mac-core', 'bin', 'koff-pointer-daemon'), true);
+    }
   } else {
     const winBinDir = path.join(rootDir, 'native', 'win-core', 'bin');
     const winExe = path.join(winBinDir, 'koff-pointer-daemon.exe');

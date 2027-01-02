@@ -129,9 +129,22 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
   const checks: DoctorCheckItem[] = [];
 
   // 1. Daemon binary
+  const macAppBin = path.join(
+    projectRoot,
+    'native',
+    'mac-core',
+    'bin',
+    'KoffPointer.app',
+    'Contents',
+    'MacOS',
+    'koff-pointer-daemon',
+  );
+  const macFlatBin = path.join(projectRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
   const defaultBin = isWindows
     ? path.join(projectRoot, 'native', 'win-core', 'bin', 'koff-pointer-daemon.exe')
-    : path.join(projectRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+    : fs.existsSync(macAppBin)
+      ? macAppBin
+      : macFlatBin;
   const daemonBin = env.KOFF_POINTER_DAEMON_BIN ?? defaultBin;
   if (fs.existsSync(daemonBin)) {
     checks.push({ id: 'daemon-bin', label: 'Daemon binary', status: 'ok', detail: daemonBin });
@@ -337,20 +350,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         : {
             fixHint: isWindows
               ? 'Run inside an interactive Windows desktop session (not Session 0)'
-              : 'System Settings → Privacy & Security → Accessibility → enable terminal/daemon',
-          }),
-    });
-    checks.push({
-      id: 'perm-input',
-      label: isWindows ? 'Cursor delta monitoring' : 'Input Monitoring permission',
-      status: status.inputMonitoringGranted ? 'ok' : 'warn',
-      detail: status.inputMonitoringGranted ? 'granted' : 'not granted',
-      ...(status.inputMonitoringGranted
-        ? {}
-        : {
-            fixHint: isWindows
-              ? 'Ensure interactive desktop access for GetCursorPos'
-              : 'System Settings → Privacy & Security → Input Monitoring → enable terminal/daemon',
+              : 'Run: koff-pointer permissions',
           }),
     });
 
@@ -365,18 +365,13 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
     } else {
       checks.push({
         id: 'perm-screen',
-        label: isWindows ? 'OCR availability' : 'Screen Recording permission (OCR)',
-        status: status.screenRecordingGranted ? 'ok' : 'warn',
+        label: isWindows ? 'OCR availability' : 'Screen Recording permission (optional OCR)',
+        status: 'ok',
         detail: status.screenRecordingGranted
-          ? 'granted'
-          : 'not granted (Vision OCR disabled)',
-        ...(status.screenRecordingGranted
-          ? {}
-          : {
-              fixHint: isWindows
-                ? 'Enable Windows Media OCR language pack if OCR fallback is needed'
-                : 'System Settings → Privacy & Security → Screen Recording → enable daemon, then restart daemon',
-            }),
+          ? 'granted (Vision OCR enabled)'
+          : isWindows
+            ? 'optional (Windows Media OCR language pack if needed)'
+            : 'optional (only needed for --ocr; run: koff-pointer permissions --ocr)',
       });
     }
   }

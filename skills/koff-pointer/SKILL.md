@@ -41,6 +41,7 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
 
 ```bash
 <cli> doctor [--json]
+<cli> permissions [--ocr] [--persist]
 <cli> daemon start|stop|status
 <cli> app snapshot "Google Chrome" --session shop --format auto
 <cli> app snapshot Blender --session 3d --ocr --format compact

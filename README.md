@@ -277,10 +277,11 @@ Avoid running Pointer Studio on shared Macs: its loopback HTTP port is reachable
 
 ### macOS Permissions & MCP Troubleshooting
 
-When running via MCP clients (`Claude Desktop`, `Cursor`, `Antigravity`), macOS TCC checks permissions against the host app or the spawned `koff-pointer-daemon` binary rather than your terminal:
+`koff-pointer` only requires **1 macOS permission** (`Accessibility` — **Input Monitoring is not required**, and `Screen Recording` is optional only for `--ocr`).
 
-1. Run `node packages/cli/dist/cli.js doctor` to inspect `accessibilityGranted`, `inputMonitoringGranted`, and `screenRecordingGranted`.
-2. If you rebuilt the daemon with `pnpm build:native`, macOS ad-hoc signatures may reset cached TCC trust: toggle the entry **off and back on** in **System Settings → Privacy & Security**, then restart both the host app and the daemon (`node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js daemon start`).
+1. Run **`koff-pointer permissions`** (alias: `grant`): it clears any stale entry, registers `KoffPointer.app`, opens **System Settings → Privacy & Security → Accessibility**, and waits until you flip the single `KoffPointer` switch ON.
+2. *(Optional)* Run **`koff-pointer permissions --persist`** once to create a local `"KoffPointer Local Signing"` certificate in your login keychain so rebuilds and `koff-pointer update` keep your permission permanently.
+3. For optional Vision OCR on Canvas/Metal apps, run **`koff-pointer permissions --ocr`**.
 
 ---
 

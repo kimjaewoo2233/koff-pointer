@@ -275,10 +275,11 @@ node packages/cli/dist/cli.js setup --apply --socket "$HOME/.koff-pointer/koff-p
 
 ### macOS 권한 및 MCP 트러블슈팅
 
-`Claude Desktop`, `Cursor`, `Antigravity` 같은 MCP 클라이언트에서 실행할 때는 터미널이 아니라 호스트 앱 또는 실행된 `koff-pointer-daemon` 바이너리 기준으로 macOS TCC 권한이 적용됩니다:
+`koff-pointer`는 macOS에서 **`손쉬운 사용(Accessibility)` 권한 딱 1개만 필요**합니다(**입력 모니터링 불필요**, `화면 기록`은 `--ocr` 사용 시에만 선택 권한으로 요청됩니다. Windows는 권한 설정 0개).
 
-1. `node packages/cli/dist/cli.js doctor`로 `accessibilityGranted`, `inputMonitoringGranted`, `screenRecordingGranted` 상태를 먼저 확인하세요.
-2. `pnpm build:native`로 바이너리를 다시 빌드한 뒤 권한이 `false`로 돌아간다면 **시스템 설정 → 개인정보 보호 및 보안**에서 해당 항목을 **껐다가 다시 켠 뒤** 호스트 앱과 데몬(`node packages/cli/dist/cli.js daemon stop && node packages/cli/dist/cli.js daemon start`)을 재시작하세요.
+1. **`koff-pointer permissions`** (별칭: `grant`) 한 줄만 실행하면 기존 무효 항목 정리 → `KoffPointer` 자동 등록 → **시스템 설정 → 손쉬운 사용** 화면 자동 오픈까지 한 번에 진행되며, 스위치 1개만 켜면 즉시 완료됩니다.
+2. *(선택)* **`koff-pointer permissions --persist`**를 한 번 실행해 로컬 서명 인증서(`KoffPointer Local Signing`)를 생성하면 재빌드·업데이트 시에도 권한이 초기화되지 않습니다.
+3. Canvas/Metal 앱에서 `--ocr`을 쓸 때만 **`koff-pointer permissions --ocr`**로 화면 기록 권한을 켜면 됩니다.
 
 ---
 

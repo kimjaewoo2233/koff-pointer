@@ -276,6 +276,8 @@ public struct RpcRequest: Decodable {
     public let stopOnError: Bool?
     public let paused: Bool?
     public let afterSnapshot: AfterSnapshotRequestDTO?
+    public let promptAccessibility: Bool?
+    public let promptScreenRecording: Bool?
 }
 
 public struct RpcResponse: Encodable {

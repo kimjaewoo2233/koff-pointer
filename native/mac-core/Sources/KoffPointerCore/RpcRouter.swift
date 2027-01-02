@@ -794,6 +794,14 @@ public final class RpcRouter {
             ])
         }
 
+        router.register("request_permissions") { req, _, ctx, _ in
+            let res = ctx.axBridge.requestPermissions(
+                promptAccessibility: req.promptAccessibility ?? true,
+                promptScreenRecording: req.promptScreenRecording ?? false
+            )
+            return .success(id: req.id, res)
+        }
+
         router.register("set_skin") { req, sid, ctx, _ in
             guard let skin = req.skin else { return .failure(id: req.id, "Missing skin payload") }
             return .success(id: req.id, ["cursor": jsonDict(ctx.compositor.setSkin(sessionId: sid, skin: skin))])

@@ -86,12 +86,33 @@ export function createDefaultToolRegistry(): McpToolRegistry {
     },
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        requestPermissions: {
+          type: 'boolean',
+          description:
+            'On macOS, trigger native Accessibility registration prompt so the user only needs to flip 1 switch.',
+        },
+        requestOcrPermission: {
+          type: 'boolean',
+          description: 'On macOS, also request optional Screen Recording permission for Vision OCR.',
+        },
+      },
       additionalProperties: false,
     },
-    execute: async (_args, { client, optimizer }) => {
+    execute: async (args, { client, optimizer }) => {
+      let permissionPrompt: Record<string, unknown> | undefined;
+      if (args.requestPermissions === true || args.requestOcrPermission === true) {
+        permissionPrompt = await client.requestPermissions({
+          promptAccessibility: args.requestPermissions !== false,
+          promptScreenRecording: args.requestOcrPermission === true,
+        });
+      }
       const status = await client.status();
-      return { ...status, telemetry: optimizer.getTelemetry() };
+      return {
+        ...status,
+        ...(permissionPrompt ? { permissionPrompt } : {}),
+        telemetry: optimizer.getTelemetry(),
+      };
     },
   });
 

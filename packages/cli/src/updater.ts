@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canConnectSocket, KoffPointerClient, resolveDefaultSocketPath } from '@koff-pointer/core';
+import { resignMacAppBundleIfIdentityPresent } from './permissions.js';
 import { manageCliShim } from './setup.js';
 
 export const DEFAULT_REPO_SLUG = 'kimjaewoo2233/koff-pointer';
@@ -811,6 +812,13 @@ async function performBinaryReleaseUpdate(
     const stagedMcp = path.join(stagingDir, 'packages', 'mcp', 'dist', 'server.js');
     if (!fs.existsSync(stagedCli) || !fs.existsSync(stagedMcp)) {
       throw new Error('Extracted release bundle is incomplete (missing CLI or MCP entrypoint).');
+    }
+    if (platform === 'darwin') {
+      const resigned = resignMacAppBundleIfIdentityPresent(stagingDir, options.env);
+      if (resigned.signed) {
+        onProgress?.(`Re-signed KoffPointer.app with "${resigned.identity}" to preserve TCC permissions.`);
+        stepsRun.push('resign-app');
+      }
     }
     stepsRun.push('extract');
 

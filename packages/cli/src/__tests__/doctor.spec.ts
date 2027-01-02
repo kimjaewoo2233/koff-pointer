@@ -204,4 +204,37 @@ describe('koff-pointer doctor', () => {
     expect(report.checks.find((c) => c.id === 'conflict-mcp-antigravity-mcp')).toBeUndefined();
     expect(report.checks.find((c) => c.id === 'conflict-mcp-codex-mcp')).toBeUndefined();
   });
+
+  it('reports ok without Input Monitoring or Screen Recording warnings when Accessibility is granted', async () => {
+    const dir = makeTmpDir();
+    const sock = path.join(dir, 'missing.sock');
+    const report = await runDoctor({
+      platform: 'darwin',
+      socketPath: sock,
+      homeDir: dir,
+      clientFactory: () => ({
+        status: async () => ({
+          daemonVersion: '0.5.3',
+          strictNonIntrusive: true,
+          nonIntrusivePolicyVersion: 2,
+          socketPath: sock,
+          refreshRateHz: 120,
+          accessibilityGranted: true,
+          inputMonitoringGranted: false,
+          screenRecordingGranted: false,
+          rssMb: 28,
+          screenWidth: 1440,
+          screenHeight: 900,
+          displayCount: 1,
+          activeCursorCount: 0,
+          cursors: [],
+        }),
+      }),
+    });
+
+    expect(report.checks.find((c) => c.id === 'perm-ax')?.status).toBe('ok');
+    expect(report.checks.find((c) => c.id === 'perm-input')).toBeUndefined();
+    expect(report.checks.find((c) => c.id === 'perm-screen')?.status).toBe('ok');
+    expect(report.checks.find((c) => c.id === 'perm-screen')?.detail).toContain('optional');
+  });
 });

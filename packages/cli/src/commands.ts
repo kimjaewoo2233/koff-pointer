@@ -18,6 +18,7 @@ import {
   type SnapshotMode,
 } from '@koff-pointer/core';
 import { runDoctor } from './doctor.js';
+import { runPermissionsWizard } from './permissions.js';
 import { runSetup } from './setup.js';
 import { loadCachedSnapshot, saveCachedSnapshot } from './snapshot-cache.js';
 import { readLocalVersionInfo, runSelfUpdate } from './updater.js';
@@ -720,10 +721,80 @@ export const handleBenchmark: CliCommandHandler = async (args, { client }) => {
   return true;
 };
 
+export const handlePermissions: CliCommandHandler = async (args, { client }) => {
+  const jsonMode = args.has('--json');
+  const ocr = args.has('--ocr');
+  const reset = args.has('--reset');
+  const persist = args.has('--persist') || args.has('--setup-cert');
+  const noOpen = args.has('--no-open');
+  const noWait = args.has('--no-wait');
+  const timeoutRaw = args.flag('--timeout');
+  const timeoutSec = timeoutRaw ? Math.max(5, Math.min(300, Number(timeoutRaw) || 90)) : 90;
+
+  const result = await runPermissionsWizard({
+    ocr,
+    reset,
+    persist,
+    noOpen,
+    noWait,
+    timeoutSec,
+    socketPath: client.getSocketPath(),
+    client,
+    onProgress: jsonMode ? undefined : (msg) => process.stderr.write(`[koff-pointer] ${msg}\n`),
+  });
+
+  if (jsonMode) {
+    printJson(result);
+    if (!result.ok && !result.pending) {
+      process.exitCode = 1;
+    }
+    return true;
+  }
+
+  if (result.platform === 'win32') {
+    process.stdout.write('Windows requires no manual OS permissions. Ready to use!\n');
+    return true;
+  }
+
+  if (result.cert) {
+    process.stdout.write(
+      result.cert.created
+        ? `Created & trusted local signing identity "${result.cert.identity}" (re-signed=${result.cert.resigned}).\n`
+        : `Reused existing signing identity "${result.cert.identity}" (re-signed=${result.cert.resigned}).\n`,
+    );
+  }
+
+  if (result.ok) {
+    process.stdout.write(
+      result.alreadyGranted
+        ? `Accessibility permission already granted${ocr ? ' (OCR ready)' : ''}. Ready to use!\n`
+        : `Permission granted! KoffPointer is ready to use.\n`,
+    );
+    return true;
+  }
+
+  if (result.pending) {
+    process.stdout.write(
+      ocr && result.accessibilityGranted
+        ? 'Opened Screen Recording settings. Toggle "KoffPointer" ON for optional OCR.\n'
+        : 'Opened Accessibility settings. Toggle "KoffPointer" ON (1 switch only).\n',
+    );
+    return true;
+  }
+
+  process.stderr.write(
+    'Timed out waiting for permission. Toggle "KoffPointer" ON in System Settings -> Privacy & Security -> Accessibility and re-run.\n',
+  );
+  process.exitCode = 1;
+  return true;
+};
+
 export const CLI_COMMANDS: Record<string, CliCommandHandler> = {
   status: handleStatus,
   daemon: handleDaemon,
   doctor: handleDoctor,
+  permissions: handlePermissions,
+  grant: handlePermissions,
   setup: handleSetup,
   update: handleUpdate,
   upgrade: handleUpdate,

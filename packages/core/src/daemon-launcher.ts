@@ -160,22 +160,28 @@ export function resolveDaemonBinary(
   }
 
   const moduleDir = options.moduleDir ?? path.dirname(fileURLToPath(import.meta.url));
-  const relBinary =
+  const relBinaries =
     platform === 'win32'
-      ? path.join('native', 'win-core', 'bin', 'koff-pointer-daemon.exe')
-      : path.join('native', 'mac-core', 'bin', 'koff-pointer-daemon');
+      ? [path.join('native', 'win-core', 'bin', 'koff-pointer-daemon.exe')]
+      : [
+          path.join('native', 'mac-core', 'bin', 'KoffPointer.app', 'Contents', 'MacOS', 'koff-pointer-daemon'),
+          path.join('native', 'mac-core', 'bin', 'koff-pointer-daemon'),
+        ];
 
   // Standalone release bundles place @koff-pointer/core at <root>/node_modules/@koff-pointer/core/dist (4 levels deep),
   // whereas monorepo builds live at <root>/packages/core/dist (3 levels deep).
   const isNodeModulesLayout = moduleDir.split(path.sep).includes('node_modules');
-  const releaseRootCandidate = path.resolve(moduleDir, '../../../..', relBinary);
-  const monorepoRootCandidate = path.resolve(moduleDir, '../../..', relBinary);
-  candidates.push(
-    ...(isNodeModulesLayout
-      ? [releaseRootCandidate, monorepoRootCandidate]
-      : [monorepoRootCandidate, releaseRootCandidate]),
-    path.resolve(cwd, relBinary),
-  );
+  const releaseRoot = path.resolve(moduleDir, '../../../..');
+  const monorepoRoot = path.resolve(moduleDir, '../../..');
+  const roots = isNodeModulesLayout
+    ? [releaseRoot, monorepoRoot, cwd]
+    : [monorepoRoot, releaseRoot, cwd];
+
+  for (const root of roots) {
+    for (const rel of relBinaries) {
+      candidates.push(path.resolve(root, rel));
+    }
+  }
 
   for (const candidate of candidates) {
     if (isExecutableFile(candidate, platform)) return candidate;

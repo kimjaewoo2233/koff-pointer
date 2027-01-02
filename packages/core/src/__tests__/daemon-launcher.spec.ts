@@ -30,7 +30,8 @@ describe('daemon-launcher & cross-platform client options', () => {
     if (process.platform === 'darwin') {
       expect(resolved).not.toBeNull();
       expect(
-        resolved?.endsWith(path.join('native', 'mac-core', 'bin', 'koff-pointer-daemon')),
+        resolved?.endsWith(path.join('KoffPointer.app', 'Contents', 'MacOS', 'koff-pointer-daemon')) ||
+          resolved?.endsWith(path.join('native', 'mac-core', 'bin', 'koff-pointer-daemon')),
       ).toBe(true);
     } else if (process.platform === 'win32' && resolved) {
       expect(
@@ -85,6 +86,39 @@ describe('daemon-launcher & cross-platform client options', () => {
         moduleDir: releaseModuleDir,
       });
       expect(resolved).toBe(path.resolve(releaseBinary));
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers KoffPointer.app bundle executable over flat koff-pointer-daemon on macOS', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kp-app-resolve-'));
+    try {
+      const moduleDir = path.join(tmpRoot, 'packages', 'core', 'dist');
+      const flatBin = path.join(tmpRoot, 'native', 'mac-core', 'bin', 'koff-pointer-daemon');
+      const appBin = path.join(
+        tmpRoot,
+        'native',
+        'mac-core',
+        'bin',
+        'KoffPointer.app',
+        'Contents',
+        'MacOS',
+        'koff-pointer-daemon',
+      );
+      fs.mkdirSync(moduleDir, { recursive: true });
+      fs.mkdirSync(path.dirname(flatBin), { recursive: true });
+      fs.mkdirSync(path.dirname(appBin), { recursive: true });
+      fs.writeFileSync(flatBin, '#!/bin/sh\n', { mode: 0o755 });
+      fs.writeFileSync(appBin, '#!/bin/sh\n', { mode: 0o755 });
+
+      const resolved = resolveDaemonBinary(undefined, {
+        platform: 'darwin',
+        env: {},
+        cwd: tmpRoot,
+        moduleDir,
+      });
+      expect(resolved).toBe(path.resolve(appBin));
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

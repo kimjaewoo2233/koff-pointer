@@ -47,6 +47,8 @@ public enum VisionCoordinateMapper {
 public final class VisionOcrBridge {
     private let concurrencyGate = DispatchSemaphore(value: 2)
     private let timeoutSec: TimeInterval
+    private let promptLock = NSLock()
+    private var didPromptScreenCapture = false
 
     public init(timeoutSec: TimeInterval = 3.0) {
         self.timeoutSec = timeoutSec
@@ -56,6 +58,20 @@ public final class VisionOcrBridge {
         CGPreflightScreenCaptureAccess()
     }
 
+    private func shouldTriggerOnDemandScreenCapturePrompt() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        if env["KOFF_POINTER_NO_TCC_PROMPT"] == "1" || env["KOFF_POINTER_HEADLESS"] == "1" {
+            return false
+        }
+        promptLock.lock()
+        defer { promptLock.unlock() }
+        if didPromptScreenCapture {
+            return false
+        }
+        didPromptScreenCapture = true
+        return true
+    }
+
     public func extractTextElements(
         targetPid: pid_t,
         preferredWindowId: CGWindowID? = nil,
@@ -63,7 +79,14 @@ public final class VisionOcrBridge {
     ) -> OcrExtractionResult {
         // Hard gate: never call SCShareableContent unless TCC permission is already granted
         guard screenRecordingGranted() else {
-            return OcrExtractionResult(elements: [], boundsByRef: [:], error: "screen-recording-permission-required")
+            if shouldTriggerOnDemandScreenCapturePrompt() {
+                _ = CGRequestScreenCaptureAccess()
+            }
+            return OcrExtractionResult(
+                elements: [],
+                boundsByRef: [:],
+                error: "screen-recording-permission-required (run: koff-pointer permissions --ocr)"
+            )
         }
         guard concurrencyGate.wait(timeout: .now() + timeoutSec) == .success else {
             return OcrExtractionResult(elements: [], boundsByRef: [:], error: "ocr-busy")

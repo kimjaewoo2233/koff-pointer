@@ -13,6 +13,7 @@ Commands:
   update|upgrade [--check] [--edge] [--channel <stable|edge>] [--target-version <X.Y.Z>] [--rebuild] [--no-setup] [--force] [--json]
   daemon <start|stop|status>
   doctor [--check-update] [--json]
+  permissions|grant [--ocr] [--reset] [--persist] [--no-open] [--no-wait] [--timeout <sec>] [--json]
   setup [--apply] [--uninstall] [--dry-run] [--targets <csv>] [--socket <path>] [--json]
   cursor list
   cursor demo [--multi] [--session <id>]
@@ -82,7 +83,9 @@ async function main(): Promise<void> {
     !args.has('--json') &&
     group !== 'update' &&
     group !== 'upgrade' &&
-    group !== 'version'
+    group !== 'version' &&
+    group !== 'permissions' &&
+    group !== 'grant'
   ) {
     const info = readLocalVersionInfo();
     if (process.stderr.isTTY) {

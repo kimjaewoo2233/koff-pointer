@@ -58,7 +58,7 @@ When a user asks you to install or register `koff-pointer` on their machine:
    ```bash
    node packages/cli/dist/cli.js doctor
    ```
-   On macOS, confirm `accessibilityGranted: true` (and `screenRecordingGranted: true` if using Vision OCR). The daemon auto-starts on first CLI/MCP call.
+   On macOS, only **`Accessibility`** is required (`Input Monitoring` is unused; `Screen Recording` is optional for `--ocr`). If `accessibilityGranted` is `false`, run `koff-pointer permissions` (or `--persist` for a local signing cert that survives rebuilds/updates). The daemon auto-starts on first CLI/MCP call.
 
 4. **Update an existing installation**:
    Run `koff-pointer update` (alias: `koff-pointer upgrade`) to upgrade via **GitHub Releases + `SHA256SUMS.txt` verified prebuilt binaries** with atomic swap/rollback (or pass `--edge` / run `pnpm self-update` inside a git clone to track `origin/main`). Use `koff-pointer update --check` (or `doctor --check-update`) for a read-only check. Maintainers cut releases with `pnpm version:bump <patch|minor|major>` and pushing a `v*.*.*` tag (`.github/workflows/release.yml`).

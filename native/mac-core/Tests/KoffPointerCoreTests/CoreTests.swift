@@ -1258,4 +1258,19 @@ final class KoffPointerCoreTests: XCTestCase {
         mon.recordPhysicalKeyCounter(12, idleSec: 5.0, now: 110.0)
         XCTAssertFalse(mon.state(withinSec: 1.25, now: 110.0).humanActive)
     }
+
+    func testRequestPermissionsRpcContractWithoutPrompt() throws {
+        let (_, _, _, _, _, router) = makeTestBridgeContext()
+        let req = try JSONDecoder().decode(
+            RpcRequest.self,
+            from: "{\"id\":\"rp1\",\"cmd\":\"request_permissions\",\"promptAccessibility\":false,\"promptScreenRecording\":false}".data(using: .utf8)!
+        )
+        let resp = router.dispatch(req)
+        XCTAssertTrue(resp.ok)
+        XCTAssertNotNil(resp.data?["accessibilityGranted"]?.value as? Bool)
+        XCTAssertNotNil(resp.data?["screenRecordingGranted"]?.value as? Bool)
+        XCTAssertEqual(resp.data?["promptedAccessibility"]?.value as? Bool, false)
+        XCTAssertEqual(resp.data?["promptedScreenRecording"]?.value as? Bool, false)
+        XCTAssertNotNil(resp.data?["bundleIdentifier"]?.value as? String)
+    }
 }

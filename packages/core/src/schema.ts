@@ -488,6 +488,15 @@ export interface DaemonStatus {
   cursors: CursorState[];
 }
 
+export interface PermissionRequestResult {
+  accessibilityGranted: boolean;
+  screenRecordingGranted?: boolean;
+  promptedAccessibility?: boolean;
+  promptedScreenRecording?: boolean;
+  bundleIdentifier?: string;
+  bundlePath?: string;
+}
+
 export interface RunningApp {
   name: string;
   bundleId: string;

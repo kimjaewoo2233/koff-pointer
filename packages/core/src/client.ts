@@ -206,6 +206,28 @@ export class KoffPointerClient {
     return this.call<DaemonStatus>({ cmd: 'status' }, 2500);
   }
 
+  /** Ask the running daemon to register itself with macOS TCC prompts (no-op on Windows). */
+  requestPermissions(params: {
+    promptAccessibility?: boolean;
+    promptScreenRecording?: boolean;
+  } = {}): Promise<{
+    accessibilityGranted: boolean;
+    screenRecordingGranted?: boolean;
+    promptedAccessibility?: boolean;
+    promptedScreenRecording?: boolean;
+    bundleIdentifier?: string;
+    bundlePath?: string;
+  }> {
+    return this.call(
+      {
+        cmd: 'request_permissions',
+        promptAccessibility: params.promptAccessibility ?? true,
+        promptScreenRecording: params.promptScreenRecording ?? false,
+      },
+      5000,
+    );
+  }
+
   /** Request graceful daemon shutdown without ever auto-starting a stopped daemon. */
   shutdown(): Promise<{ stopping: boolean; socketPath: string }> {
     return this.callOnce<{ stopping: boolean; socketPath: string }>({ cmd: 'shutdown' }, 2500);

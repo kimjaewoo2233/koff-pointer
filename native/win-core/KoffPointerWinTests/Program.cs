@@ -360,6 +360,13 @@ internal static class Program
         AssertEqual((bool?)statusResp.Data?["strictNonIntrusive"], true, "strictNonIntrusive true");
         AssertEqual((int?)statusResp.Data?["nonIntrusivePolicyVersion"], 2, "policy v2");
 
+        // request_permissions RPC contract (zero OS prompts required on Windows)
+        var permResp = router.Dispatch(new RpcRequest { Id = "rp-1", Cmd = "request_permissions", PromptAccessibility = false, PromptScreenRecording = false });
+        AssertTrue(permResp.Ok, "request_permissions ok");
+        AssertEqual((bool?)permResp.Data?["promptedAccessibility"], false, "promptedAccessibility false on Windows");
+        AssertEqual((bool?)permResp.Data?["promptedScreenRecording"], false, "promptedScreenRecording false on Windows");
+        AssertEqual((string?)permResp.Data?["bundleIdentifier"], "koff-pointer-daemon", "Windows bundleIdentifier");
+
         // ForegroundFocusTripwire & keyboard/hardware input takeover detection
         AssertTrue(UiaBridge.DidTargetStealForegroundFocus(100, 200, 200, 40.0), "focus theft detected");
         AssertTrue(!UiaBridge.DidTargetStealForegroundFocus(200, 200, 200, 40.0), "already foreground not theft");

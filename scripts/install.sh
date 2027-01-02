@@ -198,6 +198,15 @@ node packages/cli/dist/cli.js daemon stop || true
 echo "[koff-pointer] Running doctor check..."
 node packages/cli/dist/cli.js doctor || true
 
+if [[ -t 1 ]]; then
+  AX_OK="$(node packages/cli/dist/cli.js status 2>/dev/null | node -e 'try { const s = JSON.parse(require("fs").readFileSync(0,"utf8")); console.log(s.accessibilityGranted ? "1" : "0"); } catch { console.log("0"); }' || echo "0")"
+  if [[ "$AX_OK" != "1" ]]; then
+    echo ""
+    echo "[koff-pointer] Opening macOS Accessibility settings (toggle 'KoffPointer' ON — 1 switch only)..."
+    node packages/cli/dist/cli.js permissions --no-wait || true
+  fi
+fi
+
 echo ""
 echo "[koff-pointer] Done! Restart Claude Code / Codex / Antigravity / Cursor / Claude Desktop to load the MCP tools."
 echo "[koff-pointer] Future updates: koff-pointer update (or 'koff-pointer upgrade' / 'pnpm self-update')"

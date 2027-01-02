@@ -263,6 +263,20 @@ public sealed class RpcRouter
             });
         });
 
+        router.Register("request_permissions", (req, _, _) =>
+        {
+            var meta = DaemonContext.CurrentDaemonBinaryMetadata();
+            return RpcResponse.Success(req.Id, new Dictionary<string, object?>
+            {
+                ["accessibilityGranted"] = ctx.UiaBridge.AccessibilityGranted(),
+                ["screenRecordingGranted"] = ctx.UiaBridge.ScreenRecordingGranted(),
+                ["promptedAccessibility"] = false,
+                ["promptedScreenRecording"] = false,
+                ["bundleIdentifier"] = "koff-pointer-daemon",
+                ["bundlePath"] = meta.Path,
+            });
+        });
+
         router.Register("set_skin", (req, sid, _) =>
         {
             if (req.Skin == null) return RpcResponse.Failure(req.Id, "Missing skin payload");

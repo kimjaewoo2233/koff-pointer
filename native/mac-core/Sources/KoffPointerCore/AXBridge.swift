@@ -426,6 +426,43 @@ public final class AXBridge {
         ocrBridge.screenRecordingGranted()
     }
 
+    public func requestPermissions(
+        promptAccessibility: Bool = true,
+        promptScreenRecording: Bool = false
+    ) -> [String: Any] {
+        let env = ProcessInfo.processInfo.environment
+        let suppress = env["KOFF_POINTER_NO_TCC_PROMPT"] == "1" || env["KOFF_POINTER_HEADLESS"] == "1"
+        var promptedAccessibility = false
+        var promptedScreenRecording = false
+
+        if promptAccessibility && !accessibilityGranted() && !suppress {
+            promptedAccessibility = true
+            let runPrompt = {
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
+            if Thread.isMainThread {
+                runPrompt()
+            } else {
+                DispatchQueue.main.sync(execute: runPrompt)
+            }
+        }
+
+        if promptScreenRecording && !screenRecordingGranted() && !suppress {
+            promptedScreenRecording = true
+            _ = CGRequestScreenCaptureAccess()
+        }
+
+        return [
+            "accessibilityGranted": accessibilityGranted(),
+            "screenRecordingGranted": screenRecordingGranted(),
+            "promptedAccessibility": promptedAccessibility,
+            "promptedScreenRecording": promptedScreenRecording,
+            "bundleIdentifier": Bundle.main.bundleIdentifier ?? "com.koff-pointer.daemon",
+            "bundlePath": Bundle.main.bundlePath,
+        ]
+    }
+
     public func listApps() -> [RunningAppDTO] {
         NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && ($0.localizedName?.isEmpty == false) }
@@ -780,7 +817,7 @@ public final class AXBridge {
             return SnapshotOutcome(
                 appName: appName, appPid: nil, windowId: nil, windowBounds: nil,
                 elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
-                error: "macOS 접근성(Accessibility) 권한이 허용되지 않았습니다."
+                error: "macOS 손쉬운 사용(Accessibility) 권한이 필요합니다. 'koff-pointer permissions'를 실행해 열린 창에서 'KoffPointer' 스위치 1개만 켜 주세요."
             )
         }
         guard let target = resolveTargetApp(appName: appName) else {

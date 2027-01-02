@@ -275,6 +275,8 @@ public sealed class RpcRequest
     public bool? StopOnError { get; set; }
     public bool? Paused { get; set; }
     public AfterSnapshotRequestDTO? AfterSnapshot { get; set; }
+    public bool? PromptAccessibility { get; set; }
+    public bool? PromptScreenRecording { get; set; }
 }
 
 public sealed class RpcResponse
