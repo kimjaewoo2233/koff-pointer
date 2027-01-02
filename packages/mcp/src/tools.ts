@@ -82,7 +82,7 @@ export function createDefaultToolRegistry(): McpToolRegistry {
   registry.register({
     name: 'pointer_status',
     description:
-      'Return 120Hz daemon status (v0.5.4), cursors, locks, permissions, and telemetry.',
+      'Return 120Hz daemon status (v0.6.0), cursors, locks, permissions, and telemetry.',
     annotations: {
       title: 'Daemon & Cursor Status',
       readOnlyHint: true,

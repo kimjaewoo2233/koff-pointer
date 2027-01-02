@@ -110,7 +110,7 @@ export interface RunDoctorOptions {
   clientFactory?: (socketPath: string) => Pick<KoffPointerClient, 'status'>;
 }
 
-const EXPECTED_VERSION = '0.5.4';
+const EXPECTED_VERSION = '0.6.0';
 
 function resolveProjectRoot(override?: string): string {
   if (override) return path.resolve(override);

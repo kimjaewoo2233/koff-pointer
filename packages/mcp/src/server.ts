@@ -19,7 +19,7 @@ export interface JsonRpcRequest {
 }
 
 export const PROTOCOL_VERSION = '2024-11-05';
-export const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.5.4' };
+export const SERVER_INFO = { name: 'koff-pointer-mcp', version: '0.6.0' };
 export const SERVER_INSTRUCTIONS = [
   'koff-pointer drives native macOS (AXUIElement + optional Vision OCR) and Windows (UIAutomation) desktop apps through 120Hz click-through virtual cursors without moving the physical OS pointer or stealing foreground focus.',
   'On both macOS and Windows, physical cursor fallback (mode="physical") and foreground activation are disabled; always pass appName (or @eN ref) for key, type, and coordinate actions—unsupported actions fail closed without physical fallback.',
