@@ -314,7 +314,7 @@ function runGit(
   };
 }
 
-function readPackageVersion(pkgPath: string, fallback = '0.5.3'): string {
+function readPackageVersion(pkgPath: string, fallback = '0.5.4'): string {
   try {
     const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
     return typeof parsed.version === 'string' && parsed.version.trim().length > 0
