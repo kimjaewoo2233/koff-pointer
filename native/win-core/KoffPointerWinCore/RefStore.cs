@@ -202,6 +202,63 @@ public sealed class RefStore
         }
     }
 
+    /// <summary>
+    /// Replace only subtree (@s*) entries in a scope while preserving parent @e* and @v* refs.
+    /// Prevents a subtree snapshot rooted at rootRef (e.g. @e14) from evicting rootRef itself.
+    /// </summary>
+    public void MergeSubtreeEntries(
+        string sessionId,
+        string appName,
+        Dictionary<string, CachedTarget> entries,
+        bool setLatest = true,
+        string? windowId = null,
+        double? nowMono = null
+    )
+    {
+        var appKey = NormalizeAppKey(appName);
+        if (appKey.Length == 0) return;
+        var normWid = NormalizeWindowId(windowId);
+        var key = ScopeKey(sessionId, appKey, normWid);
+        var now = nowMono ?? MonoNow();
+
+        lock (_lock)
+        {
+            var merged = new Dictionary<string, CachedTarget>();
+            if (_entriesByScope.TryGetValue(key, out var existing))
+            {
+                foreach (var (k, v) in existing.Targets)
+                {
+                    if (!k.StartsWith("@s", StringComparison.Ordinal))
+                    {
+                        merged[k] = v;
+                    }
+                }
+            }
+            foreach (var (k, v) in entries)
+            {
+                merged[k] = v;
+            }
+            _entriesByScope[key] = new ScopeEntry
+            {
+                Targets = merged,
+                LastAccessedMono = now,
+                SessionId = sessionId,
+                AppKey = appKey,
+                WindowId = normWid,
+            };
+            _sessionLastAccess[sessionId] = now;
+            if (normWid != null)
+            {
+                _latestWindowBySessionApp[SessionAppKey(sessionId, appKey)] = key;
+            }
+            if (setLatest)
+            {
+                _latestScopeBySession[sessionId] = key;
+            }
+            EvictExpiredLocked(now);
+        }
+    }
+
     public CachedTarget? GetTarget(
         string reference,
         string sessionId,

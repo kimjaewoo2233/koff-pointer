@@ -264,7 +264,11 @@ private func snapshotPayload(appName: String, sessionId: String, snap: SnapshotO
     if let pid = snap.appPid { payload["appPid"] = Int(pid) }
     if let wid = snap.windowId { payload["windowId"] = wid }
     if let wb = snap.windowBounds { payload["windowBounds"] = jsonDict(wb) }
+    if let rr = snap.rootRef { payload["rootRef"] = rr }
+    if let om = snap.ocrMode { payload["ocrMode"] = om }
     if let oerr = snap.ocrError { payload["ocrError"] = oerr }
+    if let oskip = snap.ocrSkipReason { payload["ocrSkipReason"] = oskip }
+    if let wake = snap.axWakeStatus { payload["axWakeStatus"] = wake }
     if let err = snap.error { payload["error"] = err }
     return payload
 }
@@ -1081,26 +1085,18 @@ public final class RpcRouter {
             let snap = ctx.axBridge.snapshot(
                 sessionId: sid,
                 appName: name,
-                maxDepth: req.maxDepth ?? 8,
+                maxDepth: req.maxDepth,
                 maxVisited: req.maxVisited ?? 2000,
                 interactiveOnly: req.interactiveOnly ?? true,
                 ocrFallback: req.ocrFallback ?? false,
-                preferredWindowId: req.windowId
+                preferredWindowId: req.windowId,
+                rootRef: req.rootRef,
+                ocrMode: req.ocrMode,
+                ocrRegion: req.ocrRegion,
+                axWake: req.axWake
             )
             if let err = snap.error { return .failure(id: req.id, err) }
-            var payload: [String: Any] = [
-                "appName": name,
-                "sessionId": sid,
-                "count": snap.elements.count,
-                "elements": snap.elements.map { jsonDict($0) },
-                "ocrFallbackUsed": snap.ocrFallbackUsed,
-                "ocrCount": snap.ocrCount
-            ]
-            if let pid = snap.appPid { payload["appPid"] = Int(pid) }
-            if let wid = snap.windowId { payload["windowId"] = wid }
-            if let wb = snap.windowBounds { payload["windowBounds"] = jsonDict(wb) }
-            if let oerr = snap.ocrError { payload["ocrError"] = oerr }
-            return .success(id: req.id, payload)
+            return .success(id: req.id, snapshotPayload(appName: name, sessionId: sid, snap: snap))
         }
 
         router.register("type_text") { req, sid, ctx, _ in

@@ -21,8 +21,11 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
    - Use `mode: "topk"` with a Korean or English `query` (e.g., `"저장 버튼"`, `"7"`) when targeting a known control.
    - Repetitive `lnk` lists are non-destructively folded at the DSL layer (`... (+N similar lnk ... folded; use topk)`) while keeping full `diff` and `topk` integrity.
    - When verifying non-interactive display readouts (e.g., Calculator result `statictext`), pass `interactiveOnly: false` (`--all`) on that verification snapshot.
-2. **Canvas / 3D / Metal apps → enable OCR fallback**:
-   - Pass `ocrFallback: true` (`--ocr`) when AX returns fewer than 5 elements. On-device `ScreenCaptureKit` + `Vision` returns `@v1..@vN` (`ocr` role) cached per `(sessionId, appName)`.
+2. **Canvas / 3D / Metal / Hybrid apps → scoped OCR & subtree inspection**:
+   - Electron/Chromium apps auto-wake lazy AX trees via `axWake: "auto"` (default; use `"force"` or `"off"` to override).
+   - Use `rootRef: "@eN"` (`--root-ref @eN`) to drill into a specific panel/sidebar/modal as `@s1..@sN` without evicting parent `@eN` refs.
+   - Use `ocrMode: "auto" | "force"` (`--ocr-mode`) and optional `ocrRegion: "x,y,w,h"` (`--ocr-region`) for on-device macOS `ScreenCaptureKit` + `Vision` OCR (`@v1..@vN`). `"auto"` detects sparse AX and blind `>=45%` canvas containers automatically.
+   - Use `pointer_lock(op: "windows", appName: ...)` to list multi-window IDs and bounds directly over MCP.
 3. **Execute multi-step sequences atomically → `batch`**:
    - Group `[move, hover, click, double_click, right_click, scroll, drag, type, key, wait, wait_for]` into one `pointer_batch` / `batch` call with `appName` (and optional `windowId` / `waitMs`) to auto-lock cleanly.
 4. **Keep `sessionId` consistent**:
@@ -32,9 +35,9 @@ Operate native **macOS 14+** and **Windows 10/11** desktop applications through 
 
 - `pointer_status` — Daemon version (`0.5.4`), permissions, displays, active cursors, locks, pause state, and token telemetry.
 - `pointer_skin` — Configure session skin (`amethyst`, `liquid-glass`, `mint-coder`, `emerald`, `obsidian`, `solar-ring`, `cyber-dot`, `spark-star`). Unknown preset names throw an explicit error listing valid presets.
-- `pointer_snapshot` — BFS + viewport-prioritized AX scan (`mode: "auto" | "compact" | "diff" | "topk" | "raw"`, `ocrFallback`, `windowId`, `maxVisited`).
+- `pointer_snapshot` — BFS + viewport-prioritized AX/UIA scan (`mode: "auto" | "compact" | "diff" | "topk" | "raw"`, `rootRef`, `ocrMode`, `ocrRegion`, `axWake`, `windowId`, `maxVisited`).
 - `pointer_batch` — Run `[move|hover|click|double_click|right_click|scroll|drag|type|key|wait|wait_for]` in one round-trip with Zod-validated schemas and dynamic lock TTL.
-- `pointer_lock` — Manage app-wide (`app`) or window-scoped (`app#windowId`) locks with optional `waitMs` queue (`op: "acquire" | "release" | "list"`).
+- `pointer_lock` — Manage app-wide (`app`) or window-scoped (`app#windowId`) locks with optional `waitMs` queue, or list app windows (`op: "acquire" | "release" | "list" | "windows"`).
 - `pointer_demo` — Run a single or dual concurrent 120Hz virtual cursor demo tour.
 
 ## CLI Quick Reference

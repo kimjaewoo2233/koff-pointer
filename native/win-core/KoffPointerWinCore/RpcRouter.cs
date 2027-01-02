@@ -162,7 +162,11 @@ public sealed class RpcRouter
         if (snap.AppPid.HasValue) payload["appPid"] = snap.AppPid.Value;
         if (snap.WindowId != null) payload["windowId"] = snap.WindowId;
         if (snap.WindowBounds != null) payload["windowBounds"] = snap.WindowBounds;
+        if (snap.RootRef != null) payload["rootRef"] = snap.RootRef;
+        if (snap.OcrMode != null) payload["ocrMode"] = snap.OcrMode;
         if (snap.OcrError != null) payload["ocrError"] = snap.OcrError;
+        if (snap.OcrSkipReason != null) payload["ocrSkipReason"] = snap.OcrSkipReason;
+        if (snap.AxWakeStatus != null) payload["axWakeStatus"] = snap.AxWakeStatus;
         if (snap.Error != null) payload["error"] = snap.Error;
         return payload;
     }
@@ -662,24 +666,16 @@ public sealed class RpcRouter
         {
             if (string.IsNullOrWhiteSpace(req.AppName)) return RpcResponse.Failure(req.Id, "Missing appName");
             var snap = ctx.UiaBridge.Snapshot(
-                sid, req.AppName, req.MaxDepth ?? 8, req.MaxVisited ?? 2000,
-                req.InteractiveOnly ?? true, req.OcrFallback ?? false, req.WindowId
+                sid, req.AppName, req.MaxDepth, req.MaxVisited ?? 2000,
+                req.InteractiveOnly ?? true, req.OcrFallback ?? false, req.WindowId,
+                updateLatestApp: true,
+                rootRef: req.RootRef,
+                ocrMode: req.OcrMode,
+                ocrRegion: req.OcrRegion,
+                axWake: req.AxWake
             );
             if (snap.Error != null) return RpcResponse.Failure(req.Id, snap.Error);
-            var payload = new Dictionary<string, object?>
-            {
-                ["appName"] = snap.AppName,
-                ["sessionId"] = sid,
-                ["count"] = snap.Elements.Count,
-                ["elements"] = snap.Elements,
-                ["ocrFallbackUsed"] = snap.OcrFallbackUsed,
-                ["ocrCount"] = snap.OcrCount,
-            };
-            if (snap.AppPid.HasValue) payload["appPid"] = snap.AppPid.Value;
-            if (snap.WindowId != null) payload["windowId"] = snap.WindowId;
-            if (snap.WindowBounds != null) payload["windowBounds"] = snap.WindowBounds;
-            if (snap.OcrError != null) payload["ocrError"] = snap.OcrError;
-            return RpcResponse.Success(req.Id, payload);
+            return RpcResponse.Success(req.Id, SnapshotPayload(snap.AppName, sid, snap));
         });
 
         router.Register("type_text", (req, sid, _) =>

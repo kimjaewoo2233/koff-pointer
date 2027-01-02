@@ -1,4 +1,5 @@
 import {
+  AxWakeModeSchema,
   BatchActionSchema,
   canConnectSocket,
   compressSnapshot,
@@ -10,6 +11,8 @@ import {
   isHaltReason,
   KoffPointerClient,
   MotionPresetSchema,
+  OcrModeSchema,
+  parseOcrRegion,
   probeSocketState,
   queryTopKElements,
   resolveSemanticAnchor,
@@ -451,11 +454,19 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     if (!arg1) throw new Error('Usage: koff-pointer app snapshot <name>');
     const sessionId = args.flag('--session') ?? 'default';
     const depthStr = args.flag('--depth');
-    const maxDepth = depthStr ? Number(depthStr) : 8;
+    const explicitMaxDepth = depthStr ? Number(depthStr) : undefined;
+    const maxDepth = explicitMaxDepth ?? 8;
     const maxVisitedStr = args.flag('--max-visited');
     const maxVisited = maxVisitedStr ? Number(maxVisitedStr) : 2000;
     const interactiveOnly = !args.has('--all');
     const ocrFallback = args.has('--ocr');
+    const ocrModeRaw = args.flag('--ocr-mode');
+    const ocrMode = ocrModeRaw ? OcrModeSchema.parse(ocrModeRaw) : undefined;
+    const ocrRegionRaw = args.flag('--ocr-region');
+    const ocrRegion = ocrRegionRaw ? parseOcrRegion(ocrRegionRaw) : undefined;
+    const rootRef = args.flag('--root-ref')?.trim() || undefined;
+    const axWakeRaw = args.flag('--ax-wake');
+    const axWake = axWakeRaw ? AxWakeModeSchema.parse(axWakeRaw) : undefined;
     const windowId = args.flag('--window-id');
     const format = args.flag('--format') ?? 'json';
 
@@ -468,9 +479,13 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     const snap = await client.snapshot(arg1, {
       sessionId,
       interactiveOnly,
-      maxDepth,
+      ...(explicitMaxDepth !== undefined ? { maxDepth: explicitMaxDepth } : {}),
       maxVisited,
       ocrFallback,
+      ...(ocrMode ? { ocrMode } : {}),
+      ...(ocrRegion ? { ocrRegion } : {}),
+      ...(rootRef ? { rootRef } : {}),
+      ...(axWake ? { axWake } : {}),
       windowId,
     });
     if (format === 'json') {
@@ -479,6 +494,11 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
     }
 
     const mode = format as SnapshotMode;
+    const effectiveOcrMode =
+      snap.ocrMode ?? ocrMode ?? (ocrRegion ? 'force' : ocrFallback ? 'auto' : 'off');
+    const ocrRegionKey = ocrRegion
+      ? `${ocrRegion.x},${ocrRegion.y},${ocrRegion.width},${ocrRegion.height}`
+      : undefined;
     const cacheKey = {
       socketPath: client.getSocketPath(),
       sessionId,
@@ -487,12 +507,18 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
       interactiveOnly,
       maxDepth,
       ocrFallback,
+      ocrMode: effectiveOcrMode,
+      ocrRegion: ocrRegionKey,
+      rootRef,
     };
     const cacheContext = {
       windowId: cacheKey.windowId,
       interactiveOnly,
       maxDepth,
       ocrFallback,
+      ocrMode: effectiveOcrMode,
+      ocrRegion,
+      rootRef,
     };
     const daemonVersion =
       mode === 'auto' || mode === 'diff' || mode === 'compact'
@@ -527,10 +553,16 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
       }
 
       process.stdout.write(`${optimization.dsl}\n`);
-      const ocrTag = snap.ocrFallbackUsed ? ` ocr:${snap.ocrCount ?? 0}` : '';
+      const ocrTag = snap.ocrFallbackUsed
+        ? ` ocr:${snap.ocrCount ?? 0}`
+        : snap.ocrSkipReason
+          ? ` ocr-skip:${snap.ocrSkipReason}`
+          : '';
+      const wakeTag = snap.axWakeStatus ? ` wake:${snap.axWakeStatus}` : '';
+      const rootTag = rootRef ? ` root:${rootRef}` : '';
       const foldTag = optimization.foldedCount ? ` folded:${optimization.foldedCount}` : '';
       process.stderr.write(
-        `[${optimization.mode}] ${optimization.rawTokens} tok -> ${optimization.optimizedTokens} tok (-${optimization.savingsPct}%, kept ${optimization.keptCount}/${snap.count}${foldTag}${ocrTag})\n`,
+        `[${optimization.mode}] ${optimization.rawTokens} tok -> ${optimization.optimizedTokens} tok (-${optimization.savingsPct}%, kept ${optimization.keptCount}/${snap.count}${rootTag}${foldTag}${ocrTag}${wakeTag})\n`,
       );
       if (snap.ocrError) {
         process.stderr.write(`[ocr-warn] ${snap.ocrError}\n`);
@@ -555,10 +587,16 @@ export const handleApp: CliCommandHandler = async (args, { client, optimizer }) 
       });
     }
     process.stdout.write(`${optimization.dsl}\n`);
-    const ocrTag = snap.ocrFallbackUsed ? ` ocr:${snap.ocrCount ?? 0}` : '';
+    const ocrTag = snap.ocrFallbackUsed
+      ? ` ocr:${snap.ocrCount ?? 0}`
+      : snap.ocrSkipReason
+        ? ` ocr-skip:${snap.ocrSkipReason}`
+        : '';
+    const wakeTag = snap.axWakeStatus ? ` wake:${snap.axWakeStatus}` : '';
+    const rootTag = rootRef ? ` root:${rootRef}` : '';
     const foldTag = optimization.foldedCount ? ` folded:${optimization.foldedCount}` : '';
     process.stderr.write(
-      `[${optimization.mode}] ${optimization.rawTokens} tok -> ${optimization.optimizedTokens} tok (-${optimization.savingsPct}%, kept ${optimization.keptCount}/${snap.count}${foldTag}${ocrTag})\n`,
+      `[${optimization.mode}] ${optimization.rawTokens} tok -> ${optimization.optimizedTokens} tok (-${optimization.savingsPct}%, kept ${optimization.keptCount}/${snap.count}${rootTag}${foldTag}${ocrTag}${wakeTag})\n`,
     );
     if (snap.ocrError) {
       process.stderr.write(`[ocr-warn] ${snap.ocrError}\n`);

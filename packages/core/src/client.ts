@@ -11,6 +11,8 @@ import {
   type AfterSnapshotOptions,
   type AgentPauseState,
   type AppWindowInfo,
+  type AxBounds,
+  type AxWakeMode,
   type BatchAction,
   type BatchResult,
   type CursorSkin,
@@ -18,6 +20,7 @@ import {
   type DaemonStatus,
   type LockAcquireResult,
   type MotionPreset,
+  type OcrMode,
   type RunningApp,
   type SnapshotResult,
   type WaitForResult,
@@ -410,10 +413,19 @@ export class KoffPointerClient {
       maxVisited?: number;
       interactiveOnly?: boolean;
       ocrFallback?: boolean;
+      ocrMode?: OcrMode;
+      ocrRegion?: AxBounds;
+      rootRef?: string;
+      axWake?: AxWakeMode;
       windowId?: string;
     } = {},
   ): Promise<SnapshotResult> {
-    const timeoutMs = options.ocrFallback ? 12_000 : 8000;
+    const usesOcr =
+      Boolean(options.ocrFallback) ||
+      options.ocrMode === 'auto' ||
+      options.ocrMode === 'force' ||
+      Boolean(options.ocrRegion);
+    const timeoutMs = usesOcr ? 12_000 : 8000;
     return this.call<SnapshotResult>(
       { cmd: 'snapshot', appName, ...options },
       timeoutMs,

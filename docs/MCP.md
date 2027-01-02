@@ -136,7 +136,7 @@ Updates a session virtual cursor skin. Unknown `presetSkin` values throw an expl
   - `label` (`string`), `preset` (`"human" | "precise" | "swift" | "instant"`)
 
 ### `pointer_snapshot`
-Scans an application's Accessibility tree via bounded BFS + viewport priority (with optional on-device `ScreenCaptureKit` + `Vision` OCR fallback returning `@v1..@vN`). Matches apps by `localizedName`, `bundleURL` basename (e.g. `"Calculator"` → `"계산기"`), or `bundleIdentifier`.
+Scans an application's Accessibility/UIA tree via bounded BFS + viewport priority, automatic Electron/Chromium AX wake (`axWake`), subtree scoping (`rootRef` → `@s1..@sN` preserving parent `@eN` refs), and smart/region-cropped on-device macOS Vision OCR (`ocrMode`, `ocrRegion` → `@v1..@vN`). Matches apps by `localizedName`, `bundleURL` basename (e.g. `"Calculator"` → `"계산기"`), or `bundleIdentifier`.
 
 - **Arguments**:
   - `appName` (`string`, **required**)
@@ -147,8 +147,13 @@ Scans an application's Accessibility tree via bounded BFS + viewport priority (w
   - `interactiveOnly` (`boolean`, default `true`)
   - `maxDepth` (`integer`, `1..24`, default `8`)
   - `maxVisited` (`integer`, `50..8000`, default `2000`)
-  - `ocrFallback` (`boolean`, default `false`)
+  - `ocrFallback` (`boolean`, default `false` — legacy alias for `ocrMode: "auto"`)
+  - `ocrMode` (`"off" | "auto" | "force"` — `"auto"` triggers on sparse AX, blind `>=45%` containers, or explicit `ocrRegion`; `"force"` always runs OCR)
+  - `ocrRegion` (`"x,y,w,h"`, optional global-coordinate Retina crop for Vision OCR)
+  - `rootRef` (`string`, optional `@eN`/`@sN` container ref to inspect a scoped subtree as `@s1..@sN` without evicting parent refs)
+  - `axWake` (`"off" | "auto" | "force"`, default `"auto"` — automatically wakes Chromium/Electron lazy AX trees)
   - `windowId` (`string`, optional target window ID)
+  - `viewportOnly` (`boolean`, default `false`)
 
 ### `pointer_batch`
 Executes multiple sequential actions in a single round-trip (Layer 4) with Zod-validated discriminated-union schemas. When `appName` is provided, automatically acquires the per-app/window lock for the dynamic batch duration (including summed `wait` and `wait_for` durations) and releases it afterward if newly acquired by this call.
@@ -173,11 +178,11 @@ Executes multiple sequential actions in a single round-trip (Layer 4) with Zod-v
     - `{ action: "wait_for", appName?, query?, role?, state?: "present"|"absent"|"changed", timeoutMs?: 100..15000, pollMs?: 100..500, maxDepth?: 1..24 }` (defaults: `state: "present"`, `timeoutMs: 5000`, `pollMs: 150`, `maxDepth: 16`)
 
 ### `pointer_lock`
-Manages app-wide (`app`) or window-scoped (`app#windowId`) mutual-exclusion locks across concurrent sessions (`NSCondition` timed waiting). App-wide locks conflict with every window lock on the same app.
+Manages app-wide (`app`) or window-scoped (`app#windowId`) mutual-exclusion locks across concurrent sessions (`NSCondition` timed waiting), and lists an app's windows (`op: "windows"`) so agents can target multi-window IDs directly over MCP. App-wide locks conflict with every window lock on the same app.
 
 - **Arguments**:
-  - `op` (`"acquire" | "release" | "list"`, **required**)
-  - `appName` (`string`, required for `acquire`)
+  - `op` (`"acquire" | "release" | "list" | "windows"`, **required**)
+  - `appName` (`string`, required for `acquire` and `windows`)
   - `windowId` (`string`, optional)
   - `waitMs` (`number`, `0..10000`, default `0`)
   - `sessionId` (`string`, default `"default"`)

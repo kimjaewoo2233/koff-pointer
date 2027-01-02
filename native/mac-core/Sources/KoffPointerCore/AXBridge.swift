@@ -42,11 +42,45 @@ public struct SnapshotOutcome {
     public let appPid: pid_t?
     public let windowId: String?
     public let windowBounds: BoundsDTO?
+    public let rootRef: String?
     public let elements: [AxElementDTO]
     public let ocrFallbackUsed: Bool
+    public let ocrMode: String?
     public let ocrCount: Int
     public let ocrError: String?
+    public let ocrSkipReason: String?
+    public let axWakeStatus: String?
     public let error: String?
+
+    public init(
+        appName: String,
+        appPid: pid_t?,
+        windowId: String?,
+        windowBounds: BoundsDTO?,
+        rootRef: String? = nil,
+        elements: [AxElementDTO],
+        ocrFallbackUsed: Bool,
+        ocrMode: String? = nil,
+        ocrCount: Int,
+        ocrError: String?,
+        ocrSkipReason: String? = nil,
+        axWakeStatus: String? = nil,
+        error: String?
+    ) {
+        self.appName = appName
+        self.appPid = appPid
+        self.windowId = windowId
+        self.windowBounds = windowBounds
+        self.rootRef = rootRef
+        self.elements = elements
+        self.ocrFallbackUsed = ocrFallbackUsed
+        self.ocrMode = ocrMode
+        self.ocrCount = ocrCount
+        self.ocrError = ocrError
+        self.ocrSkipReason = ocrSkipReason
+        self.axWakeStatus = axWakeStatus
+        self.error = error
+    }
 }
 
 public struct WaitForOutcome {
@@ -274,6 +308,149 @@ public final class AXBridge {
     private let warpGuardLock = NSLock()
     private var warpedTargetKeys = Set<String>()
     private var focusStealTargetKeys = Set<String>()
+    private let axWakeLock = NSLock()
+    private var axWokenPidOrder: [pid_t] = []
+    private var axWokenPids = Set<pid_t>()
+    private let axWakeCacheLimit = 64
+
+    public static let knownChromiumBundlePrefixes: [String] = [
+        "com.microsoft.vscode",
+        "com.todesktop.",
+        "com.tinyspeck.slackmacgap",
+        "com.hnc.discord",
+        "notion.id",
+        "com.figma.desktop",
+        "com.linear",
+        "com.spotify.client",
+        "com.electron.",
+        "com.github.atom",
+        "md.obsidian",
+        "com.postmanlabs.mac",
+        "com.google.chrome",
+        "com.brave.browser",
+        "com.microsoft.edgemac",
+        "company.thebrowser.browser",
+        "com.vivaldi.vivaldi",
+        "com.operasoftware.opera",
+        "org.chromium.chromium",
+        "com.exafunction.windsurf",
+        "com.cursor.cursor",
+        "com.google.antigravity"
+    ]
+
+    public static func isKnownChromiumBundleId(_ bundleId: String?) -> Bool {
+        guard let raw = bundleId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else {
+            return false
+        }
+        return knownChromiumBundlePrefixes.contains { prefix in
+            raw == prefix || raw.hasPrefix(prefix)
+        }
+    }
+
+    private static let blindContainerRoles: Set<String> = [
+        "AXGroup", "AXWebArea", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
+        "AXUnknown", "AXImage", "AXCanvas"
+    ]
+
+    private static let editorRoles: Set<String> = [
+        "textarea", "textfield", "searchfield", "securetextfield"
+    ]
+
+    /// Decides whether `ocrMode: "auto"` should invoke Vision OCR.
+    /// Triggers when:
+    /// 1) An explicit `ocrRegion` is supplied, OR
+    /// 2) AX yielded fewer than 5 elements (sparse/Metal/Canvas window), OR
+    /// 3) A large container (>= 45% of window area) contains fewer than 3 interactive elements
+    ///    and is not already covered by an accessible text editor (>= 30% of container area).
+    public static func shouldTriggerAutoOcr(
+        elements: [AxElementDTO],
+        windowBounds: BoundsDTO?,
+        largeContainerBounds: [BoundsDTO],
+        hasRegion: Bool
+    ) -> Bool {
+        if hasRegion { return true }
+        if elements.count < 5 { return true }
+        guard let wb = windowBounds else { return false }
+        let winArea = wb.width * wb.height
+        guard winArea > 1.0 else { return false }
+
+        for container in largeContainerBounds {
+            let area = container.width * container.height
+            guard area > 1.0, area / winArea >= 0.45 else { continue }
+            let cRect = CGRect(x: container.x, y: container.y, width: container.width, height: container.height)
+            var insideCount = 0
+            var hasLargeEditor = false
+            for el in elements {
+                guard let b = el.bounds, b.width > 0, b.height > 0 else { continue }
+                let cx = b.x + b.width * 0.5
+                let cy = b.y + b.height * 0.5
+                if cRect.contains(CGPoint(x: cx, y: cy)) {
+                    insideCount += 1
+                    if editorRoles.contains(el.role.lowercased()) {
+                        let elArea = b.width * b.height
+                        if elArea / area >= 0.30 {
+                            hasLargeEditor = true
+                            break
+                        }
+                    }
+                    if insideCount >= 3 { break }
+                }
+            }
+            if !hasLargeEditor && insideCount < 3 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isPidWoken(_ pid: pid_t) -> Bool {
+        axWakeLock.lock()
+        defer { axWakeLock.unlock() }
+        return axWokenPids.contains(pid)
+    }
+
+    private func markPidWoken(_ pid: pid_t) {
+        axWakeLock.lock()
+        defer { axWakeLock.unlock() }
+        if axWokenPids.contains(pid) {
+            axWokenPidOrder.removeAll { $0 == pid }
+            axWokenPidOrder.append(pid)
+            return
+        }
+        axWokenPids.insert(pid)
+        axWokenPidOrder.append(pid)
+        while axWokenPidOrder.count > axWakeCacheLimit {
+            let evicted = axWokenPidOrder.removeFirst()
+            axWokenPids.remove(evicted)
+        }
+    }
+
+    private func attemptElectronAxWake(
+        appEl: AXUIElement,
+        pid: pid_t,
+        forceEnhanced: Bool
+    ) -> Bool {
+        let manualRes = AXUIElementSetAttributeValue(
+            appEl,
+            "AXManualAccessibility" as CFString,
+            kCFBooleanTrue
+        )
+        var enhancedOk = false
+        if forceEnhanced {
+            let enhRes = AXUIElementSetAttributeValue(
+                appEl,
+                "AXEnhancedUserInterface" as CFString,
+                kCFBooleanTrue
+            )
+            enhancedOk = (enhRes == .success)
+        }
+        let ok = (manualRes == .success) || enhancedOk
+        if ok {
+            markPidWoken(pid)
+        }
+        return ok
+    }
 
     public static func didTargetWarpPhysicalCursor(
         before: CGPoint?,
@@ -806,24 +983,89 @@ public final class AXBridge {
     public func snapshot(
         sessionId: String = "default",
         appName: String,
-        maxDepth: Int = 8,
+        maxDepth: Int? = nil,
         maxVisited: Int = 2000,
         interactiveOnly: Bool = true,
         ocrFallback: Bool = false,
         preferredWindowId: String? = nil,
-        updateLatestApp: Bool = true
+        updateLatestApp: Bool = true,
+        rootRef: String? = nil,
+        ocrMode: String? = nil,
+        ocrRegion: BoundsDTO? = nil,
+        axWake: String? = nil
     ) -> SnapshotOutcome {
+        let trimmedRootRef = rootRef?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSubtree = (trimmedRootRef?.isEmpty == false)
+        let trimmedPref = preferredWindowId?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let normalizedOcrMode: String = {
+            if let raw = ocrMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               raw == "off" || raw == "auto" || raw == "force" {
+                return raw
+            }
+            if ocrRegion != nil {
+                return "force"
+            }
+            return ocrFallback ? "auto" : "off"
+        }()
+
+        let normalizedAxWake: String = {
+            if let raw = axWake?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               raw == "off" || raw == "auto" || raw == "force" {
+                return raw
+            }
+            return "auto"
+        }()
+
         guard accessibilityGranted() else {
             return SnapshotOutcome(
                 appName: appName, appPid: nil, windowId: nil, windowBounds: nil,
-                elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                rootRef: isSubtree ? trimmedRootRef : nil,
+                elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
                 error: "macOS 손쉬운 사용(Accessibility) 권한이 필요합니다. 'koff-pointer permissions'를 실행해 열린 창에서 'KoffPointer' 스위치 1개만 켜 주세요."
             )
         }
+
+        // Fail-closed rootRef validation even before resolving window if ref is OCR or missing.
+        var subtreeRootEl: AXUIElement? = nil
+        if let rRef = trimmedRootRef, !rRef.isEmpty {
+            guard let cached = refStore.target(
+                for: rRef,
+                sessionId: sessionId,
+                appName: appName,
+                windowId: trimmedPref
+            ) else {
+                let reason = refStore.diagnoseMiss(
+                    for: rRef,
+                    sessionId: sessionId,
+                    appName: appName,
+                    windowId: trimmedPref
+                )
+                return SnapshotOutcome(
+                    appName: appName, appPid: nil, windowId: trimmedPref, windowBounds: nil,
+                    rootRef: rRef,
+                    elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
+                    error: "root-ref-\(reason): \(rRef)"
+                )
+            }
+            switch cached {
+            case .ax(let axEl):
+                subtreeRootEl = axEl
+            case .ocr:
+                return SnapshotOutcome(
+                    appName: appName, appPid: nil, windowId: trimmedPref, windowBounds: nil,
+                    rootRef: rRef,
+                    elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
+                    error: "root-ref-requires-ax: \(rRef)"
+                )
+            }
+        }
+
         guard let target = resolveTargetApp(appName: appName) else {
             return SnapshotOutcome(
                 appName: appName, appPid: nil, windowId: nil, windowBounds: nil,
-                elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                rootRef: isSubtree ? trimmedRootRef : nil,
+                elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
                 error: "실행 중인 앱을 찾지 못했습니다: \(appName)"
             )
         }
@@ -832,24 +1074,44 @@ public final class AXBridge {
         if !safety.allowed {
             return SnapshotOutcome(
                 appName: appName, appPid: target.processIdentifier, windowId: nil, windowBounds: nil,
-                elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                rootRef: isSubtree ? trimmedRootRef : nil,
+                elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
                 error: safety.reason ?? "blocked-by-safety-guard"
             )
         }
 
         let appEl = AXUIElementCreateApplication(target.processIdentifier)
+        let isChromium = Self.isKnownChromiumBundleId(target.bundleIdentifier)
+        let wasWoken = isPidWoken(target.processIdentifier)
+        var didWakeNow = false
+        var axWakeStatus: String? = nil
+
+        if normalizedAxWake == "force" || (normalizedAxWake == "auto" && isChromium && !wasWoken) {
+            if attemptElectronAxWake(
+                appEl: appEl,
+                pid: target.processIdentifier,
+                forceEnhanced: normalizedAxWake == "force"
+            ) {
+                didWakeNow = true
+                axWakeStatus = "woken"
+            }
+        } else if normalizedAxWake != "off" && wasWoken {
+            axWakeStatus = "cached"
+        }
+
         var rootEl: AXUIElement = appEl
         var resolvedWid: String? = nil
         var viewportBounds: BoundsDTO? = nil
         var resolvedWidNum: CGWindowID? = nil
-        let trimmedPref = preferredWindowId?.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if let pref = trimmedPref, !pref.isEmpty {
             guard let targetWid = CGWindowID(pref),
                   let cgWin = publicWindows(for: target.processIdentifier).first(where: { $0.id == targetWid }) else {
                 return SnapshotOutcome(
                     appName: appName, appPid: target.processIdentifier, windowId: nil, windowBounds: nil,
-                    elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                    rootRef: isSubtree ? trimmedRootRef : nil,
+                    elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
+                    axWakeStatus: axWakeStatus,
                     error: "window-not-found: \(pref)"
                 )
             }
@@ -864,7 +1126,9 @@ public final class AXBridge {
             ) else {
                 return SnapshotOutcome(
                     appName: appName, appPid: target.processIdentifier, windowId: nil, windowBounds: nil,
-                    elements: [], ocrFallbackUsed: false, ocrCount: 0, ocrError: nil,
+                    rootRef: isSubtree ? trimmedRootRef : nil,
+                    elements: [], ocrFallbackUsed: false, ocrMode: normalizedOcrMode, ocrCount: 0, ocrError: nil,
+                    axWakeStatus: axWakeStatus,
                     error: "window-not-found: \(pref)"
                 )
             }
@@ -888,69 +1152,137 @@ public final class AXBridge {
             viewportBounds = pubWin.bounds ?? axWindowBounds
         }
 
+        let traversalRoot: AXUIElement = subtreeRootEl ?? rootEl
+        let subtreeBounds: BoundsDTO? = subtreeRootEl.flatMap { boundsAttr($0) }
+        let classifyViewport: BoundsDTO? = {
+            guard let sb = subtreeBounds, let wb = viewportBounds else {
+                return subtreeBounds ?? viewportBounds
+            }
+            let inter = CGRect(x: sb.x, y: sb.y, width: sb.width, height: sb.height)
+                .intersection(CGRect(x: wb.x, y: wb.y, width: wb.width, height: wb.height))
+            if inter.isNull || inter.isEmpty { return wb }
+            return BoundsDTO(x: Double(inter.minX), y: Double(inter.minY), width: Double(inter.width), height: Double(inter.height))
+        }()
+
         // Bounded BFS with cycle detection and wall-clock budget (2500ms)
+        let effectiveMaxDepth = max(
+            1,
+            min(24, maxDepth ?? ((isChromium && normalizedAxWake != "off" && !isSubtree) ? 18 : 8))
+        )
         let visitCap = max(50, min(8000, maxVisited))
         let elementCap = 260
-        let deadline = CACurrentMediaTime() + 2.5
+        let winArea = viewportBounds.map { $0.width * $0.height } ?? 0.0
 
-        var queue: [(el: AXUIElement, depth: Int)] = [(rootEl, 0)]
-        var head = 0
-        let seen = NSMutableSet()
+        func runBfs(budgetSec: Double) -> (
+            inViewport: [(AxElementDTO, AXUIElement)],
+            outViewport: [(AxElementDTO, AXUIElement)],
+            largeContainers: [BoundsDTO]
+        ) {
+            let deadline = CACurrentMediaTime() + budgetSec
+            var queue: [(el: AXUIElement, depth: Int)] = [(traversalRoot, 0)]
+            var head = 0
+            let seen = NSMutableSet()
 
-        var inViewport: [(AxElementDTO, AXUIElement)] = []
-        var outViewport: [(AxElementDTO, AXUIElement)] = []
+            var inViewport: [(AxElementDTO, AXUIElement)] = []
+            var outViewport: [(AxElementDTO, AXUIElement)] = []
+            var largeContainers: [BoundsDTO] = []
 
-        while head < queue.count && (head < visitCap) && CACurrentMediaTime() < deadline {
-            let (el, depth) = queue[head]
-            head += 1
+            while head < queue.count && (head < visitCap) && CACurrentMediaTime() < deadline {
+                let (el, depth) = queue[head]
+                head += 1
 
-            if seen.contains(el) { continue }
-            seen.add(el)
+                if seen.contains(el) { continue }
+                seen.add(el)
 
-            let role = stringAttr(el, kAXRoleAttribute)
-            let isSecure = (role == "AXSecureTextField" || stringAttr(el, kAXSubroleAttribute) == "AXSecureTextField")
-            let title = stringAttr(el, kAXTitleAttribute)
-            let desc = stringAttr(el, kAXDescriptionAttribute)
-            let rawVal = isSecure ? "[REDACTED]" : stringAttr(el, kAXValueAttribute)
-            let name = !title.isEmpty ? title : (!desc.isEmpty ? desc : (isSecure ? "Secure Field" : rawVal))
-            let enabled = boolAttr(el, kAXEnabledAttribute)
-            let bounds = boundsAttr(el)
+                let role = stringAttr(el, kAXRoleAttribute)
+                let isSecure = (role == "AXSecureTextField" || stringAttr(el, kAXSubroleAttribute) == "AXSecureTextField")
+                let title = stringAttr(el, kAXTitleAttribute)
+                let desc = stringAttr(el, kAXDescriptionAttribute)
+                let rawVal = isSecure ? "[REDACTED]" : stringAttr(el, kAXValueAttribute)
+                let name = !title.isEmpty ? title : (!desc.isEmpty ? desc : (isSecure ? "Secure Field" : rawVal))
+                let enabled = boolAttr(el, kAXEnabledAttribute)
+                let bounds = boundsAttr(el)
 
-            let include = !interactiveOnly || interactiveRoles.contains(role) || isSecure
-            if include && (!name.isEmpty || interactiveRoles.contains(role) || isSecure) {
-                let dto = AxElementDTO(
-                    ref: "",
-                    role: isSecure ? "securetextfield" : role.replacingOccurrences(of: "AX", with: "").lowercased(),
-                    name: String(name.prefix(80)),
-                    value: String(rawVal.prefix(80)),
-                    enabled: enabled,
-                    bounds: bounds
-                )
-                if rectsIntersect(bounds, viewportBounds) {
-                    inViewport.append((dto, el))
-                } else {
-                    outViewport.append((dto, el))
+                if depth >= 1,
+                   winArea > 1.0,
+                   largeContainers.count < 12,
+                   Self.blindContainerRoles.contains(role),
+                   let b = bounds,
+                   (b.width * b.height) / winArea >= 0.45 {
+                    largeContainers.append(b)
                 }
-                if inViewport.count >= elementCap {
-                    break
-                }
-            }
 
-            if depth < maxDepth {
-                for child in childrenOf(el) {
-                    if !seen.contains(child) {
-                        queue.append((child, depth + 1))
+                let include = !interactiveOnly || interactiveRoles.contains(role) || isSecure
+                if include && (!name.isEmpty || interactiveRoles.contains(role) || isSecure) {
+                    let dto = AxElementDTO(
+                        ref: "",
+                        role: isSecure ? "securetextfield" : role.replacingOccurrences(of: "AX", with: "").lowercased(),
+                        name: String(name.prefix(80)),
+                        value: String(rawVal.prefix(80)),
+                        enabled: enabled,
+                        bounds: bounds
+                    )
+                    if rectsIntersect(bounds, classifyViewport) {
+                        inViewport.append((dto, el))
+                    } else {
+                        outViewport.append((dto, el))
+                    }
+                    if inViewport.count >= elementCap {
+                        break
+                    }
+                }
+
+                if depth < effectiveMaxDepth {
+                    for child in childrenOf(el) {
+                        if !seen.contains(child) {
+                            queue.append((child, depth + 1))
+                        }
                     }
                 }
             }
+            return (inViewport, outViewport, largeContainers)
         }
 
-        let ordered = Array((inViewport + outViewport).prefix(elementCap))
+        var bfs = runBfs(budgetSec: 2.5)
+
+        // Opportunistic & cold-wake bounded backoff (150ms -> 300ms -> 600ms) for Electron/Chromium apps
+        if !isSubtree && normalizedAxWake != "off" && (bfs.inViewport.count + bfs.outViewport.count) < 5 {
+            if !didWakeNow && !wasWoken {
+                if attemptElectronAxWake(
+                    appEl: appEl,
+                    pid: target.processIdentifier,
+                    forceEnhanced: normalizedAxWake == "force"
+                ) {
+                    didWakeNow = true
+                }
+            }
+            if didWakeNow {
+                let backoffsUs: [useconds_t] = [150_000, 300_000, 600_000]
+                var materialized = false
+                for delayUs in backoffsUs {
+                    usleep(delayUs)
+                    let retry = runBfs(budgetSec: 1.0)
+                    if (retry.inViewport.count + retry.outViewport.count) > (bfs.inViewport.count + bfs.outViewport.count) {
+                        bfs = retry
+                    }
+                    if (bfs.inViewport.count + bfs.outViewport.count) >= 5 {
+                        materialized = true
+                        break
+                    }
+                }
+                axWakeStatus = materialized ? "woken-materialized" : "woken-empty"
+            }
+        } else if didWakeNow && (bfs.inViewport.count + bfs.outViewport.count) >= 5 {
+            axWakeStatus = "woken-materialized"
+        }
+
+        let ordered = Array((bfs.inViewport + bfs.outViewport).prefix(elementCap))
         var results: [AxElementDTO] = []
         var storeEntries: [String: CachedTarget] = [:]
+        let refPrefix = isSubtree ? "@s" : "@e"
 
         for (idx, (dto, el)) in ordered.enumerated() {
-            let ref = "@e\(idx + 1)"
+            let ref = "\(refPrefix)\(idx + 1)"
             storeEntries[ref] = .ax(el)
             results.append(
                 AxElementDTO(
@@ -964,23 +1296,52 @@ public final class AXBridge {
             )
         }
 
-        refStore.replaceScope(
-            sessionId: sessionId,
-            appName: appName,
-            entries: storeEntries,
-            windowId: preferredWindowId ?? resolvedWid,
-            setLatest: updateLatestApp
-        )
+        let scopeWindowId = preferredWindowId ?? resolvedWid
+        if isSubtree {
+            refStore.mergeSubtreeEntries(
+                sessionId: sessionId,
+                appName: appName,
+                entries: storeEntries,
+                windowId: scopeWindowId,
+                setLatest: updateLatestApp
+            )
+        } else {
+            refStore.replaceScope(
+                sessionId: sessionId,
+                appName: appName,
+                entries: storeEntries,
+                windowId: scopeWindowId,
+                setLatest: updateLatestApp
+            )
+        }
 
         var ocrUsed = false
         var ocrCount = 0
         var ocrError: String? = nil
+        var ocrSkipReason: String? = nil
+        let effectiveOcrRegion: BoundsDTO? = ocrRegion ?? (isSubtree ? subtreeBounds : nil)
 
-        if ocrFallback && results.count < 5 {
+        var shouldRunOcr = false
+        if normalizedOcrMode == "force" {
+            shouldRunOcr = true
+        } else if normalizedOcrMode == "auto" {
+            shouldRunOcr = Self.shouldTriggerAutoOcr(
+                elements: results,
+                windowBounds: viewportBounds,
+                largeContainerBounds: bfs.largeContainers,
+                hasRegion: effectiveOcrRegion != nil
+            )
+            if !shouldRunOcr {
+                ocrSkipReason = "not-needed-dense-ax"
+            }
+        }
+
+        if shouldRunOcr {
             let prefWidNum = trimmedPref.flatMap { UInt32($0) } ?? resolvedWidNum
             let ocr = ocrBridge.extractTextElements(
                 targetPid: target.processIdentifier,
-                preferredWindowId: prefWidNum
+                preferredWindowId: prefWidNum,
+                ocrRegion: effectiveOcrRegion
             )
             if let err = ocr.error {
                 ocrError = err
@@ -992,7 +1353,7 @@ public final class AXBridge {
                     sessionId: sessionId,
                     appName: appName,
                     ocrEntries: ocr.boundsByRef,
-                    windowId: preferredWindowId ?? resolvedWid,
+                    windowId: scopeWindowId,
                     setLatest: updateLatestApp
                 )
             }
@@ -1003,10 +1364,14 @@ public final class AXBridge {
             appPid: target.processIdentifier,
             windowId: resolvedWid,
             windowBounds: viewportBounds,
+            rootRef: isSubtree ? trimmedRootRef : nil,
             elements: results,
             ocrFallbackUsed: ocrUsed,
+            ocrMode: normalizedOcrMode,
             ocrCount: ocrCount,
             ocrError: ocrError,
+            ocrSkipReason: ocrSkipReason,
+            axWakeStatus: axWakeStatus,
             error: nil
         )
     }

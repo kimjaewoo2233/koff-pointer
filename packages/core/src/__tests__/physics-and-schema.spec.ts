@@ -3,12 +3,15 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
+  AxWakeModeSchema,
   BatchActionSchema,
   computeBatchTimeoutMs,
   computeFittsDurationMs,
   CursorSkinSchema,
   generateHumanPath,
   minimumJerk,
+  OcrModeSchema,
+  parseOcrRegion,
   resolveSkinPreset,
   SKIN_PRESETS,
   StudioBatchRequestSchema,
@@ -117,6 +120,40 @@ describe('koff-pointer physics, skin presets & v0.4 schemas', () => {
     });
     expect(afterTimeout - baseTimeout).toBe(3000);
     expect(ocrAfterTimeout - baseTimeout).toBe(4000);
+  });
+
+  it('validates OcrModeSchema, AxWakeModeSchema, and parseOcrRegion', () => {
+    expect(OcrModeSchema.parse('off')).toBe('off');
+    expect(OcrModeSchema.parse('auto')).toBe('auto');
+    expect(OcrModeSchema.parse('force')).toBe('force');
+    expect(() => OcrModeSchema.parse('always')).toThrow();
+
+    expect(AxWakeModeSchema.parse('auto')).toBe('auto');
+    expect(AxWakeModeSchema.parse('force')).toBe('force');
+    expect(AxWakeModeSchema.parse('off')).toBe('off');
+
+    expect(parseOcrRegion('100, 200, 400, 300')).toEqual({
+      x: 100,
+      y: 200,
+      width: 400,
+      height: 300,
+    });
+    expect(parseOcrRegion('-1920, -45, 800, 600')).toEqual({
+      x: -1920,
+      y: -45,
+      width: 800,
+      height: 600,
+    });
+    expect(parseOcrRegion({ x: 10, y: 20, width: 30, height: 40 })).toEqual({
+      x: 10,
+      y: 20,
+      width: 30,
+      height: 40,
+    });
+    expect(() => parseOcrRegion('100,200,0,300')).toThrow();
+    expect(() => parseOcrRegion('100,200,-10,300')).toThrow();
+    expect(() => parseOcrRegion('100,200,300')).toThrow();
+    expect(() => parseOcrRegion('100,abc,300,400')).toThrow();
   });
 
   it('keeps all package, CLI, MCP, and native daemon versions aligned to root package.json', () => {

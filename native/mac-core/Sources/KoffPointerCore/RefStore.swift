@@ -172,6 +172,44 @@ public final class RefStore {
         lock.unlock()
     }
 
+    /// Replace only subtree (`@s*`) entries in a scope while preserving parent `@e*` and `@v*` refs.
+    /// Prevents a subtree snapshot rooted at `rootRef` (e.g. `@e14`) from evicting `rootRef` itself.
+    public func mergeSubtreeEntries(
+        sessionId: String,
+        appName: String,
+        entries: [String: CachedTarget],
+        windowId: String? = nil,
+        setLatest: Bool = true,
+        now: Double = CACurrentMediaTime()
+    ) {
+        let appKey = Self.normalizeAppKey(appName)
+        guard !appKey.isEmpty else { return }
+        let normWid = Self.normalizeWindowId(windowId)
+        let key = scopeKey(sessionId: sessionId, appKey: appKey, windowId: normWid)
+
+        lock.lock()
+        var current = (entriesByScope[key]?.targets ?? [:]).filter { !$0.key.hasPrefix("@s") }
+        for (ref, target) in entries {
+            current[ref] = target
+        }
+        entriesByScope[key] = ScopeEntry(
+            targets: current,
+            lastAccessedMono: now,
+            sessionId: sessionId,
+            appKey: appKey,
+            windowId: normWid
+        )
+        sessionLastAccess[sessionId] = now
+        if normWid != nil {
+            latestWindowBySessionApp[sessionAppKey(sessionId: sessionId, appKey: appKey)] = key
+        }
+        if setLatest {
+            latestScopeBySession[sessionId] = key
+        }
+        evictExpiredLocked(now: now)
+        lock.unlock()
+    }
+
     public func target(
         for ref: String,
         sessionId: String,

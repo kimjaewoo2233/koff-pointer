@@ -419,5 +419,86 @@ describe('4-layer token optimizer', () => {
       elements: [win1[0]!],
     });
     expect(ocrOn.optimization.effectiveMode).toBe('compact');
+
+    // 7-tuple isolation: ocrMode ('auto' vs 'force'), ocrRegion, and rootRef MUST each isolate baselines
+    const ocrForce = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrMode: 'force',
+      elements: [win1[0]!],
+    });
+    expect(ocrForce.optimization.effectiveMode).toBe('compact');
+
+    const ocrRegionA = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrMode: 'force',
+      ocrRegion: { x: 0, y: 0, width: 200, height: 100 },
+      elements: [win1[0]!],
+    });
+    expect(ocrRegionA.optimization.effectiveMode).toBe('compact');
+
+    const ocrRegionB = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      ocrMode: 'force',
+      ocrRegion: { x: 200, y: 0, width: 200, height: 100 },
+      elements: [win1[0]!],
+    });
+    expect(ocrRegionB.optimization.effectiveMode).toBe('compact');
+
+    const subtreeEls: AxElement[] = [
+      {
+        ref: '@s1',
+        role: 'button',
+        name: 'Confirm Delete',
+        value: '',
+        enabled: true,
+        bounds: { x: 300, y: 200, width: 110, height: 32 },
+      },
+    ];
+    const sub1 = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      rootRef: '@e14',
+      elements: subtreeEls,
+    });
+    expect(sub1.optimization.effectiveMode).toBe('compact');
+    expect(sub1.optimization.dsl).toContain('@s1 btn');
+
+    const sub2 = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      rootRef: '@e14',
+      elements: subtreeEls,
+    });
+    expect(sub2.optimization.mode).toBe('unchanged');
+
+    // Different rootRef MUST NOT hit @e14 subtree baseline
+    const subOther = opt.optimize({
+      sessionId: 's1',
+      appName: 'Chrome',
+      windowId: 'w1',
+      interactiveOnly: true,
+      maxDepth: 8,
+      rootRef: '@e22',
+      elements: subtreeEls,
+    });
+    expect(subOther.optimization.effectiveMode).toBe('compact');
   });
 });

@@ -29,7 +29,7 @@ Commands:
   app list
   app windows <name>
   app launch <name>                                                                       (background launch; foreground activation disabled)
-  app snapshot <name> [--session <id>] [--all] [--ocr] [--window-id <wid>] [--depth <N>] [--max-visited <N>] [--format <json|auto|compact|diff|topk|raw>] [--query <q>] [--k <N>]
+  app snapshot <name> [--session <id>] [--all] [--ocr] [--ocr-mode <off|auto|force>] [--ocr-region <x,y,w,h>] [--root-ref <@eN>] [--ax-wake <off|auto|force>] [--window-id <wid>] [--depth <N>] [--max-visited <N>] [--format <json|auto|compact|diff|topk|raw>] [--query <q>] [--k <N>]
   app click <name> [<@eN|@vN>] [--anchor <query>] [--role <role>] [--window-id <wid>] [--all] [--session <id>]
   batch [--session <id>] [--app <name>] [--window-id <wid>] [--wait-ms <ms>] [--no-heal] --steps '<json>'
   benchmark <app> [--query <q>]

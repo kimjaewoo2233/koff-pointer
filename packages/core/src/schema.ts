@@ -504,11 +504,47 @@ export interface RunningApp {
   isActive: boolean;
 }
 
+export const OcrModeSchema = z.enum(['off', 'auto', 'force']);
+export type OcrMode = z.infer<typeof OcrModeSchema>;
+
+export const AxWakeModeSchema = z.enum(['off', 'auto', 'force']);
+export type AxWakeMode = z.infer<typeof AxWakeModeSchema>;
+
+export const AxBoundsSchema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().positive(),
+  height: z.number().finite().positive(),
+});
+
 export interface AxBounds {
   x: number;
   y: number;
   width: number;
   height: number;
+}
+
+/**
+ * Parse `"x,y,w,h"` string or `{ x, y, width, height }` into validated `AxBounds`.
+ * Rejects non-finite numbers or non-positive width/height.
+ */
+export function parseOcrRegion(input: string | AxBounds): AxBounds {
+  if (typeof input === 'string') {
+    const parts = input.split(',').map((s) => s.trim());
+    if (parts.length !== 4 || parts.some((p) => p.length === 0)) {
+      throw new Error(
+        `Invalid ocrRegion "${input}". Expected "x,y,w,h" with 4 finite numbers and w,h > 0.`,
+      );
+    }
+    const nums = parts.map((p) => Number(p));
+    return AxBoundsSchema.parse({
+      x: nums[0],
+      y: nums[1],
+      width: nums[2],
+      height: nums[3],
+    });
+  }
+  return AxBoundsSchema.parse(input);
 }
 
 export interface AxElement {
@@ -525,11 +561,15 @@ export interface SnapshotResult {
   appPid?: number;
   windowId?: string;
   windowBounds?: AxBounds;
+  rootRef?: string;
   count: number;
   elements: AxElement[];
   ocrFallbackUsed?: boolean;
+  ocrMode?: OcrMode;
   ocrCount?: number;
   ocrError?: string;
+  ocrSkipReason?: string;
+  axWakeStatus?: string;
 }
 
 export interface WaitForResult {

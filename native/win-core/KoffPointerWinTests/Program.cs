@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -586,6 +587,72 @@ internal static class Program
         }
     }
 
+    private static void TestPerceptionUpgradeParity()
+    {
+        // 1. RefStore.MergeSubtreeEntries preserves parent @e* and @v* refs while replacing only @s*
+        var store = new RefStore();
+        var rootEl = System.Windows.Automation.AutomationElement.RootElement;
+        store.ReplaceScope("s1", "Chrome", new Dictionary<string, CachedTarget>
+        {
+            ["@e1"] = new CachedTarget.Uia(rootEl),
+            ["@e14"] = new CachedTarget.Uia(rootEl),
+        }, setLatest: true, windowId: "w1");
+        store.MergeOcrEntries("s1", "Chrome", new Dictionary<string, BoundsDTO>
+        {
+            ["@v1"] = new BoundsDTO(10, 20, 100, 30),
+        }, setLatest: true, windowId: "w1");
+        store.MergeSubtreeEntries("s1", "Chrome", new Dictionary<string, CachedTarget>
+        {
+            ["@s1"] = new CachedTarget.Uia(rootEl),
+            ["@s2"] = new CachedTarget.Uia(rootEl),
+        }, setLatest: true, windowId: "w1");
+
+        AssertTrue(store.GetTarget("@e14", "s1", "Chrome", "w1") != null, "@e14 preserved after subtree merge");
+        AssertTrue(store.GetTarget("@v1", "s1", "Chrome", "w1") != null, "@v1 preserved after subtree merge");
+        AssertTrue(store.GetTarget("@s1", "s1", "Chrome", "w1") != null, "@s1 stored");
+        AssertTrue(store.GetTarget("@s2", "s1", "Chrome", "w1") != null, "@s2 stored");
+
+        store.MergeSubtreeEntries("s1", "Chrome", new Dictionary<string, CachedTarget>
+        {
+            ["@s1"] = new CachedTarget.Uia(rootEl),
+        }, setLatest: true, windowId: "w1");
+        AssertTrue(store.GetTarget("@e14", "s1", "Chrome", "w1") != null, "@e14 still preserved after 2nd merge");
+        AssertTrue(store.GetTarget("@s2", "s1", "Chrome", "w1") == null, "stale @s2 replaced");
+
+        // 2. Blind-container auto OCR heuristic
+        var win = new BoundsDTO(0, 0, 1000, 800);
+        var toolbar = Enumerable.Range(1, 6)
+            .Select(i => new AxElementDTO($"@e{i}", "button", $"Tool {i}", "", true, new BoundsDTO(i * 60, 10, 50, 30)))
+            .ToList();
+        var canvas = new BoundsDTO(0, 80, 1000, 680);
+        AssertTrue(UiaBridge.ShouldTriggerAutoOcr(toolbar, win, new[] { canvas }, hasRegion: false), "blind canvas triggers auto OCR");
+
+        var dense = toolbar.Concat(Enumerable.Range(1, 4)
+            .Select(i => new AxElementDTO($"@e{i + 6}", "button", $"Card {i}", "", true, new BoundsDTO(i * 150, 200, 100, 40)))).ToList();
+        AssertTrue(!UiaBridge.ShouldTriggerAutoOcr(dense, win, new[] { canvas }, hasRegion: false), "dense AX skips auto OCR");
+        AssertTrue(UiaBridge.ShouldTriggerAutoOcr(dense, win, Array.Empty<BoundsDTO>(), hasRegion: true), "explicit region triggers auto OCR");
+
+        var editor = toolbar.Concat(new[]
+        {
+            new AxElementDTO("@e7", "textarea", "Editor", "abc", true, new BoundsDTO(10, 90, 980, 660)),
+        }).ToList();
+        AssertTrue(!UiaBridge.ShouldTriggerAutoOcr(editor, win, new[] { canvas }, hasRegion: false), "large textarea skips auto OCR");
+
+        // 3. Chromium process detection & UIPI/hung error classification
+        AssertTrue(UiaBridge.IsKnownChromiumProcessName("Code.exe"), "VSCode recognized");
+        AssertTrue(UiaBridge.IsKnownChromiumProcessName("msedge"), "Edge recognized");
+        AssertTrue(!UiaBridge.IsKnownChromiumProcessName("notepad"), "Notepad not Chromium");
+        AssertEqual(UiaBridge.ClassifyWin32WakeError(5), "uipi-access-denied", "ERROR_ACCESS_DENIED -> UIPI");
+        AssertEqual(UiaBridge.ClassifyWin32WakeError(1460), "window-hung-timeout", "ERROR_TIMEOUT -> hung");
+
+        // 4. Snapshot rootRef fail-closed for OCR & missing refs
+        var uia = new UiaBridge(new SessionCoordinator(), new SafetyGuard(new Dictionary<string, string?>()), store, new WindowsOcrBridge());
+        var ocrRoot = uia.Snapshot("s1", "Chrome", rootRef: "@v1", preferredWindowId: "w1");
+        AssertTrue(ocrRoot.Error != null && ocrRoot.Error.Contains("root-ref-requires-ax"), $"OCR rootRef rejected: {ocrRoot.Error}");
+        var missingRoot = uia.Snapshot("s1", "Chrome", rootRef: "@e999", preferredWindowId: "w1");
+        AssertTrue(missingRoot.Error != null && missingRoot.Error.StartsWith("root-ref-", StringComparison.Ordinal), $"Missing rootRef rejected: {missingRoot.Error}");
+    }
+
     private static int Main()
     {
         Console.WriteLine("Running KoffPointerWinTests...");
@@ -599,6 +666,7 @@ internal static class Program
         Run("SafetyGuard", TestSafetyGuard);
         Run("KeyboardKeyMap", TestKeyboardKeyMap);
         Run("NamedPipeServerAndRouter", TestNamedPipeServerAndRouter);
+        Run("PerceptionUpgradeParity", TestPerceptionUpgradeParity);
         Console.WriteLine($"Executed {_passed} tests, with 0 failures.");
         return 0;
     }

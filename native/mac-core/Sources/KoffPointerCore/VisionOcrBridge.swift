@@ -41,6 +41,54 @@ public enum VisionCoordinateMapper {
         let h = Double(box.height * frame.height)
         return BoundsDTO(x: x, y: y, width: w, height: h)
     }
+
+    /// Intersects a global-coordinate `region` with `windowFrame` and maps it into top-left
+    /// image pixel coordinates suitable for `CGImage.cropping(to:)`.
+    /// Returns the exact logical `croppedFrame` corresponding to the pixel-aligned crop so reverse
+    /// coordinate mapping maintains <= 0.5px error across 1x/2x/3x Retina and multi-monitor origins.
+    public static func computeCrop(
+        region: BoundsDTO,
+        windowFrame frame: CGRect,
+        scale: CGFloat,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> (croppedFrame: CGRect, pixelRect: CGRect)? {
+        guard region.width > 0, region.height > 0,
+              frame.width > 0, frame.height > 0,
+              scale > 0, imageWidth > 0, imageHeight > 0 else {
+            return nil
+        }
+        let regionRect = CGRect(x: region.x, y: region.y, width: region.width, height: region.height)
+        let inter = frame.intersection(regionRect)
+        guard !inter.isNull, !inter.isEmpty, inter.width >= 1.0, inter.height >= 1.0 else {
+            return nil
+        }
+
+        let effScaleX = CGFloat(imageWidth) / frame.width
+        let effScaleY = CGFloat(imageHeight) / frame.height
+        let sx = effScaleX > 0 ? effScaleX : scale
+        let sy = effScaleY > 0 ? effScaleY : scale
+
+        let pxX = max(0, min(CGFloat(imageWidth), floor((inter.minX - frame.minX) * sx)))
+        let pxY = max(0, min(CGFloat(imageHeight), floor((inter.minY - frame.minY) * sy)))
+        let pxMaxX = max(pxX, min(CGFloat(imageWidth), ceil((inter.maxX - frame.minX) * sx)))
+        let pxMaxY = max(pxY, min(CGFloat(imageHeight), ceil((inter.maxY - frame.minY) * sy)))
+        let pxW = pxMaxX - pxX
+        let pxH = pxMaxY - pxY
+
+        guard pxW >= 2.0, pxH >= 2.0 else {
+            return nil
+        }
+
+        let croppedFrame = CGRect(
+            x: frame.minX + pxX / sx,
+            y: frame.minY + pxY / sy,
+            width: pxW / sx,
+            height: pxH / sy
+        )
+        let pixelRect = CGRect(x: pxX, y: pxY, width: pxW, height: pxH)
+        return (croppedFrame: croppedFrame, pixelRect: pixelRect)
+    }
 }
 
 /// On-device ScreenCaptureKit (macOS 14+ captureImage) + Apple Vision OCR fallback (in-memory only).
@@ -75,6 +123,7 @@ public final class VisionOcrBridge {
     public func extractTextElements(
         targetPid: pid_t,
         preferredWindowId: CGWindowID? = nil,
+        ocrRegion: BoundsDTO? = nil,
         maxItems: Int = 80
     ) -> OcrExtractionResult {
         // Hard gate: never call SCShareableContent unless TCC permission is already granted
@@ -101,6 +150,7 @@ public final class VisionOcrBridge {
             let outcome = Self.runCaptureAndRecognize(
                 targetPid: targetPid,
                 preferredWindowId: preferredWindowId,
+                ocrRegion: ocrRegion,
                 maxItems: capLimit
             )
             box.set(outcome)
@@ -118,6 +168,7 @@ public final class VisionOcrBridge {
     private static func runCaptureAndRecognize(
         targetPid: pid_t,
         preferredWindowId: CGWindowID?,
+        ocrRegion: BoundsDTO?,
         maxItems: Int
     ) -> OcrExtractionResult {
         if Task.isCancelled {
@@ -187,12 +238,28 @@ public final class VisionOcrBridge {
             return OcrExtractionResult(elements: [], boundsByRef: [:], error: "ocr-cancelled")
         }
 
+        var recognitionImage: CGImage = cgImage
+        var mappingFrame: CGRect = frame
+        if let region = ocrRegion {
+            guard let crop = VisionCoordinateMapper.computeCrop(
+                region: region,
+                windowFrame: frame,
+                scale: scale,
+                imageWidth: cgImage.width,
+                imageHeight: cgImage.height
+            ), let cropped = cgImage.cropping(to: crop.pixelRect) else {
+                return OcrExtractionResult(elements: [], boundsByRef: [:], error: "ocr-region-out-of-bounds")
+            }
+            recognitionImage = cropped
+            mappingFrame = crop.croppedFrame
+        }
+
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["ko-KR", "en-US"]
         request.usesLanguageCorrection = false
 
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let handler = VNImageRequestHandler(cgImage: recognitionImage, options: [:])
         do {
             try handler.perform([request])
         } catch {
@@ -210,7 +277,7 @@ public final class VisionOcrBridge {
             let text = best.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, best.confidence >= 0.35 else { continue }
 
-            let bounds = VisionCoordinateMapper.toGlobalCGBounds(normalizedBox: obs.boundingBox, windowFrame: frame)
+            let bounds = VisionCoordinateMapper.toGlobalCGBounds(normalizedBox: obs.boundingBox, windowFrame: mappingFrame)
             let ref = "@v\(nextIdx)"
             nextIdx += 1
             boundsByRef[ref] = bounds

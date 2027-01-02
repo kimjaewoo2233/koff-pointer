@@ -253,6 +253,9 @@ export interface SnapshotCacheContext {
   interactiveOnly?: boolean;
   maxDepth?: number;
   ocrFallback?: boolean;
+  ocrMode?: string;
+  ocrRegion?: { x: number; y: number; width: number; height: number } | string;
+  rootRef?: string;
 }
 
 const VIEWPORT_EXEMPT_ROLES = new Set([
@@ -699,8 +702,17 @@ export class TokenTelemetryTracker {
     const wid = ctx.windowId?.trim() ?? '';
     const inter = ctx.interactiveOnly === false ? 0 : 1;
     const depth = ctx.maxDepth ?? 8;
-    const ocr = ctx.ocrFallback ? 1 : 0;
-    return `${sessionId}::${app}::${wid}::${inter}::${depth}::${ocr}`;
+    const ocrMode =
+      ctx.ocrMode?.trim().toLowerCase() || (ctx.ocrFallback ? 'auto' : 'off');
+    const ocrRegionKey =
+      typeof ctx.ocrRegion === 'string'
+        ? ctx.ocrRegion.trim()
+        : ctx.ocrRegion
+          ? `${ctx.ocrRegion.x},${ctx.ocrRegion.y},${ctx.ocrRegion.width},${ctx.ocrRegion.height}`
+          : '';
+    const ocr = ocrRegionKey ? `${ocrMode}@${ocrRegionKey}` : ocrMode;
+    const root = ctx.rootRef?.trim() ?? '';
+    return `${sessionId}::${app}::${wid}::${inter}::${depth}::${ocr}::${root}`;
   }
 
   getPrevSnapshot(
@@ -955,6 +967,9 @@ export class SnapshotOptimizer {
     interactiveOnly?: boolean;
     maxDepth?: number;
     ocrFallback?: boolean;
+    ocrMode?: string;
+    ocrRegion?: { x: number; y: number; width: number; height: number } | string;
+    rootRef?: string;
   }): { optimization: SnapshotOptimizationOutput; telemetry: TokenTelemetrySummary } {
     const mode: SnapshotMode =
       input.mode && input.mode in this.strategies ? input.mode : 'auto';
@@ -964,6 +979,9 @@ export class SnapshotOptimizer {
       interactiveOnly: input.interactiveOnly,
       maxDepth: input.maxDepth,
       ocrFallback: input.ocrFallback,
+      ocrMode: input.ocrMode,
+      ocrRegion: input.ocrRegion,
+      rootRef: input.rootRef,
     };
     const optimization = strategy.execute({
       sessionId: input.sessionId,

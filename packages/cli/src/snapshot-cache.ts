@@ -12,6 +12,9 @@ export interface SnapshotCacheKeyInput {
   interactiveOnly: boolean;
   maxDepth: number;
   ocrFallback: boolean;
+  ocrMode?: string;
+  ocrRegion?: string;
+  rootRef?: string;
 }
 
 interface SerializedSnapshotRecord {
@@ -60,6 +63,11 @@ export function isCacheDisabled(): boolean {
 }
 
 export function buildCacheFileName(input: SnapshotCacheKeyInput): string {
+  const ocrMode =
+    input.ocrMode?.trim().toLowerCase() || (input.ocrFallback ? 'auto' : 'off');
+  const ocrRegion = input.ocrRegion?.trim() ?? '';
+  const ocr = ocrRegion ? `${ocrMode}@${ocrRegion}` : ocrMode;
+  const rootRef = input.rootRef?.trim() ?? '';
   const raw = JSON.stringify([
     input.socketPath,
     input.sessionId,
@@ -67,7 +75,8 @@ export function buildCacheFileName(input: SnapshotCacheKeyInput): string {
     input.windowId ?? '',
     input.interactiveOnly,
     input.maxDepth,
-    input.ocrFallback,
+    ocr,
+    rootRef,
   ]);
   const hash = crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
   return `${hash}.json`;

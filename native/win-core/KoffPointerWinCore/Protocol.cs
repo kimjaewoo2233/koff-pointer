@@ -250,6 +250,10 @@ public sealed class RpcRequest
     public int? MaxVisited { get; set; }
     public bool? InteractiveOnly { get; set; }
     public bool? OcrFallback { get; set; }
+    public string? OcrMode { get; set; }
+    public BoundsDTO? OcrRegion { get; set; }
+    public string? RootRef { get; set; }
+    public string? AxWake { get; set; }
     public string? Text { get; set; }
     public string? Key { get; set; }
     public List<string>? Modifiers { get; set; }

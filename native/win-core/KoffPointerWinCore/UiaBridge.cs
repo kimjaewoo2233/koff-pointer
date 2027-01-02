@@ -21,7 +21,11 @@ public sealed record SnapshotOutcome(
     bool OcrFallbackUsed,
     int OcrCount,
     string? OcrError,
-    string? Error
+    string? Error,
+    string? RootRef = null,
+    string? OcrMode = null,
+    string? OcrSkipReason = null,
+    string? AxWakeStatus = null
 );
 
 public sealed record WaitForOutcome(
@@ -83,6 +87,11 @@ public sealed class UiaBridge
     private const uint WM_CHAR = 0x0102;
     private const uint WM_SYSKEYDOWN = 0x0104;
     private const uint WM_SYSKEYUP = 0x0105;
+    private const uint WM_GETOBJECT = 0x003D;
+    private const uint SMTO_ABORTIFHUNG = 0x0002;
+    private const int ERROR_ACCESS_DENIED = 5;
+    private const int ERROR_TIMEOUT = 1460;
+    private static readonly IntPtr OBJID_CLIENT = new(unchecked((int)0xFFFFFFFC));
     private const uint MAPVK_VK_TO_VSC = 0;
     private const double WheelDeltaPerStep = 120.0;
     private const double PixelsPerWheelNotch = 40.0;
@@ -104,6 +113,16 @@ public sealed class UiaBridge
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr SendMessageTimeoutW(
+        IntPtr hWnd,
+        uint msg,
+        IntPtr wParam,
+        IntPtr lParam,
+        uint fuFlags,
+        uint uTimeout,
+        out IntPtr lpdwResult
+    );
     [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
 
     private static readonly HashSet<string> InteractiveRoles = new(StringComparer.OrdinalIgnoreCase)
@@ -129,6 +148,144 @@ public sealed class UiaBridge
     private readonly object _warpGuardLock = new();
     private readonly HashSet<string> _warpedTargetKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> _focusStealTargetKeys = new(StringComparer.Ordinal);
+    private readonly object _axWakeLock = new();
+    private readonly List<int> _axWokenPidOrder = new();
+    private readonly HashSet<int> _axWokenPids = new();
+    private const int AxWakeCacheLimit = 64;
+
+    private static readonly string[] KnownChromiumProcesses =
+    {
+        "code", "cursor", "windsurf", "slack", "discord", "notion", "figma",
+        "linear", "spotify", "obsidian", "postman", "chrome", "msedge",
+        "brave", "vivaldi", "opera", "electron", "teams", "ms-teams", "antigravity",
+    };
+
+    private static readonly HashSet<string> BlindContainerRoles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "pane", "group", "document", "custom", "image", "window",
+    };
+
+    private static readonly HashSet<string> EditorRoles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "textarea", "textfield", "searchfield", "securetextfield",
+    };
+
+    public static bool IsKnownChromiumProcessName(string? processName)
+    {
+        if (string.IsNullOrWhiteSpace(processName)) return false;
+        var q = processName.Trim().ToLowerInvariant();
+        if (q.EndsWith(".exe", StringComparison.Ordinal)) q = q[..^4];
+        foreach (var known in KnownChromiumProcesses)
+        {
+            if (q == known ||
+                q.StartsWith(known + "-", StringComparison.Ordinal) ||
+                q.StartsWith(known + "_", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static string ClassifyWin32WakeError(int win32Error) => win32Error switch
+    {
+        ERROR_ACCESS_DENIED => "uipi-access-denied",
+        ERROR_TIMEOUT => "window-hung-timeout",
+        _ => "wake-failed",
+    };
+
+    public static bool ShouldTriggerAutoOcr(
+        IReadOnlyList<AxElementDTO> elements,
+        BoundsDTO? windowBounds,
+        IReadOnlyList<BoundsDTO> largeContainerBounds,
+        bool hasRegion
+    )
+    {
+        if (hasRegion) return true;
+        if (elements.Count < 5) return true;
+        if (windowBounds == null) return false;
+        var winArea = windowBounds.Width * windowBounds.Height;
+        if (winArea <= 1.0) return false;
+
+        foreach (var container in largeContainerBounds)
+        {
+            var area = container.Width * container.Height;
+            if (area <= 1.0 || area / winArea < 0.45) continue;
+            var insideCount = 0;
+            var hasLargeEditor = false;
+            foreach (var el in elements)
+            {
+                var b = el.Bounds;
+                if (b == null || b.Width <= 0 || b.Height <= 0) continue;
+                var cx = b.X + b.Width * 0.5;
+                var cy = b.Y + b.Height * 0.5;
+                if (cx >= container.X && cx <= container.X + container.Width &&
+                    cy >= container.Y && cy <= container.Y + container.Height)
+                {
+                    insideCount++;
+                    if (EditorRoles.Contains(el.Role))
+                    {
+                        var elArea = b.Width * b.Height;
+                        if (elArea / area >= 0.30)
+                        {
+                            hasLargeEditor = true;
+                            break;
+                        }
+                    }
+                    if (insideCount >= 3) break;
+                }
+            }
+            if (!hasLargeEditor && insideCount < 3) return true;
+        }
+        return false;
+    }
+
+    private bool IsPidWoken(int pid)
+    {
+        lock (_axWakeLock) return _axWokenPids.Contains(pid);
+    }
+
+    private void MarkPidWoken(int pid)
+    {
+        lock (_axWakeLock)
+        {
+            if (_axWokenPids.Contains(pid))
+            {
+                _axWokenPidOrder.Remove(pid);
+                _axWokenPidOrder.Add(pid);
+                return;
+            }
+            _axWokenPids.Add(pid);
+            _axWokenPidOrder.Add(pid);
+            while (_axWokenPidOrder.Count > AxWakeCacheLimit)
+            {
+                var evicted = _axWokenPidOrder[0];
+                _axWokenPidOrder.RemoveAt(0);
+                _axWokenPids.Remove(evicted);
+            }
+        }
+    }
+
+    private string ProbeWindowAccessibilityWake(IntPtr hwnd, int pid, uint timeoutMs = 400)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return "wake-failed";
+        var ret = SendMessageTimeoutW(
+            hwnd,
+            WM_GETOBJECT,
+            IntPtr.Zero,
+            OBJID_CLIENT,
+            SMTO_ABORTIFHUNG,
+            timeoutMs,
+            out _
+        );
+        if (ret != IntPtr.Zero)
+        {
+            MarkPidWoken(pid);
+            return "woken";
+        }
+        var err = Marshal.GetLastWin32Error();
+        return ClassifyWin32WakeError(err);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X; public int Y; }
@@ -794,17 +951,62 @@ public sealed class UiaBridge
     public SnapshotOutcome Snapshot(
         string sessionId,
         string appName,
-        int maxDepth = 8,
+        int? maxDepth = null,
         int maxVisited = 2000,
         bool interactiveOnly = true,
         bool ocrFallback = false,
         string? preferredWindowId = null,
-        bool updateLatestApp = true
+        bool updateLatestApp = true,
+        string? rootRef = null,
+        string? ocrMode = null,
+        BoundsDTO? ocrRegion = null,
+        string? axWake = null
     )
     {
         var trimmedPref = preferredWindowId?.Trim();
+        var trimmedRootRef = rootRef?.Trim();
+        var isSubtree = !string.IsNullOrEmpty(trimmedRootRef);
+
+        var normOcrModeRaw = ocrMode?.Trim().ToLowerInvariant();
+        var normalizedOcrMode = normOcrModeRaw is "off" or "auto" or "force"
+            ? normOcrModeRaw
+            : (ocrRegion != null ? "force" : (ocrFallback ? "auto" : "off"));
+
+        var normAxWakeRaw = axWake?.Trim().ToLowerInvariant();
+        var normalizedAxWake = normAxWakeRaw is "off" or "auto" or "force"
+            ? normAxWakeRaw
+            : "auto";
+
+        AutomationElement? subtreeRoot = null;
+        if (isSubtree)
+        {
+            var cached = _refStore.GetTarget(trimmedRootRef!, sessionId, appName, trimmedPref);
+            if (cached == null)
+            {
+                var miss = _refStore.DiagnoseMiss(trimmedRootRef!, sessionId, appName, trimmedPref);
+                return new SnapshotOutcome(
+                    appName, null, trimmedPref, null, new List<AxElementDTO>(),
+                    false, 0, null, $"root-ref-{miss}: {trimmedRootRef}",
+                    RootRef: trimmedRootRef, OcrMode: normalizedOcrMode
+                );
+            }
+            if (cached is CachedTarget.Ocr)
+            {
+                return new SnapshotOutcome(
+                    appName, null, trimmedPref, null, new List<AxElementDTO>(),
+                    false, 0, null, $"root-ref-requires-ax: {trimmedRootRef}",
+                    RootRef: trimmedRootRef, OcrMode: normalizedOcrMode
+                );
+            }
+            if (cached is CachedTarget.Uia uiaTarget)
+            {
+                subtreeRoot = uiaTarget.Element;
+            }
+        }
+
         IntPtr targetHwnd = IntPtr.Zero;
         int resolvedPid = 0;
+        string? resolvedProcessName = null;
 
         if (!string.IsNullOrEmpty(trimmedPref))
         {
@@ -812,7 +1014,8 @@ public sealed class UiaBridge
             {
                 return new SnapshotOutcome(
                     appName, null, null, null, new List<AxElementDTO>(),
-                    false, 0, null, $"window-not-found: {trimmedPref}"
+                    false, 0, null, $"window-not-found: {trimmedPref}",
+                    RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode
                 );
             }
             GetWindowThreadProcessId(parsedHwnd, out var ownerPid);
@@ -820,7 +1023,8 @@ public sealed class UiaBridge
             {
                 return new SnapshotOutcome(
                     appName, null, null, null, new List<AxElementDTO>(),
-                    false, 0, null, $"window-not-found: {trimmedPref}"
+                    false, 0, null, $"window-not-found: {trimmedPref}",
+                    RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode
                 );
             }
             if (!string.IsNullOrWhiteSpace(appName))
@@ -830,7 +1034,8 @@ public sealed class UiaBridge
                 {
                     return new SnapshotOutcome(
                         appName, null, null, null, new List<AxElementDTO>(),
-                        false, 0, null, $"window-not-found: {trimmedPref}"
+                        false, 0, null, $"window-not-found: {trimmedPref}",
+                        RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode
                     );
                 }
             }
@@ -839,11 +1044,13 @@ public sealed class UiaBridge
             {
                 return new SnapshotOutcome(
                     appName, (int)ownerPid, null, null, new List<AxElementDTO>(),
-                    false, 0, null, pidSafety.Reason ?? "blocked-by-safety-guard"
+                    false, 0, null, pidSafety.Reason ?? "blocked-by-safety-guard",
+                    RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode
                 );
             }
             targetHwnd = parsedHwnd;
             resolvedPid = (int)ownerPid;
+            try { using var p = Process.GetProcessById(resolvedPid); resolvedProcessName = p.ProcessName; } catch { }
         }
         else
         {
@@ -852,7 +1059,8 @@ public sealed class UiaBridge
             {
                 return new SnapshotOutcome(
                     appName, null, null, null, new List<AxElementDTO>(),
-                    false, 0, null, $"Running app not found: {appName}"
+                    false, 0, null, $"Running app not found: {appName}",
+                    RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode
                 );
             }
 
@@ -861,11 +1069,29 @@ public sealed class UiaBridge
             {
                 return new SnapshotOutcome(
                     appName, proc.Id, null, null, new List<AxElementDTO>(),
-                    false, 0, null, safety.Reason ?? "blocked-by-safety-guard"
+                    false, 0, null, safety.Reason ?? "blocked-by-safety-guard",
+                    RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode
                 );
             }
             targetHwnd = proc.MainWindowHandle;
             resolvedPid = proc.Id;
+            resolvedProcessName = proc.ProcessName;
+        }
+
+        var isChromium = IsKnownChromiumProcessName(resolvedProcessName) || IsKnownChromiumProcessName(appName);
+        var wasWoken = IsPidWoken(resolvedPid);
+        var didWakeNow = false;
+        string? axWakeStatus = null;
+
+        if (!isSubtree &&
+            (normalizedAxWake == "force" || (normalizedAxWake == "auto" && isChromium && !wasWoken)))
+        {
+            axWakeStatus = ProbeWindowAccessibilityWake(targetHwnd, resolvedPid);
+            if (axWakeStatus == "woken") didWakeNow = true;
+        }
+        else if (!isSubtree && normalizedAxWake != "off" && wasWoken)
+        {
+            axWakeStatus = "cached";
         }
 
         AutomationElement? root = null;
@@ -877,109 +1103,184 @@ public sealed class UiaBridge
         {
             return new SnapshotOutcome(
                 appName, resolvedPid, null, null, new List<AxElementDTO>(),
-                false, 0, null, $"Failed to read UIA root: {ex.Message}"
+                false, 0, null, $"Failed to read UIA root: {ex.Message}",
+                RootRef: isSubtree ? trimmedRootRef : null, OcrMode: normalizedOcrMode, AxWakeStatus: axWakeStatus
             );
         }
 
         var windowId = targetHwnd.ToInt64().ToString();
         var viewportBounds = BoundsOf(root);
+        var traversalRoot = subtreeRoot ?? root;
+        var subtreeBounds = subtreeRoot != null ? BoundsOf(subtreeRoot) : null;
+        var classifyViewport = subtreeBounds ?? viewportBounds;
         var visitCap = Math.Max(50, Math.Min(8000, maxVisited));
-        var depthCap = Math.Max(1, Math.Min(24, maxDepth));
+        var defaultDepth = (isChromium && normalizedAxWake != "off" && !isSubtree) ? 18 : 8;
+        var depthCap = Math.Max(1, Math.Min(24, maxDepth ?? defaultDepth));
         const int elementCap = 260;
-        var deadline = Stopwatch.StartNew();
+        var winArea = viewportBounds != null ? viewportBounds.Width * viewportBounds.Height : 0.0;
 
-        var walker = TreeWalker.ControlViewWalker;
-        var queue = new Queue<(AutomationElement El, int Depth)>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        seen.Add(BuildElementVisitKey(root));
-        queue.Enqueue((root, 0));
-        var visited = 0;
-
-        var inViewport = new List<(AxElementDTO Dto, AutomationElement El)>();
-        var outViewport = new List<(AxElementDTO Dto, AutomationElement El)>();
-
-        while (queue.Count > 0 && visited < visitCap && deadline.ElapsedMilliseconds < 2500)
+        (List<(AxElementDTO Dto, AutomationElement El)> InViewport, List<(AxElementDTO Dto, AutomationElement El)> OutViewport, List<BoundsDTO> LargeContainers) RunBfs(long budgetMs)
         {
-            var (el, depth) = queue.Dequeue();
-            visited++;
+            var deadline = Stopwatch.StartNew();
+            var walker = TreeWalker.ControlViewWalker;
+            var queue = new Queue<(AutomationElement El, int Depth)>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            seen.Add(BuildElementVisitKey(traversalRoot));
+            queue.Enqueue((traversalRoot, 0));
+            var visited = 0;
 
-            bool isPassword = false;
-            bool enabled = true;
-            string name = string.Empty;
-            try
-            {
-                isPassword = el.Current.IsPassword;
-                enabled = el.Current.IsEnabled;
-                name = el.Current.Name ?? string.Empty;
-            }
-            catch
-            {
-                continue;
-            }
+            var inViewport = new List<(AxElementDTO Dto, AutomationElement El)>();
+            var outViewport = new List<(AxElementDTO Dto, AutomationElement El)>();
+            var largeContainers = new List<BoundsDTO>();
 
-            var role = MapRole(el, isPassword);
-            var val = ValueOf(el, isPassword);
-            if (name.Length == 0) name = isPassword ? "Secure Field" : val;
-            var bounds = BoundsOf(el);
-
-            var include = !interactiveOnly || InteractiveRoles.Contains(role) || isPassword;
-            if (include && (name.Length > 0 || InteractiveRoles.Contains(role) || isPassword))
+            while (queue.Count > 0 && visited < visitCap && deadline.ElapsedMilliseconds < budgetMs)
             {
-                var safeName = name.Length > 80 ? name[..80] : name;
-                var safeVal = val.Length > 80 ? val[..80] : val;
-                var dto = new AxElementDTO("", role, safeName, safeVal, enabled, bounds);
-                if (RectsIntersect(bounds, viewportBounds))
-                {
-                    inViewport.Add((dto, el));
-                }
-                else
-                {
-                    outViewport.Add((dto, el));
-                }
-                if (inViewport.Count >= elementCap) break;
-            }
+                var (el, depth) = queue.Dequeue();
+                visited++;
 
-            if (depth < depthCap)
-            {
+                bool isPassword = false;
+                bool enabled = true;
+                string name = string.Empty;
                 try
                 {
-                    var child = walker.GetFirstChild(el);
-                    while (child != null)
-                    {
-                        var visitKey = BuildElementVisitKey(child);
-                        if (seen.Add(visitKey))
-                        {
-                            queue.Enqueue((child, depth + 1));
-                        }
-                        child = walker.GetNextSibling(child);
-                    }
+                    isPassword = el.Current.IsPassword;
+                    enabled = el.Current.IsEnabled;
+                    name = el.Current.Name ?? string.Empty;
                 }
                 catch
                 {
-                    // skip transient UIA children
+                    continue;
+                }
+
+                var role = MapRole(el, isPassword);
+                var val = ValueOf(el, isPassword);
+                if (name.Length == 0) name = isPassword ? "Secure Field" : val;
+                var bounds = BoundsOf(el);
+
+                if (depth >= 1 &&
+                    winArea > 1.0 &&
+                    largeContainers.Count < 12 &&
+                    BlindContainerRoles.Contains(role) &&
+                    bounds != null &&
+                    (bounds.Width * bounds.Height) / winArea >= 0.45)
+                {
+                    largeContainers.Add(bounds);
+                }
+
+                var include = !interactiveOnly || InteractiveRoles.Contains(role) || isPassword;
+                if (include && (name.Length > 0 || InteractiveRoles.Contains(role) || isPassword))
+                {
+                    var safeName = name.Length > 80 ? name[..80] : name;
+                    var safeVal = val.Length > 80 ? val[..80] : val;
+                    var dto = new AxElementDTO("", role, safeName, safeVal, enabled, bounds);
+                    if (RectsIntersect(bounds, classifyViewport))
+                    {
+                        inViewport.Add((dto, el));
+                    }
+                    else
+                    {
+                        outViewport.Add((dto, el));
+                    }
+                    if (inViewport.Count >= elementCap) break;
+                }
+
+                if (depth < depthCap)
+                {
+                    try
+                    {
+                        var child = walker.GetFirstChild(el);
+                        while (child != null)
+                        {
+                            var visitKey = BuildElementVisitKey(child);
+                            if (seen.Add(visitKey))
+                            {
+                                queue.Enqueue((child, depth + 1));
+                            }
+                            child = walker.GetNextSibling(child);
+                        }
+                    }
+                    catch
+                    {
+                        // skip transient UIA children
+                    }
                 }
             }
+            return (inViewport, outViewport, largeContainers);
         }
 
-        var ordered = inViewport.Concat(outViewport).Take(elementCap).ToList();
+        var bfs = RunBfs(2500);
+
+        if (!isSubtree && normalizedAxWake != "off" && (bfs.InViewport.Count + bfs.OutViewport.Count) < 5)
+        {
+            if (!didWakeNow && !wasWoken && axWakeStatus == null)
+            {
+                axWakeStatus = ProbeWindowAccessibilityWake(targetHwnd, resolvedPid);
+                if (axWakeStatus == "woken") didWakeNow = true;
+            }
+            if (didWakeNow)
+            {
+                Thread.Sleep(200);
+                var retry = RunBfs(1200);
+                if (retry.InViewport.Count + retry.OutViewport.Count > bfs.InViewport.Count + bfs.OutViewport.Count)
+                {
+                    bfs = retry;
+                }
+                axWakeStatus = (bfs.InViewport.Count + bfs.OutViewport.Count) >= 5
+                    ? "woken-materialized"
+                    : "woken-empty";
+            }
+        }
+        else if (didWakeNow && (bfs.InViewport.Count + bfs.OutViewport.Count) >= 5)
+        {
+            axWakeStatus = "woken-materialized";
+        }
+
+        var ordered = bfs.InViewport.Concat(bfs.OutViewport).Take(elementCap).ToList();
         var results = new List<AxElementDTO>(ordered.Count);
         var entries = new Dictionary<string, CachedTarget>(ordered.Count);
+        var refPrefix = isSubtree ? "@s" : "@e";
         for (var i = 0; i < ordered.Count; i++)
         {
-            var r = $"@e{i + 1}";
+            var r = $"{refPrefix}{i + 1}";
             var (dto, el) = ordered[i];
             entries[r] = new CachedTarget.Uia(el);
             results.Add(dto with { Ref = r });
         }
 
-        _refStore.ReplaceScope(sessionId, appName, entries, updateLatestApp, windowId);
+        if (isSubtree)
+        {
+            _refStore.MergeSubtreeEntries(sessionId, appName, entries, updateLatestApp, windowId);
+        }
+        else
+        {
+            _refStore.ReplaceScope(sessionId, appName, entries, updateLatestApp, windowId);
+        }
 
         var ocrUsed = false;
         var ocrCount = 0;
         string? ocrError = null;
-        if (ocrFallback && results.Count < 5)
+        string? ocrSkipReason = null;
+        var effectiveOcrRegion = ocrRegion ?? (isSubtree ? subtreeBounds : null);
+
+        var shouldRunOcr = false;
+        if (normalizedOcrMode == "force")
         {
-            var ocr = _ocrBridge.ExtractTextElements(resolvedPid, windowId);
+            shouldRunOcr = true;
+        }
+        else if (normalizedOcrMode == "auto")
+        {
+            shouldRunOcr = ShouldTriggerAutoOcr(
+                results,
+                viewportBounds,
+                bfs.LargeContainers,
+                effectiveOcrRegion != null
+            );
+            if (!shouldRunOcr) ocrSkipReason = "not-needed-dense-ax";
+        }
+
+        if (shouldRunOcr)
+        {
+            var ocr = _ocrBridge.ExtractTextElements(resolvedPid, windowId, effectiveOcrRegion);
             if (ocr.Error != null)
             {
                 ocrError = ocr.Error;
@@ -995,7 +1296,11 @@ public sealed class UiaBridge
 
         return new SnapshotOutcome(
             appName, resolvedPid, windowId, viewportBounds, results,
-            ocrUsed, ocrCount, ocrError, null
+            ocrUsed, ocrCount, ocrError, null,
+            RootRef: isSubtree ? trimmedRootRef : null,
+            OcrMode: normalizedOcrMode,
+            OcrSkipReason: ocrSkipReason,
+            AxWakeStatus: axWakeStatus
         );
     }
 

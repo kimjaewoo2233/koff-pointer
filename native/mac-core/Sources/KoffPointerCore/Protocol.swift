@@ -105,6 +105,14 @@ public struct AnyCodable: Codable {
         switch value {
         case is NSNull:
             try container.encodeNil()
+        case let num as NSNumber:
+            if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                try container.encode(num.boolValue)
+            } else if CFNumberIsFloatType(num) {
+                try container.encode(num.doubleValue)
+            } else {
+                try container.encode(num.int64Value)
+            }
         case let b as Bool:
             try container.encode(b)
         case let i as Int:
@@ -251,6 +259,10 @@ public struct RpcRequest: Decodable {
     public let maxVisited: Int?
     public let interactiveOnly: Bool?
     public let ocrFallback: Bool?
+    public let ocrMode: String?
+    public let ocrRegion: BoundsDTO?
+    public let rootRef: String?
+    public let axWake: String?
     public let text: String?
     public let key: String?
     public let modifiers: [String]?

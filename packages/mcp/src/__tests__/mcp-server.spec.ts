@@ -66,6 +66,13 @@ function createMockClient(overrides: Partial<Record<string, unknown>> = {}): Kof
       windowId,
     }),
     listLocks: async () => ({ locks: [] }),
+    listWindows: async (appName: string) => ({
+      appName,
+      windows: [
+        { windowId: 'w1', title: `${appName} Main`, bounds: { x: 0, y: 0, width: 1200, height: 800 } },
+        { windowId: 'w2', title: `${appName} Settings`, bounds: { x: 100, y: 100, width: 640, height: 480 } },
+      ],
+    }),
     demoTour: async (params: { sessionId: string; multi: boolean }) => ({
       completed: true,
       multi: params.multi,
@@ -107,26 +114,7 @@ describe('@koff-pointer/mcp server & halt contract', () => {
       assert.ok(tool.annotations?.title, `Missing annotations.title on ${tool.name}`);
     }
     const schemaTokens = estimateTokens(JSON.stringify(toolsResult.tools));
-    assert.ok(schemaTokens <= 4500, `Annotated tools/list tokens exceeded budget: ${schemaTokens}`);
-
-    // Structural schema budget (excluding Glama annotations & per-property prose) matches v0.4.0 baseline (<= 2,500 tok)
-    const structuralTools = toolsResult.tools.map((tool) => {
-      const clean = JSON.parse(JSON.stringify(tool)) as Record<string, unknown>;
-      delete clean.annotations;
-      const stripNestedDesc = (obj: unknown) => {
-        if (obj && typeof obj === 'object') {
-          const rec = obj as Record<string, unknown>;
-          for (const k of Object.keys(rec)) {
-            if (k === 'description' && rec !== clean) delete rec[k];
-            else stripNestedDesc(rec[k]);
-          }
-        }
-      };
-      stripNestedDesc(clean);
-      return clean;
-    });
-    const structuralTokens = estimateTokens(JSON.stringify(structuralTools));
-    assert.ok(structuralTokens <= 2500, `Structural schema tokens exceeded budget: ${structuralTokens}`);
+    assert.ok(schemaTokens <= 2500, `Raw tools/list tokens exceeded 2,500 budget: ${schemaTokens}`);
   });
 
   it('pointer_snapshot defaults to auto (compact -> unchanged) with 6-tuple isolation & viewportOnly exemption', async () => {
@@ -497,5 +485,126 @@ describe('@koff-pointer/mcp server & halt contract', () => {
     assert.equal(body.healedSteps[0].newRef, '@e7');
     assert.equal(batchCalls, 2);
     assert.equal(snapCalls, 2);
+  });
+
+  it('supports pointer_lock(op="windows") and pointer_snapshot rootRef/ocrMode/ocrRegion/axWake with 7-tuple isolation', async () => {
+    const receivedOpts: Array<Record<string, unknown>> = [];
+    const { messages, handleRequest } = makeHarness({
+      snapshot: async (appName: string, opts: Record<string, unknown> = {}) => {
+        receivedOpts.push(opts);
+        const isSub = Boolean(opts.rootRef);
+        return {
+          appName,
+          windowId: (opts.windowId as string | undefined) ?? 'w1',
+          windowBounds: { x: 0, y: 0, width: 1000, height: 700 },
+          ...(isSub ? { rootRef: opts.rootRef } : {}),
+          count: 1,
+          elements: [
+            {
+              ref: isSub ? '@s1' : '@e1',
+              role: 'button',
+              name: isSub ? 'Subtree Action' : 'Main Action',
+              value: '',
+              enabled: true,
+              bounds: { x: 20, y: 20, width: 90, height: 32 },
+            },
+          ],
+          ocrFallbackUsed: opts.ocrMode === 'force',
+          ocrMode: (opts.ocrMode as string | undefined) ?? 'off',
+          ocrCount: opts.ocrMode === 'force' ? 1 : 0,
+          ...(opts.ocrMode === 'auto' ? { ocrSkipReason: 'not-needed-dense-ax' } : {}),
+          axWakeStatus: opts.axWake === 'force' ? 'woken-materialized' : 'cached',
+        };
+      },
+    });
+
+    // 1. pointer_lock(op="windows") lists windows and fails when appName is missing
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'pointer_lock', arguments: { op: 'windows', appName: 'Chrome' } },
+    });
+    const winBody = JSON.parse(((messages[0]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(winBody.appName, 'Chrome');
+    assert.equal(winBody.windows.length, 2);
+    assert.equal(winBody.windows[0].windowId, 'w1');
+
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'pointer_lock', arguments: { op: 'windows' } },
+    });
+    assert.equal((messages[1]?.result as { isError?: boolean }).isError, true);
+
+    // 2. pointer_snapshot parses ocrRegion="x,y,w,h", forwards rootRef/ocrMode/axWake, and returns metadata
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_snapshot',
+        arguments: {
+          appName: 'Figma',
+          rootRef: '@e14',
+          ocrMode: 'force',
+          ocrRegion: '100,200,400,300',
+          axWake: 'force',
+        },
+      },
+    });
+    const snap1 = JSON.parse(((messages[2]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(snap1.mode, 'compact');
+    assert.equal(snap1.rootRef, '@e14');
+    assert.equal(snap1.ocrMode, 'force');
+    assert.equal(snap1.axWakeStatus, 'woken-materialized');
+    assert.ok(snap1.dsl.includes('@s1 btn'));
+    assert.deepEqual(receivedOpts[0]?.ocrRegion, { x: 100, y: 200, width: 400, height: 300 });
+    assert.equal(receivedOpts[0]?.rootRef, '@e14');
+    assert.equal(receivedOpts[0]?.axWake, 'force');
+
+    // 3. Repeat identical scoped call -> unchanged; different rootRef or ocrMode -> fresh compact
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_snapshot',
+        arguments: {
+          appName: 'Figma',
+          rootRef: '@e14',
+          ocrMode: 'force',
+          ocrRegion: '100,200,400,300',
+        },
+      },
+    });
+    const snap2 = JSON.parse(((messages[3]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(snap2.mode, 'unchanged');
+
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_snapshot',
+        arguments: { appName: 'Figma', rootRef: '@e20', ocrMode: 'auto' },
+      },
+    });
+    const snap3 = JSON.parse(((messages[4]?.result as { content: Array<{ text: string }> }).content[0]!).text);
+    assert.equal(snap3.mode, 'compact');
+    assert.equal(snap3.ocrSkipReason, 'not-needed-dense-ax');
+
+    // 4. Invalid ocrRegion fails closed
+    await handleRequest({
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'pointer_snapshot',
+        arguments: { appName: 'Figma', ocrRegion: 'bad,region' },
+      },
+    });
+    assert.equal((messages[5]?.result as { isError?: boolean }).isError, true);
   });
 });

@@ -55,6 +55,20 @@ describe('CLI snapshot-cache', () => {
     expect(loadCachedSnapshot(keyB, { daemonVersion: '0.4.0', appPid: 123, cacheDir: dir })).toBeNull();
     expect(loadCachedSnapshot(keyA, { daemonVersion: '0.3.0', appPid: 123, cacheDir: dir })).toBeNull();
     expect(loadCachedSnapshot(keyA, { daemonVersion: '0.4.0', appPid: 999, cacheDir: dir })).toBeNull();
+
+    // 7-tuple isolation: rootRef, ocrMode, and ocrRegion produce distinct cache keys
+    expect(buildCacheFileName({ ...keyA, rootRef: '@e14' })).not.toBe(buildCacheFileName(keyA));
+    expect(buildCacheFileName({ ...keyA, rootRef: '@e14' })).not.toBe(
+      buildCacheFileName({ ...keyA, rootRef: '@e20' }),
+    );
+    expect(buildCacheFileName({ ...keyA, ocrMode: 'auto' })).not.toBe(
+      buildCacheFileName({ ...keyA, ocrMode: 'force' }),
+    );
+    expect(
+      buildCacheFileName({ ...keyA, ocrMode: 'force', ocrRegion: '0,0,100,100' }),
+    ).not.toBe(
+      buildCacheFileName({ ...keyA, ocrMode: 'force', ocrRegion: '100,0,100,100' }),
+    );
   });
 
   it('rejects expired cache entries and symlink cache directories', () => {

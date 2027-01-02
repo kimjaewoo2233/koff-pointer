@@ -1273,4 +1273,186 @@ final class KoffPointerCoreTests: XCTestCase {
         XCTAssertEqual(resp.data?["promptedScreenRecording"]?.value as? Bool, false)
         XCTAssertNotNil(resp.data?["bundleIdentifier"]?.value as? String)
     }
+
+    func testRefStoreMergeSubtreeEntriesPreservesParentAndReplacesOnlySubtreeRefs() {
+        let store = RefStore()
+        let parentEl = AXUIElementCreateApplication(getpid())
+        let subEl1 = AXUIElementCreateApplication(getpid())
+        let subEl2 = AXUIElementCreateApplication(getpid())
+        let ocrBounds = BoundsDTO(x: 50, y: 60, width: 80, height: 24)
+
+        store.replaceScope(sessionId: "s1", appName: "Chrome", entries: ["@e1": .ax(parentEl), "@e14": .ax(parentEl)], windowId: "w1")
+        store.mergeOcrEntries(sessionId: "s1", appName: "Chrome", ocrEntries: ["@v1": ocrBounds], windowId: "w1")
+        store.mergeSubtreeEntries(sessionId: "s1", appName: "Chrome", entries: ["@s1": .ax(subEl1), "@s2": .ax(subEl1)], windowId: "w1")
+
+        // Parent @e14 and OCR @v1 MUST survive subtree merge
+        XCTAssertNotNil(store.target(for: "@e14", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+        XCTAssertNotNil(store.target(for: "@v1", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+        XCTAssertNotNil(store.target(for: "@s1", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+        XCTAssertNotNil(store.target(for: "@s2", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+
+        // Second subtree merge replaces old @s* entries while preserving @e14 and @v1
+        store.mergeSubtreeEntries(sessionId: "s1", appName: "Chrome", entries: ["@s1": .ax(subEl2)], windowId: "w1")
+        XCTAssertNotNil(store.target(for: "@e14", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+        XCTAssertNotNil(store.target(for: "@v1", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+        XCTAssertNotNil(store.target(for: "@s1", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+        XCTAssertNil(store.target(for: "@s2", sessionId: "s1", appName: "Chrome", windowId: "w1"))
+    }
+
+    func testVisionCoordinateMapperRetinaCropAndReverseMapping() {
+        let winFrame = CGRect(x: -1920, y: 40, width: 1000, height: 600)
+
+        // 1x, 2x, 3x Retina scale round-trip accuracy <= 0.5px
+        for scale in [CGFloat(1.0), CGFloat(2.0), CGFloat(3.0)] {
+            let imgW = Int(winFrame.width * scale)
+            let imgH = Int(winFrame.height * scale)
+            let region = BoundsDTO(x: -1720, y: 140, width: 400, height: 200)
+            guard let crop = VisionCoordinateMapper.computeCrop(
+                region: region,
+                windowFrame: winFrame,
+                scale: scale,
+                imageWidth: imgW,
+                imageHeight: imgH
+            ) else {
+                XCTFail("Expected valid crop at scale \(scale)")
+                continue
+            }
+            XCTAssertEqual(crop.pixelRect.minX, 200 * scale, accuracy: 0.5)
+            XCTAssertEqual(crop.pixelRect.minY, 100 * scale, accuracy: 0.5)
+            XCTAssertEqual(crop.pixelRect.width, 400 * scale, accuracy: 0.5)
+            XCTAssertEqual(crop.pixelRect.height, 200 * scale, accuracy: 0.5)
+
+            // Vision normalized box at top-left quarter of crop (y=0.75..1.0)
+            let global = VisionCoordinateMapper.toGlobalCGBounds(
+                normalizedBox: CGRect(x: 0.25, y: 0.75, width: 0.5, height: 0.25),
+                windowFrame: crop.croppedFrame
+            )
+            XCTAssertEqual(global.x, -1720 + 100, accuracy: 0.5)
+            XCTAssertEqual(global.y, 140, accuracy: 0.5)
+            XCTAssertEqual(global.width, 200, accuracy: 0.5)
+            XCTAssertEqual(global.height, 50, accuracy: 0.5)
+        }
+
+        // Completely disjoint region returns nil
+        let outside = BoundsDTO(x: 500, y: 500, width: 200, height: 200)
+        XCTAssertNil(
+            VisionCoordinateMapper.computeCrop(
+                region: outside,
+                windowFrame: winFrame,
+                scale: 2.0,
+                imageWidth: 2000,
+                imageHeight: 1200
+            )
+        )
+    }
+
+    func testAutoOcrBlindContainerHeuristicAndChromiumBundleDetection() {
+        let win = BoundsDTO(x: 0, y: 0, width: 1000, height: 800)
+        // 6 toolbar buttons at top (y=0..40) + giant 75% canvas at y=80..760 with 0 interactive children inside
+        let toolbar: [AxElementDTO] = (1...6).map { i in
+            AxElementDTO(
+                ref: "@e\(i)", role: "button", name: "Tool \(i)", value: "", enabled: true,
+                bounds: BoundsDTO(x: Double(i * 60), y: 10, width: 50, height: 30)
+            )
+        }
+        let blindCanvas = BoundsDTO(x: 0, y: 80, width: 1000, height: 680)
+        XCTAssertTrue(
+            AXBridge.shouldTriggerAutoOcr(
+                elements: toolbar,
+                windowBounds: win,
+                largeContainerBounds: [blindCanvas],
+                hasRegion: false
+            )
+        )
+
+        // Same window, but 4 buttons inside the container -> dense AX, do NOT trigger auto OCR
+        let denseElements = toolbar + (1...4).map { i in
+            AxElementDTO(
+                ref: "@e\(i + 6)", role: "button", name: "Card \(i)", value: "", enabled: true,
+                bounds: BoundsDTO(x: Double(i * 150), y: 200, width: 100, height: 40)
+            )
+        }
+        XCTAssertFalse(
+            AXBridge.shouldTriggerAutoOcr(
+                elements: denseElements,
+                windowBounds: win,
+                largeContainerBounds: [blindCanvas],
+                hasRegion: false
+            )
+        )
+
+        // Text editor (large textarea inside scroll area) -> do NOT trigger auto OCR
+        let editorElements = toolbar + [
+            AxElementDTO(
+                ref: "@e7", role: "textarea", name: "Document", value: "hello", enabled: true,
+                bounds: BoundsDTO(x: 10, y: 90, width: 980, height: 660)
+            )
+        ]
+        XCTAssertFalse(
+            AXBridge.shouldTriggerAutoOcr(
+                elements: editorElements,
+                windowBounds: win,
+                largeContainerBounds: [blindCanvas],
+                hasRegion: false
+            )
+        )
+
+        // Explicit ocrRegion always triggers
+        XCTAssertTrue(
+            AXBridge.shouldTriggerAutoOcr(
+                elements: denseElements,
+                windowBounds: win,
+                largeContainerBounds: [],
+                hasRegion: true
+            )
+        )
+
+        // Chromium/Electron bundle ID matching
+        XCTAssertTrue(AXBridge.isKnownChromiumBundleId("com.microsoft.VSCode"))
+        XCTAssertTrue(AXBridge.isKnownChromiumBundleId("com.todesktop.230313mzl4w4u92"))
+        XCTAssertTrue(AXBridge.isKnownChromiumBundleId("com.figma.Desktop"))
+        XCTAssertTrue(AXBridge.isKnownChromiumBundleId("com.google.Chrome"))
+        XCTAssertFalse(AXBridge.isKnownChromiumBundleId("com.apple.calculator"))
+        XCTAssertFalse(AXBridge.isKnownChromiumBundleId(nil))
+    }
+
+    func testSnapshotRootRefFailClosedForOcrAndMissingRefs() {
+        let (_, _, refStore, _, ax, _) = makeTestBridgeContext()
+        refStore.mergeOcrEntries(
+            sessionId: "s1",
+            appName: "Finder",
+            ocrEntries: ["@v1": BoundsDTO(x: 10, y: 10, width: 50, height: 20)]
+        )
+
+        if ax.accessibilityGranted() {
+            let ocrRes = ax.snapshot(sessionId: "s1", appName: "Finder", rootRef: "@v1")
+            XCTAssertNotNil(ocrRes.error)
+            XCTAssertTrue(ocrRes.error?.contains("root-ref-requires-ax") == true, "Got: \(ocrRes.error ?? "")")
+
+            let missingRes = ax.snapshot(sessionId: "s1", appName: "Finder", rootRef: "@e999")
+            XCTAssertNotNil(missingRes.error)
+            XCTAssertTrue(missingRes.error?.hasPrefix("root-ref-") == true, "Got: \(missingRes.error ?? "")")
+        }
+    }
+
+    func testAnyCodablePreservesZeroAndOneNumbersWithoutCoercingToBool() throws {
+        let win = AppWindowDTO(windowId: "57", title: "Main", bounds: BoundsDTO(x: 0, y: 1, width: 1512, height: 949))
+        let resp = RpcResponse.success(id: "enc1", [
+            "window": jsonDict(win),
+            "zeroInt": 0,
+            "oneInt": 1,
+            "zeroDouble": 0.0,
+            "flagFalse": false,
+            "flagTrue": true
+        ])
+        let data = try JSONEncoder().encode(resp)
+        let text = String(data: data, encoding: .utf8) ?? ""
+        // Bounds x=0 and y=1 MUST encode as JSON numbers, NOT booleans false/true!
+        XCTAssertTrue(text.contains("\"x\":0"), "Expected numeric x:0 in \(text)")
+        XCTAssertTrue(text.contains("\"y\":1"), "Expected numeric y:1 in \(text)")
+        XCTAssertTrue(text.contains("\"zeroInt\":0"), "Expected numeric zeroInt:0 in \(text)")
+        XCTAssertTrue(text.contains("\"oneInt\":1"), "Expected numeric oneInt:1 in \(text)")
+        XCTAssertTrue(text.contains("\"flagFalse\":false"), "Expected boolean flagFalse:false in \(text)")
+        XCTAssertTrue(text.contains("\"flagTrue\":true"), "Expected boolean flagTrue:true in \(text)")
+    }
 }
